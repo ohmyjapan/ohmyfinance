@@ -31,7 +31,7 @@ const outcomes = {
   notice_refused: '請求メールの内容を登録できません。元のメールとOMFの請求予定を確認してください',
   mail_report_refused: '請求メールの取得結果を登録できません。PCの取得履歴を確認してください',
   pending_refused: '未請求明細の記録を受け付けられませんでした。PCの取得履歴を確認してください',
-  unavailable: '確定明細が未取得です。次回の取得時に再確認します',
+  unavailable: '確定明細が未取得です。対象月の受領記録を確認してください',
 }
 
 export interface AplusStage {
@@ -42,6 +42,8 @@ export interface AplusStage {
   scheduledDay?: string
   statementFiles?: number
   pendingFiles?: number
+  unavailableMonths?: string[]
+  recovery?: { registered:number, reconciled:number, pendingReconciled:number, conflictMonths:string[], unrestoredMonths:string[], collectionFailed:boolean }
   displayState?: 'interrupted' | 'stalled'
 }
 
@@ -57,7 +59,7 @@ export function readAplusStage(message: string): AplusStage | null {
   return { attempt: match[1], stage: match[2] as AplusStage['stage'], outcome: match[3] as AplusStage['outcome'], ...(match[4] ? { month: match[4] } : {}) }
 }
 
-export function readLegacyAplusStage(state: string, message: string): AplusStage | null {
+export function readLegacyAplusStage(state: string, message: string, noUnavailableMonths = false): AplusStage | null {
   if (message.startsWith('APLUS ')) return null
   const base = { attempt: 'legacy-terminal', stage: 'complete' as const }
   if (state === 'verification_required') {
@@ -68,9 +70,36 @@ export function readLegacyAplusStage(state: string, message: string): AplusStage
   if (state === 'failed') return { ...base, outcome: 'failed' }
   if (state !== 'complete') return null
   if (message === 'すべての確定明細を取得済み') return { ...base, outcome: 'succeeded', statementFiles: 0, pendingFiles: 0 }
-  const match = /^確定明細 (\d{1,6})件・未請求 (\d{1,6})件を保存(?:（未提供: 20\d{2}-(?:0[1-9]|1[0-2])(?:, 20\d{2}-(?:0[1-9]|1[0-2]))*）)?$/u.exec(message)
-  if (!match || match[0] !== message) return null
-  return { ...base, outcome: 'succeeded', statementFiles: Number(match[1]), pendingFiles: Number(match[2]) }
+  const match = /^確定明細 (\d{1,6})件・未請求 (\d{1,6})件を保存/u.exec(message)
+  if (!match) return null
+  const counts = { ...base, outcome: 'succeeded' as const, statementFiles: Number(match[1]), pendingFiles: Number(match[2]) }
+  const offset = match[0].length, prefix = '（未提供: '
+  if (message.length === offset) return noUnavailableMonths === true ? { ...counts, unavailableMonths: [] } : counts
+  if (!message.startsWith(prefix,offset)) return null
+  // The collector accepts 2000-01 through 2099-12 and visits each month once.
+  const start = offset + prefix.length
+  if (!message.endsWith('）') || message.length - start - 1 > 1200 * 9 - 2) return counts
+  const suffix = message.slice(start,-1)
+  const months = suffix.split(', ')
+  if (!months.every(month => month.length === 7 && /^20\d{2}-(?:0[1-9]|1[0-2])$/.test(month))) return counts
+  return { ...counts, outcome: 'unavailable', unavailableMonths: [...new Set(months)].sort().reverse() }
+}
+
+// Decode a terminal receipt summary from a PC. Only counts, valid months and a
+// boolean reason can enter persistent history; arbitrary provider text cannot.
+export function readAplusRecovery(state:string, input:any): AplusStage | null {
+  if (!input || !['complete','failed'].includes(state)) return null
+  const count=(n:unknown) => typeof n==='number' && Number.isSafeInteger(n) && n>=0 && n<=999999
+  const months=(list:unknown): list is string[] => Array.isArray(list) && list.length<=1200 &&
+    list.every(m=>typeof m==='string' && m.length===7 && /^20\d{2}-(?:0[1-9]|1[0-2])$/.test(m))
+  const {statementFiles,pendingFiles,registered,reconciled,pendingReconciled,conflictMonths,unrestoredMonths,collectionFailed,unavailableMonths}=input
+  if (![statementFiles,pendingFiles,registered,reconciled,pendingReconciled].every(count) || !months(conflictMonths) || !months(unrestoredMonths) ||
+      typeof collectionFailed!=='boolean' || (unavailableMonths!==undefined && !months(unavailableMonths))) return null
+  if ((collectionFailed || !!conflictMonths.length || !!unrestoredMonths.length)!==(state==='failed')) return null
+  const unique=(values:string[])=>[...new Set(values)].sort().reverse()
+  return {attempt:'legacy-terminal', stage:'complete', outcome:state==='failed'?'failed':unavailableMonths?.length?'unavailable':'succeeded',
+    statementFiles,pendingFiles,...(unavailableMonths!==undefined?{unavailableMonths:unique(unavailableMonths)}:{}),
+    recovery:{registered,reconciled,pendingReconciled,conflictMonths:unique(conflictMonths),unrestoredMonths:unique(unrestoredMonths),collectionFailed}}
 }
 
 export function describeAplusStage(event: AplusStage) {
@@ -78,14 +107,33 @@ export function describeAplusStage(event: AplusStage) {
   let detail = outcomes[event.outcome]
   if (event.attempt === 'legacy-terminal') {
     if (event.outcome === 'operator_needed') detail = event.stage === 'local_download' ? 'PCで認証コードの入力を求めました' : 'PCで確認操作を求めました'
-    if (event.outcome === 'succeeded') detail = event.statementFiles === undefined || event.pendingFiles === undefined
-      ? '完了（取得件数の記録なし）'
-      : 'PCからの保存報告：確定明細 ' + event.statementFiles + '件・未請求 ' + event.pendingFiles + '件'
+    if (event.outcome === 'succeeded' || event.outcome === 'unavailable' || event.recovery) {
+      detail = event.statementFiles === undefined || event.pendingFiles === undefined
+        ? '完了（取得件数の記録なし）'
+        : 'PCからの保存報告：確定明細 ' + event.statementFiles + '件・未請求 ' + event.pendingFiles + '件'
+      if (event.unavailableMonths?.length) detail += ' · 確定明細が未取得：' + event.unavailableMonths.join('、')
+      else detail += event.unavailableMonths ? ' · PCが未提供と報告した月：0件' : ' · 未提供月：不明（記録なし）'
+    }
+  }
+  if(event.recovery){
+    const r=event.recovery
+    detail+=` · 原本の再登録 ${r.registered}件・確定の受領照合 ${r.reconciled}件・未請求の受領照合 ${r.pendingReconciled}件`
+    if(r.collectionFailed)detail+=' · 今回の明細取得でエラー'
+    if(r.conflictMonths.length)detail+=' · 異なる原本がある月：'+r.conflictMonths.join('、')
+    if(r.unrestoredMonths.length)detail+=' · 再登録できない月：'+r.unrestoredMonths.join('、')
+    if(r.conflictMonths.length || r.unrestoredMonths.length)detail+=' · 対象月の原本と受領記録を確認してください'
   }
   const step = schedule + (event.month ? event.month + ' · ' : '') + stages[event.stage] + ' · ' + detail
   if (event.displayState === 'interrupted') return step + ' の後に中断しました'
   if (event.displayState === 'stalled') return step + ' · PCからの応答を待っています'
   return step
+}
+
+// A newer queued/manual job can coexist with the preceding job's history.
+export function currentAplusFileReport(account: {provider?:string, jobId?:string, jobState?:string, aplusRunHistory?:AplusEvent[]}) {
+  const event = account.aplusRunHistory?.[0]
+  return account.provider === 'aplus' && event?.jobId === account.jobId && event?.state === account.jobState &&
+    (account.jobState === 'complete' || (account.jobState === 'failed' && !!event?.recovery)) && !!event && event.attempt === 'legacy-terminal' ? event : undefined
 }
 
 // The journal is newest first. Use the first observed event of each attempt to

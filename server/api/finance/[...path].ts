@@ -5,7 +5,7 @@ import { defineEventHandler, getHeader, getQuery, readBody, setHeader } from 'h3
 import { calendarCompany } from '../../utils/calendarAccess'
 import { requireLedgerRegistrar } from '../../utils/ledgerRegistrarAccess'
 import { FinancialAccount, FinanceCollector, FinanceImport } from '../../models/Finance'
-import { describeAplusStage, ownerAplusHistory, readAplusStage, readLegacyAplusStage } from '../../../shared/aplus-run-status'
+import { describeAplusStage, ownerAplusHistory, readAplusRecovery, readAplusStage, readLegacyAplusStage } from '../../../shared/aplus-run-status'
 import { aplusExportReservation } from '../../services/financeAplusExport'
 import { fail, id, financeUser, financeDevice, ownedAccount, ownedImport, accountInput, accountFiscalPeriod, fiscalPeriodInput, saveAutoSync, AUTO_SYNC_PROVIDERS, queueSync, syncSource, claimCapabilities, AMEX_RECENT_CAPABILITY, createCollector, csvBody, acceptImport, reviewImport, reviewMapping, commitImport, commitCompanyImport, originalFile } from '../../services/financeService'
 import { recordBillingNotice, recordBillingMailStatus, coveredNoticeIds, bindCalendarCompany, billingMailInput, listNotices, linkNotice, importCalendarReview, linkImport } from '../../services/financeBillService'
@@ -51,7 +51,7 @@ export default defineEventHandler(async event => {
         const typed = entry ? extension : readAplusStage(message)
         // Older installed Aplus PCs report one terminal summary without an attempt identifier.
         // Group that terminal by job; preserve the current message and journal only fixed enums.
-        const legacy = typed ? null : readLegacyAplusStage(body.state, message)
+        const legacy = typed ? null : readAplusRecovery(body.state,body.aplusRecovery) || readLegacyAplusStage(body.state, message, body.aplusNoUnavailableMonths === true)
         const stage = typed || legacy
         const lastMessage = typed ? describeAplusStage(typed) : message.startsWith('APLUS ') ? '取得状況を更新しました' : message.slice(0,200)
         const fields = { jobState: body.state, jobLeaseUntil: new Date(Date.now() + 180000), lastMessage }
@@ -63,6 +63,11 @@ export default defineEventHandler(async event => {
               { $eq: ['$$last.jobId', '$jobId'] }, { $eq: ['$$last.attempt', stage.attempt] },
               { $eq: ['$$last.stage', stage.stage] }, { $eq: ['$$last.outcome', stage.outcome] },
               { $eq: ['$$last.state', body.state] }, { $eq: [{ $ifNull: ['$$last.month', null] }, stage.month ?? null] },
+              ...(legacy?.statementFiles !== undefined ? [
+                { $eq: ['$$last.statementFiles',stage.statementFiles] }, { $eq: ['$$last.pendingFiles',stage.pendingFiles] },
+                { $eq: [{ $ifNull: ['$$last.recovery',null] },{ $literal:stage.recovery ?? null }] },
+                { $eq: [{ $ifNull: ['$$last.unavailableMonths',null] }, { $literal:stage.unavailableMonths ?? null }] },
+              ] : []),
               // A real running update between identical untagged prompts starts a fresh observation.
               ...(legacy && body.state === 'verification_required' ? [{ $eq: ['$jobState',body.state] }] : []),
             ] }, '$$history', { $slice: [{ $concatArrays: [[{ $mergeObjects: [
@@ -76,6 +81,11 @@ export default defineEventHandler(async event => {
         // acknowledge only this device's identical, still-current terminal event.
         if (!account && stage && (body.state === 'complete' || body.state === 'failed')) {
           const repeat = await FinancialAccount.exists({ ...filter, provider:'aplus', jobState:body.state, ...(legacy ? {lastMessage} : {}),
+            ...(legacy ? { 'aplusRunHistory.0.recovery':stage.recovery ? { $eq:stage.recovery } : { $exists:false } } : {}),
+            ...(legacy?.statementFiles !== undefined ? {
+              'aplusRunHistory.0.statementFiles':stage.statementFiles, 'aplusRunHistory.0.pendingFiles':stage.pendingFiles,
+              'aplusRunHistory.0.unavailableMonths':stage.unavailableMonths ?? { $exists:false },
+            } : {}),
             'aplusRunHistory.0.jobId':body.jobId, 'aplusRunHistory.0.attempt':stage.attempt,
             'aplusRunHistory.0.stage':stage.stage, 'aplusRunHistory.0.outcome':stage.outcome,
             'aplusRunHistory.0.state':body.state, 'aplusRunHistory.0.month':stage.month ?? null })

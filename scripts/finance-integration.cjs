@@ -129,6 +129,53 @@ async function recentJobs({db,call,request,token,other,pass,csv,row}){
  assert.deepEqual([journal[0].statementFiles,journal[0].pendingFiles,journal[0].month],[0,0,undefined]);
  assert.equal(old.lastMessage,'PCからの保存報告：確定明細 0件・未請求 0件');
  pass('prior scheduled day, reported file counts and distinct observed prompts survive a subsequent scheduler slot; zero files do not assert coverage');
+ const postSummary=(jobId,message,extra={})=>call('/api/finance/collector/status',{method:'POST',token:dev,body:{accountId:aplusId,jobId,state:'complete',message,...extra}});
+ const currentAccount=async()=>(await call('/api/finance/accounts',{token})).data.accounts.find(a=>a._id===aplusId);
+ const beginSummary=async()=>{
+   const queued=await sync({},aplusId);assert.equal(queued.status,200);
+   const next=await claim();assert.equal(next.data.account.jobId,queued.data.account.jobId);return next.data.account.jobId;
+ };
+ const summary='確定明細 0件・未請求 1件を保存',months=Array.from({length:30},(_,i)=>String(2020+Math.floor(i/12))+'-'+String(1+i%12).padStart(2,'0'));
+ const summaryWithMonths=list=>summary+'（未提供: '+list.join(', ')+'）';
+ const partialJob=await beginSummary(),payload=summaryWithMonths(months);
+ const pair=await Promise.all([postSummary(partialJob,payload),postSummary(partialJob,payload)]);
+ assert(pair.every(r=>r.status===200));
+ const altered=summaryWithMonths([...months.slice(0,-1),'2000-01']);assert.equal(payload.slice(0,200),altered.slice(0,200));
+ assert.equal((await postSummary(partialJob,altered)).status,409);
+ const partial=(await currentAccount()).aplusRunHistory.filter(e=>e.jobId===partialJob);
+ assert.equal(partial.length,1);
+ assert.deepEqual([partial[0].state,partial[0].outcome,partial[0].statementFiles,partial[0].pendingFiles],['complete','unavailable',0,1]);
+ assert.deepEqual(partial[0].unavailableMonths,months.slice().reverse());assert.equal(partial[0].scheduledDay,undefined);
+ pass('mixed finalized and provisional results retain all named months, including differences past the display limit; exact replies deduplicate');
+ const explicit=await beginSummary(),counts='確定明細 0件・未請求 0件を保存';
+ assert.equal((await postSummary(explicit,counts,{aplusNoUnavailableMonths:true})).status,200);
+ assert.equal((await postSummary(explicit,counts,{aplusNoUnavailableMonths:true})).status,200);
+ assert.equal((await postSummary(explicit,counts)).status,409);
+ assert.deepEqual((await currentAccount()).aplusRunHistory[0].unavailableMonths,[]);
+ const unknown=await beginSummary();
+ assert.equal((await postSummary(unknown,counts)).status,200);
+ assert.equal((await postSummary(unknown,counts,{aplusNoUnavailableMonths:true})).status,409);
+ const event=(await currentAccount()).aplusRunHistory[0];assert(!Object.hasOwn(event,'unavailableMonths'));
+ assert.equal((await postSummary(partialJob,payload)).status,409);
+ const malformed=await beginSummary();
+ assert.equal((await postSummary(malformed,summary+'（未提供: $fixture）',{aplusNoUnavailableMonths:true})).status,200);
+ const invalid=(await currentAccount()).aplusRunHistory[0];assert.deepEqual([invalid.statementFiles,invalid.pendingFiles],[0,1]);assert(!Object.hasOwn(invalid,'unavailableMonths'));
+ pass('explicit empty, omitted and malformed availability retain their meaning; a stale terminal reply cannot overwrite the active job');
+ const recoveryJob=await beginSummary(), reason='mixed result', recovery={registered:1,reconciled:2,pendingReconciled:0,statementFiles:0,pendingFiles:1,
+   conflictMonths:['2026-01'],unrestoredMonths:['2026-03','2026-02'],collectionFailed:true};
+ const repairReport=extra=>postSummary(recoveryJob,reason,{state:'failed',...extra});
+ assert.equal((await repairReport({aplusRecovery:recovery})).status,200);
+ assert.equal((await repairReport({aplusRecovery:{...recovery,unrestoredMonths:['2026-02','2026-03']}})).status,200);
+ assert.equal((await repairReport({aplusRecovery:{...recovery,reconciled:3}})).status,409);
+ assert.equal((await repairReport({})).status,409);
+ const events=(await currentAccount()).aplusRunHistory.filter(e=>e.jobId===recoveryJob);
+ assert.equal(events.length,1);assert.equal(events[0].pendingFiles,1);
+ assert.deepEqual(events[0].recovery.unrestoredMonths,['2026-03','2026-02']);
+ assert.deepEqual(events[0].recovery.conflictMonths,['2026-01']);assert.equal(events[0].recovery.collectionFailed,true);
+ assert(!Object.hasOwn(events[0],'unavailableMonths'));
+ pass('failed job retains counts and both recovery reasons, acknowledges matching reports only, and leaves unreported coverage unknown');
+
+
 
 }
 async function main(){

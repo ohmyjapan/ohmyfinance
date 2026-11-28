@@ -20,7 +20,14 @@
     <div class="account-grid">
       <section class="card" v-for="account in accounts" :key="account._id">
         <h2>{{ account.name }}</h2><p>カード {{ account.cardIdentifiers.map((v: string) => v.slice(-4)).join(' / ') }}</p>
-        <p>{{ states[account.jobState] || account.jobState }} · {{ account.lastMessage || '未取得' }}</p>
+        <template v-if="currentAplusFileReport(account)">
+          <p>{{ describeAplusStage(currentAplusFileReport(account)!) }}</p>
+          <p v-if="currentAplusFileReport(account)?.recovery?.collectionFailed">{{ account.lastMessage }}</p>
+          <p v-if="currentAplusFileReport(account)?.unavailableMonths?.length" class="notice">
+            {{ account.autoSync?.enabled ? '次の定時取得後に、対象月の受領記録を確認してください。' : '定時取得は無効です。対象月の発行状況と受領記録を確認してください。' }}
+          </p>
+        </template>
+        <p v-else>{{ states[account.jobState] || account.jobState }} · {{ account.lastMessage || '未取得' }}</p>
         <p v-for="month in missingBilledMonths(account._id)" :key="month" class="notice" role="status">{{ month }} の請求額は確定していますが、OMFにはまだ明細が届いていません。</p>
         <details v-if="account.provider === 'aplus' && account.aplusRunHistory?.length" class="aplus-run-history">
           <summary>取得の実行履歴</summary>
@@ -154,7 +161,7 @@
 import { useUserStore } from '~/stores/user'
 import { useAssistantStore } from '~/stores/assistant'
 import { billingMailSchedule } from '~/shared/billing-mail.mjs'
-import { aplusAttempts, describeAplusStage } from '~/shared/aplus-run-status'
+import { aplusAttempts, currentAplusFileReport, describeAplusStage } from '~/shared/aplus-run-status'
 definePageMeta({ middleware: 'auth' })
 const user = useUserStore(), assistant = useAssistantStore()
 const accounts = ref<any[]>([]), collectors = ref<any[]>([]), imports = ref<any[]>([]), notices = ref<any[]>([]), selected = ref<any>(null), selectedCalendar = ref<any>(null)
