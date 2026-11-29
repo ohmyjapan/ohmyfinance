@@ -19,7 +19,7 @@ import { FinanceDraft } from '../models/FinanceDraft'
 import { verifyPostingCompany, claimPostingCompany, insertCompanyPosting } from './financeCompanyPostingService'
 import { reconcileBill, importEvidence, importCalendarEligible, RETRY_IMPORT_STATES } from './financeBillService'
 import { mappingRows } from '../../shared/finance-mapping.mjs'
-import { buildSourceReferences, sourceReferenceGroups, sourceReferenceAt, verifySourceReferences, activeImportRows, forecastResolutions, resolutionTargetEligible } from '../../shared/finance-import-overlap.mjs'
+import { buildPagedSourceReferences, sourceReferenceGroups, sourceReferenceAt, verifySourceReferenceTarget, activeImportRows, forecastResolutions, resolutionTargetEligible } from '../../shared/finance-import-overlap.mjs'
 
 const User = UserModel as mongoose.Model<IUser>
 const Transaction = TransactionModel as mongoose.Model<ITransaction>
@@ -185,16 +185,32 @@ function archivePath(hash: string) {
   return path.join(process.env.OMF_DATA_DIR || path.join(os.homedir(), '.ohmyfinance'), 'imports', hash.slice(0, 2), `${hash}.csv`)
 }
 export async function originalFile(batch: any) { return readFile(archivePath(batch.hash)) }
+const referenceFields = 'ownerId accountId hash rows sourceReferences period provider sourceStatus finalization forecastResolutions'
+const historyBatchSize = 4
+
 export async function importSourceReferences(batch: any) {
-  try {
-    const groups = sourceReferenceGroups(batch)
-    if (!groups.length) return []
-    const ids = [...new Set(groups.flatMap(g => g.targets.map(t => t.importId)))]
-    const targets: any[] = await FinanceImport.find({ ownerId: batch.ownerId, accountId: batch.accountId, _id: { $in: ids } }).select('ownerId accountId hash rows sourceReferences period provider sourceStatus forecastResolutions').lean()
-    verifySourceReferences(batch, targets)
-    return groups.map(group => ({ ...group, description: batch.rows.find((r: any) => group.lines.includes(r.line)).description,
-      targets: group.targets.map(t => ({ ...t, period: targets.find(b => String(b._id) === t.importId).period })) }))
-  } catch { fail(409, 'Original import references changed; review the source files before continuing') }
+  const invalid = () => fail(409, 'Original import references changed; review the source files before continuing')
+  const groups = (() => { try { return sourceReferenceGroups(batch) } catch { return invalid() } })()
+  const byId = new Map<string, {group: typeof groups[number], target: typeof groups[number]['targets'][number]}[]>()
+  for (const group of groups) for (const target of group.targets) {
+    const list = byId.get(target.importId) || []
+    list.push({group,target})
+    byId.set(target.importId, list)
+  }
+  const periods = new Map<string, any>(), ids = [...byId.keys()]
+  for (let offset = 0; offset < ids.length; offset += historyBatchSize) {
+    const selected = ids.slice(offset, offset + historyBatchSize)
+    const targets: any[] = await FinanceImport.find({ ownerId: batch.ownerId, accountId: batch.accountId, _id: { $in: selected } }).select(referenceFields).lean()
+    if (targets.length !== selected.length) invalid()
+    for (const prior of targets) {
+      const id = String(prior._id)
+      try { for (const {group,target} of byId.get(id)!) verifySourceReferenceTarget(batch, group, target, prior) }
+      catch { invalid() }
+      periods.set(id,prior.period)
+    }
+  }
+  return groups.map(group => ({ ...group, description: batch.rows.find((r: any) => group.lines.includes(r.line)).description,
+    targets: group.targets.map(t => ({ ...t, period: periods.get(t.importId) })) }))
 }
 export function assertEditableImportRow(batch: any, line: number) {
   let reference
@@ -304,15 +320,30 @@ export async function acceptImport(ownerId: string, account: any, bytes: Buffer,
       }
       return duplicate(retry)
     }
-    // Date/fingerprint-only lookups miss bank corrections. Read the bounded
-    // account history, including final statements that confirm older forecasts.
-    const previous: any[] = await FinanceImport.find({ ownerId, accountId: account._id }).select('ownerId accountId hash rows sourceReferences period provider sourceStatus finalization forecastResolutions').limit(101).lean()
-    if (previous.length > 100) fail(409, 'Too many overlapping imports; review the source history first')
-    for (const prior of previous) await importSourceReferences(prior)
     const calendarEligible = importCalendarEligible(locked, parsed!)
     const data = { _id: new mongoose.Types.ObjectId(), ownerId, accountId: account._id, hash: parsed!.sha256, provider: account.provider || 'amex', sourceStatus: parsed!.sourceStatus, sourceFormat: parsed!.sourceFormat, sourceCapturedAt: parsed!.sourceCapturedAt, reconciliation: parsed!.reconciliation, originalName: (account.provider || 'amex') + '-activity.' + (parsed!.sourceFormat || 'csv'), bytes: bytes.length, encoding: parsed!.encoding, parserVersion: parsed!.parserVersion, period: parsed!.period, rows: parsed!.rows, rowCount: parsed!.rows.length, downloadedAt: new Date(), collectorId, ...(calendarEligible ? { calendar: { state: 'pending', at: new Date() } } : {}) }
-    const sourceReferences = buildSourceReferences(data, previous)
-    try { verifySourceReferences({ ...data, sourceReferences }, previous) } catch { fail(409, 'Overlapping purchase groups need source review before this file can be imported') }
+    // The lease serializes the complete scan with other account writers. Renew only a still-owned, live lease.
+    let renewAt = Date.now() + 20000
+    const sourceReferences = await buildPagedSourceReferences(data, async (phase, visit) => {
+      const filter = { ownerId, accountId: account._id, ...(phase === 'resolutions' ? {sourceStatus:'pending', forecastResolutions:{$exists:true}} : {}) }
+      const cursor = FinanceImport.find(filter).select(referenceFields).sort({_id:1}).lean().cursor({batchSize:historyBatchSize})
+      try {
+        for await (const prior of cursor) {
+          if (Date.now() >= renewAt) {
+            const renewed = await FinancialAccount.updateOne({ _id: account._id, ownerId, commitLease: lease, commitLeaseUntil: {$gt:new Date()} },
+              { $set: {commitLeaseUntil:new Date(Date.now()+60000)} })
+            if (!renewed.matchedCount) fail(409, 'Import lease expired; retry')
+            renewAt = Date.now() + 20000
+          }
+          if (phase === 'history') await importSourceReferences(prior)
+          visit(prior)
+        }
+      } finally { await cursor.close() }
+    }).catch((error: any) => {
+      if (error?.code === 'invalid-import-reference') fail(409, 'Overlapping purchase groups need source review before this file can be imported')
+      throw error
+    })
+    await importSourceReferences({ ...data, sourceReferences })
     const target = archivePath(parsed!.sha256); await mkdir(path.dirname(target), { recursive: true })
     const temporary = target + '.' + randomUUID() + '.partial'
     await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 })

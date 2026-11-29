@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {HEADERS, parseAmex, period} from '../shared/amex.mjs';
-import {buildSourceReferences, sourceReferenceGroups, verifySourceReferences, activeImportRows, purposeEvidence, forecastResolutions, resolutionTargetEligible} from '../shared/finance-import-overlap.mjs';
+import {buildSourceReferences, buildPagedSourceReferences, sourceReferenceGroups, verifySourceReferences, activeImportRows, purposeEvidence, forecastResolutions, resolutionTargetEligible} from '../shared/finance-import-overlap.mjs';
 import {parseCardImport} from '../shared/card-import.mjs';
 import {HEADERS as APLUS_HEADERS} from '../shared/aplus.mjs';
 import {aplusCapture} from './finance-pending-fixtures.mjs';
@@ -217,4 +217,31 @@ test('aplus exception: identical repeats pair as a group or one at a time; the r
  const two=withRecords(P,{...one.forecastResolutions,3:record('billed',[3],{importId:S._id,sourceHash:S.hash,lines:[3]})}),done={...S,sourceReferences:buildSourceReferences(S,[two])};
  assert.deepEqual([done.sourceReferences.groups.map(g=>[g.match,g.lines]),activeImportRows(done).map(r=>r.line),verifySourceReferences(done,[two]).length],[[['pending_resolution',[2]],['pending_resolution',[3]]],[4],2]);
  assert.throws(()=>verifySourceReferences(bound,[withRecords(P,{2:record('billed',[2,3],{importId:S._id,sourceHash:S.hash,lines:[2,3]}),3:record('billed',[3],{importId:S._id,sourceHash:S.hash,lines:[3]})})]),'every line of a grouped decision must carry the same record');
+});
+
+
+test('paged history retains legacy Amex originals, manual group decisions and exact target lines beyond one hundred files', async () => {
+  const P=pendingBatch('1',[row(),row()]);
+  // These old imports carry neither a provider nor sourceReferences. Supply independent rows on a supplementary card.
+  const fillers=Array.from({length:104},(_,i)=>({...finalBatch('2',[row('Other '+i,'100','23456')]),_id:(i+100).toString(16).padStart(24,'0')}));
+  const F=finalBatch('3',[row('Corrected name','133'),row('Corrected name','133'),row()]);
+  const target={importId:F._id,sourceHash:F.hash,lines:[2,3]};
+  const decision=record('billed',[2,3],target);
+  const prior=withRecords(P,{2:decision,3:decision});
+  const history=[prior,...fillers];
+  const paged=batch=>buildPagedSourceReferences(batch, async (phase,visit)=>{
+    for(let offset=0;offset<history.length;offset+=4)
+      for(const source of structuredClone(history.slice(offset,offset+4)))
+        if(phase!=='resolutions'||source.forecastResolutions)visit(source);
+  });
+  const bindings=await paged(F);
+  assert.deepEqual(bindings,buildSourceReferences(F,history));
+  assert.deepEqual(bindings.groups.map(shape),[['pending_resolution','existing_import',[2,3],[[P._id,[2,3]]]]]);
+  verifySourceReferences({...F,sourceReferences:bindings},history);
+  history.push({...F,sourceReferences:bindings});
+  const next=finalBatch('4',[row()]);
+  const later=await paged(next);
+  assert.deepEqual(later,buildSourceReferences(next,history));
+  assert.deepEqual(later.groups.map(shape),[[undefined,'existing_import',[2],[[F._id,[4]]]]]);
+  verifySourceReferences({...next,sourceReferences:later},history);
 });

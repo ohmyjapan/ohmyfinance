@@ -4,6 +4,8 @@ export function sourceReferenceGroups(batch: any): SourceReference[];
 export function forecastResolutions(batch: any): Map<number, ForecastResolution>;
 export function resolutionTargetEligible(forecast: any, target: any): boolean;
 export function buildSourceReferences(batch: any, previous: any[], history?: any[]): { version: number; sourceHash: string; groups: SourceReference[] };
+export function buildPagedSourceReferences(batch: any, readPhase: (phase: 'history' | 'resolutions' | 'purchases' | 'review', visit: (prior: any) => void) => Promise<void>): Promise<ReturnType<typeof buildSourceReferences>>;
+export function verifySourceReferenceTarget(batch: any, group: SourceReference, target: SourceReference['targets'][number], prior: any): void;
 export function verifySourceReferences(batch: any, targets: any[]): SourceReference[];
 export function activeImportRows(batch: any): any[];
 export function sourceReferenceAt(batch: any, line: number): SourceReference | null;

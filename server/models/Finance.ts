@@ -70,6 +70,7 @@ const batch = new Schema({
   calendar: Schema.Types.Mixed
 }, common)
 batch.index({ accountId: 1, hash: 1 }, { unique: true })
+batch.index({ ownerId: 1, accountId: 1, _id: 1 })
 
 // One issuer billing notice per reading account and Gmail message id (plan omf-calendar-gmail-build-20261015 §2 S8 NEW
 // FinanceNotice): the parsed claims and the body hash only — no raw mail body is stored anywhere. `calendar` is the

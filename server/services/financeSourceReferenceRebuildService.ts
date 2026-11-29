@@ -17,7 +17,7 @@ export const MAX_IMPORTS = 100
 export type RelatedRows = { entries: any[]; drafts: any[]; links: any[]; documents: any[] }
 export type RebuildPlan = ReturnType<typeof planSourceReferenceRebuild>
 
-/** Every import of one owned account, oldest first (creation order is ObjectId order), as full documents. Fails closed above 100 like acceptImport. */
+/** Every import of one owned account, oldest first (creation order is ObjectId order), as full documents. The owner-initiated rebuild and forecast edit are independently bounded at 100 imports. */
 export async function accountImports(ownerId: string, accountId: any): Promise<any[]> {
   const imports: any[] = await FinanceImport.find({ ownerId, accountId }).sort({ _id: 1 }).limit(MAX_IMPORTS + 1).lean()
   if (imports.length > MAX_IMPORTS) fail(409, 'Too many imports in this account; review the source history first')

@@ -1,7 +1,7 @@
 import { isPending, isFinalStatement, pendingGroupKey, samePendingPurchases, pendingReviewCandidate } from './finance-pending.mjs';
 // File occurrences are not bank transaction IDs. Reuse an entire matching group;
 // never choose one saved draft arbitrarily from identical purchases.
-const fail = () => { throw Error('Import source references do not match the original files'); };
+const fail = () => { throw Object.assign(Error('Import source references do not match the original files'), { code: 'invalid-import-reference' }); };
 const scope = (a, b) => String(a.ownerId) === String(b.ownerId) && String(a.accountId) === String(b.accountId);
 const groups = (rows, keyFor = row => row.fingerprint) => {
   const result = new Map();
@@ -53,7 +53,6 @@ export function forecastResolutions(batch) {
   }
   return result;
 }
-const resolvedWhere = (prior, predicate) => { const set = new Set(); for (const [line, record] of forecastResolutions(prior)) if (predicate(record)) set.add(line); return set; };
 
 export function sourceReferenceGroups(batch) {
   const binding = batch.sourceReferences;
@@ -90,93 +89,97 @@ export function sourceReferenceGroups(batch) {
 // `previous` are the imports this batch may reference (the earlier ones); `history` is everything known about the account, including
 // statements imported later, whose exact groups settle a forecast for every other statement (S1). At import time both are the stored
 // account history; the creation-order rebuild passes the rebuilt earlier batches and the whole history.
-export function buildSourceReferences(batch, previous, history = previous) {
-  const others = list => list.filter(prior => scope(batch, prior) && String(prior._id) !== String(batch._id));
-  previous = others(previous); history = others(history);
-  const originals = new Map(previous.map(prior => [prior, activeImportRows(prior)]));
+// Each phase sees complete individual files. Between files it retains only row identities,
+// matching results and settlement periods. The rebuild and the paged importer run the same rules.
+function* matchingPhases(batch) {
   const identity = (id, line) => `${id}:${line}`;
   // Lines a finalized statement settled exactly, from the whole history: which statement did it, and its period for the recurrence rule.
-  const settled = new Map(), settle = (key, period, by) => { const entry = settled.get(key) || { period, by: new Set() }; entry.by.add(by); settled.set(key, entry); };
-  for (const prior of history) {
-    if (isPending(prior) && isFinalStatement(prior)) for (const row of activeImportRows(prior)) settle(identity(prior._id, row.line), prior.finalization.period, String(prior._id));
-    if (isFinalStatement(prior)) for (const group of sourceReferenceGroups(prior)) if (group.state === 'existing_import') for (const target of group.targets) for (const line of target.lines) settle(identity(target.importId, line), prior.finalization?.period || prior.period, String(prior._id));
-  }
+  const settled = new Map();
+  const settle = (key, period) => { if (!settled.has(key)) settled.set(key, period); };
+  yield { source: 'history', visit(prior) {
+    if (isPending(prior) && isFinalStatement(prior)) for (const row of activeImportRows(prior)) settle(identity(prior._id, row.line), prior.finalization.period);
+    if (isFinalStatement(prior)) for (const group of sourceReferenceGroups(prior)) if (group.state === 'existing_import') for (const target of group.targets) for (const line of target.lines) settle(identity(target.importId, line), prior.finalization?.period || prior.period);
+  } };
   // R1(b): the owner's billed decisions whose target is this statement become exact reference groups, ahead of every automatic rule. A
   // decision that no longer fits (rows gone, cards differ, the forecast settled exactly by another statement, rows already taken, a target
   // row the shared eligibility refuses) binds nothing; the rebuild report lists it as stale.
   const resolutionReferences = [], resolvedRows = new Set();
-  if (!isPending(batch)) for (const prior of previous) {
-    if (!isPending(prior)) continue;
-    const records = forecastResolutions(prior), active = new Set(originals.get(prior).map(r => r.line)), seen = new Set();
+  if (!isPending(batch)) yield { source: 'resolutions', visit(prior) {
+    if (!isPending(prior) || !prior.forecastResolutions) return;
+    const records = forecastResolutions(prior), active = new Set(activeImportRows(prior).map(r => r.line)), seen = new Set();
     for (const record of records.values()) {
       if (record.state !== 'billed' || record.target.importId !== String(batch._id) || record.target.sourceHash !== batch.hash) continue;
       const key = record.lines.join(','); if (seen.has(key)) continue; seen.add(key);
       const forecast = record.lines.map(line => prior.rows.find(r => r.line === line)), rows = record.target.lines.map(line => batch.rows.find(r => r.line === line));
-      const stale = !record.lines.every(line => sameDecision(records.get(line), record) && active.has(line) && ![...(settled.get(identity(prior._id, line))?.by || [])].some(id => id !== String(batch._id)))
+      const stale = !record.lines.every(line => sameDecision(records.get(line), record) && active.has(line) && !settled.has(identity(prior._id, line)))
         || rows.some(r => !r || resolvedRows.has(r.line)) || forecast.some((r, i) => !resolutionTargetEligible(r, rows[i]));
       if (stale) continue;
       for (const r of rows) resolvedRows.add(r.line);
       resolutionReferences.push({ match: 'pending_resolution', fingerprint: `resolution:${prior._id}:${key}`, lines: lines(rows), state: 'existing_import', targets: [{ importId: String(prior._id), sourceHash: prior.hash, lines: lines(forecast) }] });
     }
-  }
+  } };
   const free = batch.rows.filter(r => !resolvedRows.has(r.line));
   const pendingRows = groups(free, row => pendingGroupKey(batch, row));
   const pendingGroups = new Map([...pendingRows.keys()].map(key => [key, []]));
   // A forecast the owner billed as another statement's rows is consumed: no statement matches it again, neither through the pending
   // groups nor through the Amex fingerprint (shared by a snapshot row and its statement row). A repeated snapshot still references it.
-  const consumed = new Map(previous.map(prior => [prior, isPending(batch) ? new Set() : resolvedWhere(prior, record => record.state === 'billed')]));
-  for (const prior of previous) {
-    if (!(isPending(batch) || isPending(prior))) continue;
-    for (const [key, matching] of groups(originals.get(prior).filter(r => !consumed.get(prior).has(r.line)), row => pendingGroupKey(prior, row))) {
-      if (pendingGroups.has(key)) pendingGroups.get(key).push({ prior, rows: matching });
-    }
-  }
-  const pendingReferences = [...pendingGroups].filter(([, candidates]) => candidates.length).map(([fingerprint, candidates]) => {
-    const rows = pendingRows.get(fingerprint), exact = list => list.length === 1 && samePendingPurchases(rows, list[0].rows);
-    // READBACK B1: a closed forecast binds a statement only exactly (the exact bill outranks and supersedes the record); otherwise it holds
-    // nothing, so the statement's rows are compared with the forecasts the owner left open.
-    if (!isPending(batch) && !exact(candidates)) {
-      candidates = candidates.map(c => { const closed = resolvedWhere(c.prior, record => record.state === 'closed'), kept = c.rows.filter(r => !closed.has(r.line)); return kept.length ? { prior: c.prior, rows: kept } : null; }).filter(Boolean);
-      if (!candidates.length) return null;
-    }
-    return { match: 'pending_purchase', fingerprint, lines: lines(rows), state: exact(candidates) ? 'existing_import' : 'source_overlap_review',
-      targets: candidates.map(c => ({ importId: String(c.prior._id), sourceHash: c.prior.hash, lines: lines(c.rows) })).sort((a, b) => a.importId.localeCompare(b.importId)) };
-  }).filter(Boolean);
-  const pendingLines = new Set(pendingReferences.flatMap(g => g.lines));
   const current = groups(free), candidates = new Map();
-  for (const prior of previous) {
-    if (!scope(batch, prior) || String(prior._id) === String(batch._id)) continue;
-    const inherited = new Set(sourceReferenceGroups(prior).flatMap(g => g.lines));
-    for (const [fingerprint, rows] of groups(prior.rows)) {
-      if (!current.has(fingerprint) || rows.some(r => inherited.has(r.line) || consumed.get(prior).has(r.line)) || current.get(fingerprint).some(r => pendingLines.has(r.line))) continue;
-      if (!candidates.has(fingerprint)) candidates.set(fingerprint, []);
-      candidates.get(fingerprint).push({ importId: String(prior._id), sourceHash: prior.hash, lines: lines(rows) });
+  const target = (prior, rows) => ({ importId: String(prior._id), sourceHash: prior.hash, lines: lines(rows) });
+  const sorted = targets => targets.sort((a, b) => a.importId.localeCompare(b.importId));
+  yield { source: 'purchases', visit(prior) {
+    const bindings = sourceReferenceGroups(prior), decisions = forecastResolutions(prior);
+    const inherited = new Set(bindings.flatMap(g => g.lines));
+    const consumed = row => !isPending(batch) && decisions.get(row.line)?.state === 'billed';
+    if (isPending(batch) || isPending(prior)) {
+      const active = prior.rows.filter(row => !inherited.has(row.line) && !consumed(row));
+      for (const [key, matching] of groups(active, row => pendingGroupKey(prior, row))) {
+        const incoming = pendingRows.get(key);
+        if (!incoming) continue;
+        const open = matching.filter(row => decisions.get(row.line)?.state !== 'closed');
+        const summary = rows => ({ target: target(prior, rows), exact: samePendingPurchases(incoming, rows) });
+        const all = summary(matching);
+        pendingGroups.get(key).push({ all, open: open.length === matching.length ? all : open.length ? summary(open) : null });
+      }
     }
+    for (const [fingerprint, rows] of groups(prior.rows)) {
+      if (!current.has(fingerprint) || rows.some(r => inherited.has(r.line) || consumed(r))) continue;
+      if (!candidates.has(fingerprint)) candidates.set(fingerprint, []);
+      candidates.get(fingerprint).push(target(prior, rows));
+    }
+  } };
+  const pendingReferences = [];
+  for (const [fingerprint, matches] of pendingGroups) {
+    const exact = list => list.length === 1 && list[0].exact;
+    let eligible = matches.map(m => m.all);
+    // A closed forecast can bind exactly. Otherwise only the still-open rows compete.
+    if (!isPending(batch) && !exact(eligible)) eligible = matches.map(m => m.open).filter(Boolean);
+    if (eligible.length) pendingReferences.push({ match: 'pending_purchase', fingerprint, lines: lines(pendingRows.get(fingerprint)),
+      state: exact(eligible) ? 'existing_import' : 'source_overlap_review', targets: sorted(eligible.map(m => m.target)) });
   }
-  const references = [...resolutionReferences, ...pendingReferences, ...[...candidates].map(([fingerprint, targets]) => ({
-    fingerprint, lines: lines(current.get(fingerprint)),
-    state: targets.length === 1 && targets[0].lines.length === current.get(fingerprint).length ? 'existing_import' : 'source_overlap_review',
-    targets: targets.sort((a, b) => a.importId.localeCompare(b.importId))
-  }))];
+  const pendingLines = new Set(pendingReferences.flatMap(g => g.lines));
+  const references = [...resolutionReferences, ...pendingReferences];
+  for (const [fingerprint, targets] of candidates) {
+    const rows = current.get(fingerprint);
+    if (rows.some(row => pendingLines.has(row.line))) continue;
+    references.push({ fingerprint, lines: lines(rows), state: targets.length === 1 && targets[0].lines.length === rows.length ? 'existing_import' : 'source_overlap_review', targets: sorted(targets) });
+  }
   const matchedLines = new Set(references.flatMap(g => g.lines));
   const claimed = new Set();
   for (const group of references) if (group.state === 'existing_import') for (const target of group.targets) for (const line of target.lines) claimed.add(identity(target.importId, line));
   // A resolved forecast (billed or closed) is never a candidate target again: the owner's decision released its holds.
-  for (const prior of previous) for (const [line] of forecastResolutions(prior)) claimed.add(identity(prior._id, line));
-  const reviewReferences = [];
-  for (const [fingerprint] of pendingGroups) {
-    const rows = pendingRows.get(fingerprint);
-    if (rows.some(r => matchedLines.has(r.line))) continue;
-    const targets = [];
-    for (const prior of previous) {
-      const matching = originals.get(prior).filter(r => {
+  const unmatched = [...pendingRows].filter(([, rows]) => !rows.some(r => matchedLines.has(r.line)));
+  const reviewTargets = new Map(unmatched.map(([key]) => [key, []]));
+  if (unmatched.length) yield { source: 'review', visit(prior) {
+    const originals = activeImportRows(prior), decisions = forecastResolutions(prior);
+    for (const [fingerprint, rows] of unmatched) {
+      const matching = originals.filter(r => {
         const key = identity(prior._id, r.line);
-        if (claimed.has(key)) return false;
+        if (claimed.has(key) || decisions.has(r.line)) return false;
         if (isPending(prior) && settled.has(key)) {
           // A forecast a statement billed exactly is settled for every other statement. A closed forecast
           // can still recur in an older/revised snapshot; only activity after its confirmed period is independent of it.
           if (!isPending(batch)) return false;
-          const { period } = settled.get(key);
+          const period = settled.get(key);
           return pendingReviewCandidate({ ...batch, sourceStatus: 'pending' }, { ...rows[0], pendingPaymentMonth: rows[0].pendingPaymentMonth || rows[0].statementMonth }, { ...prior, sourceStatus: undefined, period }, { ...r, statementMonth: period.statementMonth });
         }
         // A statement whose coverage closed before the forecast's purchase date cannot be its bill (Aplus period.end is the month end,
@@ -184,49 +187,75 @@ export function buildSourceReferences(batch, previous, history = previous) {
         if (!isPending(batch) && isPending(prior) && batch.period?.end && batch.period.end < r.purchaseDate) return false;
         return pendingReviewCandidate(batch, rows[0], prior, r);
       });
-      if (matching.length) targets.push({ importId: String(prior._id), sourceHash: prior.hash, lines: lines(matching) });
+      if (matching.length) reviewTargets.get(fingerprint).push(target(prior, matching));
     }
-    if (targets.length) reviewReferences.push({ match: 'pending_candidate', fingerprint, lines: lines(rows), state: 'source_overlap_review', targets: targets.sort((a, b) => a.importId.localeCompare(b.importId)) });
+  } };
+  const reviewReferences = [];
+  for (const [fingerprint, targets] of reviewTargets) if (targets.length) {
+    reviewReferences.push({ match: 'pending_candidate', fingerprint, lines: lines(pendingRows.get(fingerprint)), state: 'source_overlap_review', targets: sorted(targets) });
   }
   const result = { version: resolutionReferences.length ? 4 : reviewReferences.length ? 3 : pendingReferences.length ? 2 : 1, sourceHash: batch.hash, groups: [...references, ...reviewReferences] };
   sourceReferenceGroups({ ...batch, sourceReferences: result });
   return result;
 }
 
+const otherSource = (batch, prior) => scope(batch, prior) && String(prior._id) !== String(batch._id);
+
+export function buildSourceReferences(batch, previous, history = previous) {
+  const phases = matchingPhases(batch);
+  for (let step = phases.next(); ; step = phases.next()) {
+    if (step.done) return step.value;
+    const { source, visit } = step.value;
+    for (const prior of source === 'history' ? history : previous) if (otherSource(batch, prior)) visit(prior);
+  }
+}
+
+export async function buildPagedSourceReferences(batch, readPhase) {
+  const phases = matchingPhases(batch);
+  for (let step = phases.next(); ; step = phases.next()) {
+    if (step.done) return step.value;
+    const { source, visit } = step.value;
+    await readPhase(source, prior => { if (otherSource(batch, prior)) visit(prior); });
+  }
+}
+
+export function verifySourceReferenceTarget(batch, group, target, prior) {
+  if (!prior || String(prior._id) !== target.importId || !scope(batch, prior) || prior.hash !== target.sourceHash) fail();
+  const resolved = forecastResolutions(prior), billed = line => resolved.get(line)?.state === 'billed';
+  // A complete canonical group is accepted with or without the prior's resolved lines: the binding written before a resolution and
+  // the one rebuilt after it both verify, so no write order can brick the account's reads.
+  const complete = (full, chosen) => equal(chosen, lines(full)) || equal(chosen, lines(full.filter(r => !billed(r.line)))) || equal(chosen, lines(full.filter(r => !resolved.has(r.line))));
+  if (group.match === 'pending_resolution') {
+    if (isPending(batch) || !isPending(prior)) fail();
+    const rows = batch.rows.filter(r => group.lines.includes(r.line)), forecast = prior.rows.filter(r => target.lines.includes(r.line));
+    if (rows.length !== group.lines.length || forecast.length !== target.lines.length || rows.length !== forecast.length) fail();
+    for (const line of target.lines) { const record = resolved.get(line); if (!record || record.state !== 'billed' || record.target.importId !== String(batch._id) || record.target.sourceHash !== batch.hash || !equal(record.target.lines, group.lines) || !equal(record.lines, target.lines)) fail(); }
+    if (rows.some((r, i) => !resolutionTargetEligible(forecast[i], r)) || sourceReferenceGroups(prior).some(g => g.lines.some(line => target.lines.includes(line)))) fail();
+    return;
+  }
+  if (group.match === 'pending_candidate') {
+    const rows = prior.rows.filter(r => target.lines.includes(r.line));
+    const current = batch.rows.find(r => group.lines.includes(r.line));
+    const keys = new Set(rows.map(r => pendingGroupKey(prior, r)));
+    // Preserve complete canonical groups, including repeated equal charges.
+    const whole = activeImportRows(prior).filter(r => keys.has(pendingGroupKey(prior, r)));
+    if (!equal(target.lines, lines(rows)) || !complete(whole, target.lines) || rows.some(r => !pendingReviewCandidate(batch, current, prior, r))) fail();
+    return;
+  }
+  const pending = group.match === 'pending_purchase';
+  const matching = prior.rows.filter(r => pending ? pendingGroupKey(prior, r) === group.fingerprint : r.fingerprint === group.fingerprint);
+  if (!(pending ? complete(matching, target.lines) : equal(target.lines, lines(matching))) || sourceReferenceGroups(prior).some(g => g.lines.some(line => target.lines.includes(line)))) fail();
+  if (pending) {
+    if (!(isPending(batch) || isPending(prior))) fail();
+    const exact = group.targets.length === 1 && samePendingPurchases(batch.rows.filter(r => group.lines.includes(r.line)), prior.rows.filter(r => target.lines.includes(r.line)));
+    if ((group.state === 'existing_import') !== exact) fail();
+  }
+}
+
 export function verifySourceReferences(batch, targets) {
   const result = sourceReferenceGroups(batch);
   for (const group of result) for (const target of group.targets) {
-    const prior = targets.find(b => String(b._id) === target.importId);
-    if (!prior || !scope(batch, prior) || prior.hash !== target.sourceHash) fail();
-    const resolved = forecastResolutions(prior), billed = line => resolved.get(line)?.state === 'billed';
-    // A complete canonical group is accepted with or without the prior's resolved lines: the binding written before a resolution and
-    // the one rebuilt after it both verify, so no write order can brick the account's reads.
-    const complete = (full, chosen) => equal(chosen, lines(full)) || equal(chosen, lines(full.filter(r => !billed(r.line)))) || equal(chosen, lines(full.filter(r => !resolved.has(r.line))));
-    if (group.match === 'pending_resolution') {
-      if (isPending(batch) || !isPending(prior)) fail();
-      const rows = batch.rows.filter(r => group.lines.includes(r.line)), forecast = prior.rows.filter(r => target.lines.includes(r.line));
-      if (rows.length !== group.lines.length || forecast.length !== target.lines.length || rows.length !== forecast.length) fail();
-      for (const line of target.lines) { const record = resolved.get(line); if (!record || record.state !== 'billed' || record.target.importId !== String(batch._id) || record.target.sourceHash !== batch.hash || !equal(record.target.lines, group.lines) || !equal(record.lines, target.lines)) fail(); }
-      if (rows.some((r, i) => !resolutionTargetEligible(forecast[i], r)) || sourceReferenceGroups(prior).some(g => g.lines.some(line => target.lines.includes(line)))) fail();
-      continue;
-    }
-    if (group.match === 'pending_candidate') {
-      const rows = prior.rows.filter(r => target.lines.includes(r.line));
-      const current = batch.rows.find(r => group.lines.includes(r.line));
-      const keys = new Set(rows.map(r => pendingGroupKey(prior, r)));
-      // Preserve complete canonical groups, including repeated equal charges.
-      const whole = activeImportRows(prior).filter(r => keys.has(pendingGroupKey(prior, r)));
-      if (!equal(target.lines, lines(rows)) || !complete(whole, target.lines) || rows.some(r => !pendingReviewCandidate(batch, current, prior, r))) fail();
-      continue;
-    }
-    const pending = group.match === 'pending_purchase';
-    const matching = prior.rows.filter(r => pending ? pendingGroupKey(prior, r) === group.fingerprint : r.fingerprint === group.fingerprint);
-    if (!(pending ? complete(matching, target.lines) : equal(target.lines, lines(matching))) || sourceReferenceGroups(prior).some(g => g.lines.some(line => target.lines.includes(line)))) fail();
-    if (pending) {
-      if (!(isPending(batch) || isPending(prior))) fail();
-      const exact = group.targets.length === 1 && samePendingPurchases(batch.rows.filter(r => group.lines.includes(r.line)), prior.rows.filter(r => target.lines.includes(r.line)));
-      if ((group.state === 'existing_import') !== exact) fail();
-    }
+    verifySourceReferenceTarget(batch, group, target, targets.find(b => String(b._id) === target.importId));
   }
   return result;
 }
