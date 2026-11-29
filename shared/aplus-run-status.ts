@@ -92,13 +92,13 @@ export function readAplusRecovery(state:string, input:any): AplusStage | null {
   const count=(n:unknown) => typeof n==='number' && Number.isSafeInteger(n) && n>=0 && n<=999999
   const months=(list:unknown): list is string[] => Array.isArray(list) && list.length<=1200 &&
     list.every(m=>typeof m==='string' && m.length===7 && /^20\d{2}-(?:0[1-9]|1[0-2])$/.test(m))
-  const {statementFiles,pendingFiles,registered,reconciled,pendingReconciled,conflictMonths,unrestoredMonths,collectionFailed,unavailableMonths}=input
+  const {statementFiles,pendingFiles,registered,reconciled,pendingReconciled,conflictMonths,unrestoredMonths,collectionFailed,unavailableMonths,failedMonth}=input
   if (![statementFiles,pendingFiles,registered,reconciled,pendingReconciled].every(count) || !months(conflictMonths) || !months(unrestoredMonths) ||
-      typeof collectionFailed!=='boolean' || (unavailableMonths!==undefined && !months(unavailableMonths))) return null
+      typeof collectionFailed!=='boolean' || (failedMonth!==undefined && (!collectionFailed || !months([failedMonth]))) || (unavailableMonths!==undefined && !months(unavailableMonths))) return null
   if ((collectionFailed || !!conflictMonths.length || !!unrestoredMonths.length)!==(state==='failed')) return null
   const unique=(values:string[])=>[...new Set(values)].sort().reverse()
   return {attempt:'legacy-terminal', stage:'complete', outcome:state==='failed'?'failed':unavailableMonths?.length?'unavailable':'succeeded',
-    statementFiles,pendingFiles,...(unavailableMonths!==undefined?{unavailableMonths:unique(unavailableMonths)}:{}),
+    statementFiles,pendingFiles,...(failedMonth ? {month:failedMonth} : {}),...(unavailableMonths!==undefined?{unavailableMonths:unique(unavailableMonths)}:{}),
     recovery:{registered,reconciled,pendingReconciled,conflictMonths:unique(conflictMonths),unrestoredMonths:unique(unrestoredMonths),collectionFailed}}
 }
 
