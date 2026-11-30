@@ -202,9 +202,10 @@ async function main(){
     return {status:response.status,data};
    }catch(error){if(ASSISTANT_ONLY)console.error('REQUEST_FAILED '+JSON.stringify({method,path:route.split('?')[0],elapsedMs:Date.now()-started,budgetMs:REQUEST_BUDGET_MS,error:String(error?.name||'Error')}));throw error;}
   }
-  const register=async email=>{const r=await call('/api/auth/register',{method:'POST',body:{email,password:'Synthetic-password-Only1!',name:'Finance test'}});assert.equal(r.status,200,JSON.stringify(r));return r.data.tokens.accessToken;};
-  let token=await register('finance-a@example.invalid'),other=await register('finance-b@example.invalid');
-  if(process.env.OMF_TEST_ACCOUNT_HEALTH_ONLY){await require('./finance-account-health-integration.cjs')({db,call,token,other,origin,uri,pass});return;}
+  const register=async email=>{const r=await call('/api/auth/register',{method:'POST',body:{email,password:'Synthetic-password-Only1!',name:'Finance test'}});assert.equal(r.status,200);return r.data;};
+  const primary=await register('finance-a@example.invalid'),secondary=await register('finance-b@example.invalid');
+  let token=primary.tokens.accessToken,other=secondary.tokens.accessToken;
+  if(process.env.OMF_TEST_ACCOUNT_HEALTH_ONLY){await require('./finance-account-health-integration.cjs')({db,call,token,other,primary,secondary,origin,uri,pass});return;}
   const unselectedToken=token;
   const masterCompany=new ObjectId(),masterOwner=(await db.collection('users').findOne({email:'finance-a@example.invalid'}))._id;
   await db.collection('organizations').insertOne({_id:masterCompany,name:'Synthetic master company',slug:'finance-master-company',isActive:true,members:[{userId:masterOwner,role:'owner',joinedAt:new Date()}]});

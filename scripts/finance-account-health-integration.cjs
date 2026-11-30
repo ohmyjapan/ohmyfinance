@@ -3,7 +3,7 @@ const { ObjectId } = require('mongodb')
 
 // Run via OMF_TEST_ACCOUNT_HEALTH_ONLY=1 node scripts/finance-integration.cjs.
 // The parent owns the loopback server, two synthetic users and disposable database.
-module.exports = async function accountHealthTest({ db, call, token, other, origin, uri, pass }) {
+module.exports = async function accountHealthTest({ db, call, token, other, primary, secondary, origin, uri, pass }) {
   const path = '/api/finance/account-health'
   const get = async (who = token) => {
     const reply = await call(path, { token:who })
@@ -93,6 +93,34 @@ module.exports = async function accountHealthTest({ db, call, token, other, orig
   }
   pass('a failed optional Amex recent check stays separate; two competing daily ticks preserve one Aplus failure and queue one successor')
 
+  // First dashboard visit after an upgrade. Older accounts have no saved health or enable time.
+  const cards = db.collection('financialaccounts'), hour = 3600000, now = Date.now()
+  const amexLegacy = (await write(card,{name:'旧形式 Amex',primaryCard:'91234',cardIdentifiers:['91234'],
+    otpRecipient:'finance@example.invalid',otpMailbox:'finance@example.invalid'})).account
+  const aplusLegacy = (await write(card,{name:'旧形式 Aplus',provider:'aplus',primaryCard:'4321',cardIdentifiers:['4321']})).account
+  const oldCard = {autoSync:enabled,createdAt:new Date(now-500*hour)}
+  const settledAt = now-2*hour
+  await cards.updateOne({_id:new ObjectId(amexLegacy._id)},{$set:{...oldCard,jobId:'closed-amex',jobState:'complete',
+    jobLeaseUntil:new Date(settledAt+180000)}})
+  // Four daily successes follow a 72-hour gap. A repeated report for one job counts once.
+  const history = [150,78,54,30,6].map(hours=>({jobId:'closed-'+hours,state:'complete',at:new Date(now-hours*hour)})).reverse()
+  const aplusFilter = {_id:new ObjectId(aplusLegacy._id)}
+  await cards.updateOne(aplusFilter,{$set:{...oldCard,jobId:history[0].jobId,jobState:'complete',
+    jobLeaseUntil:new Date(+history[0].at+180000),aplusRunHistory:[history[0],...history]}})
+  const firstVisit = await get()
+  const amexLane = firstVisit.find(a=>a.id===amexLegacy._id).lanes[0]
+  assert.deepEqual([amexLane.signal,amexLane.lastSuccess,amexLane.recent],['green',settledAt,[{at:settledAt,state:'complete'}]])
+  const aplusLane = firstVisit.find(a=>a.id===aplusLegacy._id).lanes[0]
+  assert.deepEqual([aplusLane.signal,aplusLane.stale,aplusLane.recovery,aplusLane.lastSuccess],['red',false,4,+history[0].at])
+  assert.deepEqual(aplusLane.recent,history.map(event=>({at:+event.at,state:'complete'})))
+  const fifth = {jobId:'closed-fifth',state:'complete',at:new Date(now)}
+  await cards.updateOne(aplusFilter,{$push:{aplusRunHistory:{$each:[fifth],$position:0}},
+    $set:{jobId:fifth.jobId,jobLeaseUntil:new Date(now+180000)}})
+  const recovered = (await get()).find(a=>a.id===aplusLegacy._id).lanes[0]
+  assert.deepEqual([recovered.signal,recovered.recovery,recovered.lastSuccess],['green',0,now])
+  assert.equal(await cards.countDocuments({_id:{$in:[aplusFilter._id,new ObjectId(amexLegacy._id)]},statementHealth:{$exists:true}}),0)
+  pass('first view of legacy Amex and Aplus uses dated evidence: latest closed Amex, 72-hour Aplus gap, duplicate reports and fifth-success recovery')
+
   const banks = db.collection('financebankaccounts'), jobs = db.collection('financebankjobs')
   const bankId = new ObjectId(bank.id), ownerId = new ObjectId(account.ownerId)
   const serverNow = Date.now(), start = serverNow - 6*3600000
@@ -127,7 +155,10 @@ module.exports = async function accountHealthTest({ db, call, token, other, orig
       args:['--disable-background-networking','--no-first-run']})
     try {
       const page = await browser.newPage()
-      await page.evaluateOnNewDocument(access => {localStorage.setItem('auth_token',access);localStorage.setItem('theme','light')},token)
+      await page.evaluateOnNewDocument(session => {
+        localStorage.setItem('ohmyfinance_session',JSON.stringify(session))
+        localStorage.setItem('theme','light')
+      },{sessionId:'primary',tokens:primary.tokens,user:primary.user})
       await page.setViewport({width:1280,height:900})
       await page.goto(origin+'/',{waitUntil:'domcontentloaded'})
       const panel = 'section[aria-labelledby="collection-health-title"]'
@@ -149,21 +180,79 @@ module.exports = async function accountHealthTest({ db, call, token, other, orig
         if (label === 'mobile') { await first.focus(); await page.keyboard.press('Enter') }
         if (process.env.OMF_HEALTH_TEST_OUTPUT) await (await page.$(panel)).screenshot({path:require('path').join(process.env.OMF_HEALTH_TEST_OUTPUT,label+'.png')})
       }
-      let unavailable = true
+      // A real renewal in a second tab delivers the same storage event the OMF session store consumes.
+      const sessionTab = await browser.newPage()
+      await sessionTab.goto(origin+'/api/health')
+      await page.bringToFront()
+      await first.focus()
+      await page.keyboard.press('Enter')
+      await page.waitForSelector(panel+' details[open] .history',{visible:true})
+      const openReport = () => page.$eval(panel,node=>[
+        node.querySelector('details.account[open] summary')?.textContent,
+        node.querySelector('footer > p')?.textContent,
+      ])
+      const beforeRenewal = await openReport()
+      let reply = 'unavailable', held
+      const nextRequest = () => new Promise((resolve,reject)=>{
+        const timeout=setTimeout(()=>reject(new Error('Dashboard did not request the new report within 10 seconds')),10000)
+        held=request=>{clearTimeout(timeout);resolve(request)}
+      })
       await page.setRequestInterception(true)
-      page.on('request',r=>r.url().includes(path)
-        ? r.respond(unavailable ? {status:503,body:'unavailable'} : {status:200,contentType:'application/json',body:JSON.stringify({accounts:[],checkedAt:Date.now()})})
-        : r.continue())
+      page.on('request',r=>{
+        if (!r.url().endsWith(path)) return r.continue()
+        if (held) { const resolve=held; held=undefined; resolve(r); return }
+        if (reply==='unavailable') return r.respond({status:503,body:'unavailable'})
+        if (reply==='empty') return r.respond({status:200,contentType:'application/json',body:JSON.stringify({accounts:[],checkedAt:Date.now()})})
+        return r.continue()
+      })
+      const renewed = await sessionTab.evaluate(async () => {
+        const session=JSON.parse(localStorage.getItem('ohmyfinance_session'))
+        const r=await fetch('/api/auth/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({refreshToken:session.tokens.refreshToken})})
+        if (!r.ok) return false
+        const {tokens}=await r.json()
+        if (tokens.accessToken===session.tokens.accessToken) return false
+        localStorage.setItem('ohmyfinance_session',JSON.stringify({...session,tokens}))
+        return true
+      })
+      assert.equal(renewed,true)
+      await page.waitForSelector(panel+' [role="alert"]')
+      assert.deepEqual(await openReport(),beforeRenewal)
+      assert.equal(await page.$(panel+' [role="status"]'),null)
+      reply='live'
       const button = await page.$(panel+' button')
       await button.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
       await page.click(panel+' button')
-      await page.waitForSelector(panel+' [role="alert"]')
-      assert.ok(await page.$(panel+' summary'))
-      unavailable = false
+      await page.waitForSelector(panel+' [role="alert"]',{hidden:true})
+      assert.equal((await openReport())[0],beforeRenewal[0])
+
+      // Hold both HTTP requests across a real owner switch. The old response arrives last.
+      const pendingOld = nextRequest()
+      await page.click(panel+' button')
+      const oldRequest = await pendingOld
+      const pendingNew = nextRequest()
+      await sessionTab.evaluate(session=>localStorage.setItem('ohmyfinance_session',JSON.stringify(session)),
+        {sessionId:'secondary',tokens:secondary.tokens,user:secondary.user})
+      const newRequest = await pendingNew
+      await page.waitForSelector(panel+' [role="status"]')
+      assert.equal(await page.$(panel+' details.account'),null)
+      await newRequest.continue()
+      const onlySecondary = selector => {
+        const rows=document.querySelectorAll(selector+' details.account')
+        return rows.length===1 && rows[0].textContent.includes('別のお客様の口座')
+      }
+      await page.waitForFunction(onlySecondary,{},panel)
+      const oldResponse=page.waitForResponse(r=>r.request()===oldRequest)
+      await oldRequest.continue()
+      const late=await oldResponse
+      assert.equal(late.status(),200)
+      assert.ok((await late.json()).accounts.some(a=>a.name==='営業口座'))
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))))
+      assert.equal(await page.evaluate(onlySecondary,panel),true)
+      reply='empty'
       await page.click(panel+' button')
       await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('登録された銀行口座・カードはまだありません。'),{},panel)
       assert.equal(await page.$(panel+' summary'),null)
-      pass('authenticated home renders on desktop and mobile, keyboard details work, failed refresh preserves the dated report')
+      pass('desktop and mobile home: dated report and open row survive session renewal and request failure; an owner switch clears old rows and ignores the late reply')
     } finally { await browser.close() }
   }
 }

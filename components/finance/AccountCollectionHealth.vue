@@ -65,6 +65,7 @@
 <script setup lang="ts">
 import { ChevronDown, RefreshCw } from 'lucide-vue-next'
 import { useUserStore } from '~/stores/user'
+import { tokenClaims } from '~/utils/auth-session'
 import type { accountHealth } from '~/server/services/financeAccountHealth'
 
 type Report = Awaited<ReturnType<typeof accountHealth>>
@@ -113,12 +114,17 @@ let interval: ReturnType<typeof setInterval>
 let stop: (() => void) | undefined
 onMounted(() => {
   user.initAuth()
-  stop = watch(() => user.token, () => {
+  stop = watch(() => user.token, (token, previous) => {
     generation++
     busy.value = false
-    report.value = null
-    error.value = false
-    void refresh()
+    const owner = tokenClaims(token)?.userId
+    if (!owner || owner !== tokenClaims(previous)?.userId) {
+      report.value = null
+      error.value = false
+    }
+    // The store sets the token before the session ID on an account switch.
+    // Clear the old owner's rows immediately, then fetch with the settled session.
+    void nextTick(refresh)
   }, { immediate:true, flush:'sync' })
   interval = setInterval(whenVisible, 60000)
   document.addEventListener('visibilitychange', whenVisible)

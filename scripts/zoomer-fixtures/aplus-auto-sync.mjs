@@ -214,6 +214,8 @@ try {
     const text = await response.text(); let data: any; try { data = JSON.parse(text); } catch { data = text; } return { status: response.status, data, message: data?.data?.message || data?.statusMessage || '' };
   };
   const id = String(account._id);
+  const lastQueuedJobId = (await read()).autoSync.lastQueuedJobId;
+  assert.match(lastQueuedJobId, /^[0-9a-f-]{36}$/);
   await FinancialAccount.updateOne({ _id: account._id }, { $set: { 'autoSync.enabled': false, 'autoSync.hour': 9, 'autoSync.lastQueuedDay': '2026-10-01' } });
   const saved = await call('accounts/' + id + '/auto-sync', { method: 'PUT', body: { enabled: true, hour: 7 } });
   assert.equal(saved.status, 200, JSON.stringify(saved)); assert.deepEqual(saved.data, { autoSync: { enabled: true, hour: 7 } });
@@ -235,8 +237,11 @@ try {
   assert.equal((await call('accounts/' + String(foreign._id) + '/auto-sync', { method: 'PUT', body: { enabled: true, hour: 9 } })).status, 404);
   assert.equal((await FinancialAccount.findById(foreign._id).lean() as any).autoSync.enabled, false);
   const listed = await call('accounts'); assert.equal(listed.status, 200);
-  assert.deepEqual(listed.data.accounts.find((a: any) => a._id === id).autoSync, { enabled: true, hour: 7, lastQueuedDay: '2026-10-01' });
-  assert.deepEqual(listed.data.accounts.find((a: any) => a._id === String(amex._id)).autoSync, { enabled: true, hour: 8 });
+  const amexRow: any = await FinancialAccount.findById(amex._id).lean();
+  assert.deepEqual(listed.data.accounts.find((a: any) => a._id === id).autoSync,
+    { enabled: true, hour: 7, lastQueuedDay: '2026-10-01', lastQueuedJobId, enabledSince: row.autoSync.enabledSince.toISOString() });
+  assert.deepEqual(listed.data.accounts.find((a: any) => a._id === String(amex._id)).autoSync,
+    { enabled: true, hour: 8, enabledSince: amexRow.autoSync.enabledSince.toISOString() });
   pass('S2 PUT auto-sync saves enabled/hour by dotted $set (lastQueuedDay kept) for Aplus and, by plan omf-card-handover-20261030, Amex; refuses hour 24, "9", a non-boolean, an unsupported provider, no token and a foreign account; the shared write without the route opt-in (owner Navi) stays Aplus-only; GET accounts carries autoSync');
   const fiscal = { start: '2026-11-01', end: '2027-10-31' };
   const setting = await call('accounts/' + id + '/fiscal-period', { method: 'PUT', body: fiscal }); assert.equal(setting.status, 200, JSON.stringify(setting));
