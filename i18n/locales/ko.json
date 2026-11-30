@@ -1,6 +1,16 @@
 {
   "collectionHealth": {
     "title": "은행·카드 자동 수집 상태",
+    "accounts": "계좌·카드",
+    "statementsShort": "거래 내역",
+    "balanceShort": "잔액",
+    "noBalance": "잔액 확인 대상 아님",
+    "legend": "상태 표시 안내",
+    "attentionCount": "전체 {total}개 중 {count}개를 확인해 주세요",
+    "allHealthy": "전체 {total}개가 정상입니다",
+    "registered": "등록된 계좌·카드 {total}개",
+    "lateShort": "48시간 넘게 갱신되지 않음",
+    "recoveringShort": "복구 중 (연속 {n}/5회 성공)",
     "updated": "마지막 확인 {time} (일본 시간)",
     "refresh": "새로고침",
     "staleReport": "새로고침에 실패했습니다. 마지막으로 확인한 결과를 표시합니다.",

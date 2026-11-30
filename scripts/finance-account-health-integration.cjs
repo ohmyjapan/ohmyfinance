@@ -132,6 +132,13 @@ module.exports = async function accountHealthTest({ db, call, token, other, orig
       await page.goto(origin+'/',{waitUntil:'domcontentloaded'})
       const panel = 'section[aria-labelledby="collection-health-title"]'
       await page.waitForSelector(panel+' summary [data-signal="red"]',{timeout:45000})
+      assert.equal(await page.$$(panel+' details[open]').then(rows=>rows.length),0)
+      const degraded = await page.$$eval(panel+' .account > summary', rows => {
+        const account = rows.find(row => row.textContent.includes('営業口座'))
+        return [account?.querySelector('.statement')?.textContent,account?.querySelector('.balance')?.textContent]
+      })
+      assert.match(degraded[0],/6/)
+      assert.match(degraded[1],/正常/)
       const first = await page.$(panel+' details:has(.history) > summary')
       await first.focus()
       await page.keyboard.press('Enter')

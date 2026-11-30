@@ -1,6 +1,16 @@
 {
   "collectionHealth": {
     "title": "銀行・カードの取得状況",
+    "accounts": "口座・カード",
+    "statementsShort": "明細",
+    "balanceShort": "残高",
+    "noBalance": "残高確認は対象外",
+    "legend": "色の見方",
+    "attentionCount": "{total}件中{count}件で確認が必要です",
+    "allHealthy": "全{total}件が正常です",
+    "registered": "登録済み {total}件",
+    "lateShort": "48時間を超えて未更新",
+    "recoveringShort": "復旧中（{n}/5回成功）",
     "updated": "最終確認 {time}（日本時間）",
     "refresh": "更新",
     "staleReport": "更新できませんでした。前回確認した結果を表示しています。",
