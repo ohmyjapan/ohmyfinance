@@ -1,3 +1,4 @@
+import { replaceCardJob } from './financeAccountHealth'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, writeFile, readFile, link, unlink } from 'node:fs/promises'
 import path from 'node:path'
@@ -145,7 +146,7 @@ export async function queueSync(ownerId: string, account: any, operation?: { ope
   const recent = source === 'recent'
   if (recent && !await FinanceCollector.exists({ ownerId, accountIds: account._id, revokedAt: null, capabilities: AMEX_RECENT_CAPABILITY })) fail(409, RECENT_UNSUPPORTED)
   const jobId = randomUUID(), requestedAt = new Date()
-  const updated = await FinancialAccount.findOneAndUpdate({ _id: account._id, ownerId, active: true, $or: [{ jobState: { $nin: ['queued','running','verification_required'] } }, { jobLeaseUntil: { $lt: new Date() }, jobState: { $ne: 'queued' } }] }, { $set: { jobId, jobState: 'queued', jobRequestedAt: requestedAt, lastMessage: 'Waiting for collector', ...(recent ? { jobSource: 'recent' } : {}), ...(operation ? { jobOperation: { operationId: operation.operationId, jobId, at: requestedAt } } : {}) }, $unset: { aplusCancelledDispatches: '', jobLeaseUntil: '', jobDeviceId: '', ...(recent ? {} : { jobSource: '' }) } }, { new: true })
+  const updated = await replaceCardJob({ _id: account._id, ownerId, active: true, $or: [{ jobState: { $nin: ['queued','running','verification_required'] } }, { jobLeaseUntil: { $lt: new Date() }, jobState: { $ne: 'queued' } }] }, { $set: { jobId, jobState: 'queued', jobRequestedAt: requestedAt, lastMessage: 'Waiting for collector', ...(recent ? { jobSource: 'recent' } : {}), ...(operation ? { jobOperation: { operationId: operation.operationId, jobId, at: requestedAt } } : {}) }, $unset: { aplusCancelledDispatches: '', jobLeaseUntil: '', jobDeviceId: '', ...(recent ? {} : { jobSource: '' }) } })
   if (!updated) fail(409, 'A synchronization is already queued or running')
   return updated
 }
@@ -156,7 +157,13 @@ export async function queueSync(ownerId: string, account: any, operation?: { ope
 export async function saveAutoSync(ownerId: string, account: any, body: any, operation?: { operationId: string } | null, { providers = ['aplus'] }: { providers?: readonly string[] } = {}) {
   if (!providers.includes(account.provider)) fail(400, providers.includes('amex') ? 'Amex or Aplus account required' : 'Aplus account required') // guard:auto-sync-providers
   const input = autoSyncInput(body)
-  await FinancialAccount.updateOne({ _id: account._id, ownerId }, { $set: { 'autoSync.enabled': input.enabled, 'autoSync.hour': input.hour, ...(operation ? { autoSyncOperation: { operationId: operation.operationId, enabled: input.enabled, hour: input.hour, at: new Date() } } : {}) } })
+  await FinancialAccount.updateOne({ _id: account._id, ownerId }, [{ $set: {
+    'autoSync.enabled': input.enabled, 'autoSync.hour': input.hour,
+    'autoSync.enabledSince': input.enabled
+      ? { $cond: ['$autoSync.enabled', { $ifNull: ['$autoSync.enabledSince', '$$REMOVE'] }, '$$NOW'] }
+      : '$$REMOVE',
+    ...(operation ? { autoSyncOperation: { $literal: { operationId: operation.operationId, enabled: input.enabled, hour: input.hour, at: new Date() } } } : {}),
+  } }])
   return { autoSync: input }
 }
 // The card providers the daily schedule may queue (plan omf-card-handover-20261030), exactly the providers the collector claim
@@ -172,7 +179,7 @@ export const AUTO_SYNC_PROVIDERS: readonly string[] = Object.freeze(['amex', 'ap
 // lease is NOT re-queued (a re-claim continues the same jobId). Returns the queued document or null, never 409.
 export async function queueScheduledSync(account: any, { day, hour, dayStartUtc, now = new Date() }: { day: string; hour: number; dayStartUtc: Date; now?: Date }) {
   const jobId = randomUUID()
-  return FinancialAccount.findOneAndUpdate({ _id: account._id, provider: { $in: [...AUTO_SYNC_PROVIDERS] }, active: true, 'autoSync.enabled': true, 'autoSync.hour': { $lte: hour }, 'autoSync.lastQueuedDay': { $ne: day }, jobState: { $nin: ['queued','running','verification_required'] }, $or: [{ lastAttemptAt: { $exists: false } }, { lastAttemptAt: { $lt: dayStartUtc } }] }, { $set: { jobId, jobState: 'queued', jobRequestedAt: now, lastMessage: '自動取得を予約しました', 'autoSync.lastQueuedDay': day, 'autoSync.lastQueuedJobId': jobId }, $unset: { aplusCancelledDispatches: '', jobLeaseUntil: '', jobDeviceId: '', jobSource: '' } }, { new: true }).lean() // guard:schedule-providers-atomic
+  return replaceCardJob({ _id: account._id, provider: { $in: [...AUTO_SYNC_PROVIDERS] }, active: true, 'autoSync.enabled': true, 'autoSync.hour': { $lte: hour }, 'autoSync.lastQueuedDay': { $ne: day }, jobState: { $nin: ['queued','running','verification_required'] }, $or: [{ lastAttemptAt: { $exists: false } }, { lastAttemptAt: { $lt: dayStartUtc } }] }, { $set: { jobId, jobState: 'queued', jobRequestedAt: now, lastMessage: '自動取得を予約しました', 'autoSync.lastQueuedDay': day, 'autoSync.lastQueuedJobId': jobId }, $unset: { aplusCancelledDispatches: '', jobLeaseUntil: '', jobDeviceId: '', jobSource: '' } }) // guard:schedule-providers-atomic
 }
 export async function csvBody(event: H3Event, tooLargeCode?: string): Promise<Buffer> {
   if (Number(getHeader(event, 'content-length') || 0) > MAX_BYTES) fail(413, 'CSV exceeds 5MB', tooLargeCode)

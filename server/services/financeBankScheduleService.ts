@@ -132,7 +132,7 @@ export async function saveBankSchedule(ownerId: string, accountId: string, body:
     const reason = bankScheduleSupport(account.connection, jstDay(now)) ?? (await templateExists(account) ? null : 'template-missing')
     if (reason) fail(400, UNSUPPORTED[reason])
     if (!(await scopedCollectors(account)).length) fail(409, 'PC未接続: この口座の取得を許可した接続済みのPCがありません。')
-    next = { enabled: true, hour: input.hour, revision: stored.revision + 1, savedAt: now, binding: bankScheduleBinding(account.connection) }
+    next = { enabled: true, enabledSince: stored.enabled ? account.schedule.enabledSince || stored.savedAt || now : now, hour: input.hour, revision: stored.revision + 1, savedAt: now, binding: bankScheduleBinding(account.connection) }
   } else next = { enabled: false, hour: input.hour, revision: stored.revision + 1, savedAt: now, binding: null }
   // Compare-and-set on the stored revision exactly as read (absent for a first save or a malformed stored value).
   const raw = account.schedule && typeof account.schedule === 'object' ? account.schedule.revision : undefined

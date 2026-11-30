@@ -42,6 +42,7 @@ template.index({ownerId:1,name:1},{unique:true})
 // interpretation frozen at queue time (`snapshot` + sha256 `snapshotHash`). `open` is true while the job blocks another
 // request for the same account (queued, or running with a live lease); jobs are never deleted — captures point back by jobId.
 const job=new Schema({ownerId:{type:oid,required:true},bankAccountId:{type:oid,required:true},jobId:{type:String,required:true},kind:{type:String,enum:['retrieve','observe','balance'],required:true},state:{type:String,enum:['queued','running','verification_required','complete','failed','superseded'],default:'queued'},open:{type:Boolean,default:true},requestedAt:Date,collectorId:oid,leaseUntil:Date,lastAttemptAt:Date,lastMessage:String,snapshot:{type:mixed,required:true},snapshotHash:{type:String,required:true},statementIds:{type:[oid],default:[]},observation:{type:mixed,default:null},completedAt:Date},options)
+job.index({ownerId:1,bankAccountId:1,kind:1,completedAt:-1,_id:-1})
 job.index({ownerId:1,jobId:1},{unique:true})
 job.index({ownerId:1,bankAccountId:1},{unique:true,partialFilterExpression:{open:true}})
 job.index({ownerId:1,bankAccountId:1,requestedAt:-1})

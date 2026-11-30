@@ -136,7 +136,7 @@ export async function saveBankBalanceSetting(ownerId: string, accountId: string,
     if (!(c.bankAccountIds || []).some((v: any) => sid(v) === sid(account._id))) fail(409, 'このPCにはこの口座の取得が許可されていません。「取得を許可するPC」でこの口座を許可してから選んでください。') // guard:balance-pc-granted
     collectorId = c._id
   }
-  const next = { enabled: input.enabled, collectorId, intervalMinutes: BALANCE_INTERVAL_MINUTES, revision: stored.revision + 1, savedAt: now, binding: input.enabled ? balanceBinding(account.connection) : null }
+  const next = { enabled: input.enabled, ...(input.enabled ? { enabledSince: stored.enabled ? account.balanceSetting.enabledSince || stored.savedAt || now : now } : {}), collectorId, intervalMinutes: BALANCE_INTERVAL_MINUTES, revision: stored.revision + 1, savedAt: now, binding: input.enabled ? balanceBinding(account.connection) : null }
   const raw = account.balanceSetting && typeof account.balanceSetting === 'object' ? account.balanceSetting.revision : undefined
   const saved = await BankAccount.updateOne({ _id: account._id, ownerId, 'balanceSetting.revision': raw === undefined ? { $exists: false } : raw }, { $set: { balanceSetting: next } })
   if (!saved.matchedCount) fail(409, STALE)

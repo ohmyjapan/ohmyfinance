@@ -1,3 +1,4 @@
+import { accountHealth } from '../../services/financeAccountHealth'
 import { readMerchantLink, saveMerchantLink } from '../../services/financeSupplierService'
 import { readDraft, saveDraft, addDocument, removeDocument, createDraftReference, prepareSourceCategories, downloadDocument, boundedBody } from '../../services/financeDraftService'
 import { resolveForecastLine } from '../../services/financeForecastResolutionService'
@@ -54,7 +55,7 @@ export default defineEventHandler(async event => {
         const legacy = typed ? null : readAplusRecovery(body.state,body.aplusRecovery) || readLegacyAplusStage(body.state, message, body.aplusNoUnavailableMonths === true)
         const stage = typed || legacy
         const lastMessage = typed ? describeAplusStage(typed) : message.startsWith('APLUS ') ? '取得状況を更新しました' : message.slice(0,200)
-        const fields = { jobState: body.state, jobLeaseUntil: new Date(Date.now() + 180000), lastMessage }
+        const fields = { jobState: body.state, ...(['complete', 'failed'].includes(body.state) ? {jobFinishedAt:new Date()} : {}), jobLeaseUntil: new Date(Date.now() + 180000), lastMessage }
         const filter = { ...scope, _id: { $in: device.accountIds, $eq: id(body.accountId) }, jobId: body.jobId, jobDeviceId: device._id, jobState: { $in: ['running','verification_required'] } }
         // A heartbeat can repeat the last transition. Store one copy, in the same bound write as the job status.
         const update = stage ? [{ $set: { ...fields, lastMessage: { $literal: lastMessage }, aplusRunHistory: { $cond: [ { $eq: ['$provider','aplus'] }, {
@@ -115,6 +116,7 @@ export default defineEventHandler(async event => {
 
     const ownerId = await financeUser(event)
     setHeader(event, 'Cache-Control', 'no-store')
+    if (parts.length === 1 && parts[0] === 'account-health' && method === 'GET') return await accountHealth(ownerId)
     if (parts[0] === 'accounts' && parts.length === 1) {
       if (method === 'GET') {
         const accounts = await FinancialAccount.find({ ownerId }).select('-commitLease -commitLeaseUntil +aplusRunHistory').sort({ createdAt: 1 }).lean()

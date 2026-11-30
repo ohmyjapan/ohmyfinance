@@ -72,6 +72,8 @@
       </div>
     </div>
 
+    <AccountCollectionHealth class="mb-8" />
+
     <!-- Quick Stats Cards -->
     <div class="navi-summary-grid gap-6 mb-8">
       <StatCard

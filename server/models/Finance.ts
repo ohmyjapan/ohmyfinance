@@ -16,13 +16,14 @@ const account = new Schema({
   // The source of the current job when it is not the closed statement (case omf-amex-recent-activity-20261102): 'recent' only by the owner's explicit request on an Amex account, cleared by
   // every closed enqueue in that same atomic write. Absent is the closed statement, as every job before it, so an account that never asked for recent activity never holds this field.
   jobSource: { type: String, enum: ['recent'] },
+  statementHealth: { type: Schema.Types.Mixed, select: false }, jobFinishedAt: Date,
   jobDeviceId: oid, jobLeaseUntil: Date, lastAttemptAt: Date, lastSuccessAt: Date, lastMessage: String,
     aplusRunHistory: { type: [new Schema({ jobId: String, attempt: String, stage: String, outcome: String, state: String, month: String, scheduledDay: String, statementFiles: Number, pendingFiles: Number, unavailableMonths: { type: [String], default: undefined }, recovery:{type:new Schema({registered:Number,reconciled:Number,pendingReconciled:Number,conflictMonths:[String],unrestoredMonths:[String],collectionFailed:Boolean},{_id:false}),default:undefined}, at: Date }, { _id: false })], default: undefined, select: false },
   aplusExportReservations: { type: [new Schema({ month: String, jobId: String, attemptId: String, deviceId: oid }, { _id: false })], default: undefined, select: false },
   aplusCancelledDispatches: { type: [String], default: undefined, select: false },
   // Automatic Aplus collection (plan omf-auto-sync-build-20261014 §2 A1): on/off per account, the JST hour after which one
   // job per day is queued, and the JST day (YYYY-MM-DD) last queued by the schedule.
-  autoSync: { enabled: { type: Boolean, default: false }, hour: { type: Number, min: 0, max: 23, default: 9 }, lastQueuedDay: String, lastQueuedJobId: String },
+  autoSync: { enabledSince: Date, enabled: { type: Boolean, default: false }, hour: { type: Number, min: 0, max: 23, default: 9 }, lastQueuedDay: String, lastQueuedJobId: String },
   // Internal markers of an owner Navi action, written in the SAME atomic write as the job enqueue / schedule change it records
   // (operationId of the journal row, and the queued jobId or saved values), so a lost reply is reconciled, never repeated. Never
   // supplied by a request; the native buttons leave them untouched.
