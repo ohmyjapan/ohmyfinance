@@ -5,7 +5,8 @@ const mixed = Schema.Types.Mixed
 const subscription = new Schema({
   owner: { type: oid, unique: true, required: true }, enabled: { type: Boolean, default: false },
   generation: String, since: Date, shareNames: Boolean, team: String, recipient: String, channel: String,
-  pendingHash: { type: String, select: false }, pendingUntil: Date, pendingUser: String, pendingChannel: String,
+  channelName: String, pendingTeam: String,
+  pendingHash: { type: String, select: false }, pendingUntil: Date, pendingUser: String, pendingChannel: String, pendingChannelName: String,
   lastSweep: Date, lastSent: Date, issue: String, lease: String, leaseUntil: Date,
 }, { timestamps: true })
 subscription.index({ pendingHash: 1 }, { unique: true, sparse: true })

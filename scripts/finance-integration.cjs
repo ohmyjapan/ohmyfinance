@@ -189,7 +189,8 @@ async function main(){
   const binary=path.join(root,'node_modules/.cache/mongodb-memory-server/mongod-x64-win32-8.2.1.exe');
   const mongoStarted=Date.now();mongo=await MongoMemoryServer.create({binary:fs.existsSync(binary)?{systemBinary:binary,version:'8.2.1'}:undefined,...(ASSISTANT_ONLY?{instance:{launchTimeout:SETUP_READY_MS}}:{})});setupTiming.mongoMs=Date.now()-mongoStarted;
   const uri=mongo.getUri('finance_regression'),port=await availablePort(),origin=`http://127.0.0.1:${port}`;
-  child=spawn(process.execPath,['.output/server/index.mjs'],{cwd:root,windowsHide:true,env:{...process.env,MONGO_URI:uri,NUXT_MONGO_URI:uri,OMF_DATA_DIR:directory,JWT_SECRET:crypto.randomBytes(32).toString('hex'),NODE_ENV:'production',HOST:'127.0.0.1',NITRO_HOST:'127.0.0.1',PORT:String(port),NITRO_PORT:String(port)},stdio:['ignore','pipe','pipe']});
+  const preload=process.env.OMF_TEST_HEALTH_SLACK_ONLY?['--require',path.join(root,'test/fixtures/health-slack-web-api.cjs')]:[];
+  child=spawn(process.execPath,[...preload,'.output/server/index.mjs'],{cwd:root,windowsHide:true,env:{...process.env,MONGO_URI:uri,NUXT_MONGO_URI:uri,OMF_DATA_DIR:directory,JWT_SECRET:crypto.randomBytes(32).toString('hex'),NODE_ENV:'production',HOST:'127.0.0.1',NITRO_HOST:'127.0.0.1',PORT:String(port),NITRO_PORT:String(port)},stdio:['ignore','pipe','pipe']});
   for(const stream of [child.stdout,child.stderr])stream.on('data',v=>{logs=(logs+v).slice(-15000);});
   let healthy=false;const appStarted=Date.now();for(let i=0;ASSISTANT_ONLY?Date.now()-appStarted<SETUP_READY_MS:i<100;i++){try{const d=await(await fetch(origin+'/api/health',{signal:AbortSignal.timeout(1000)})).json();if(d.database?.connected){assert.equal(d.database.name,'finance_regression');healthy=true;break;}}catch{}await pause(200);}setupTiming.appMs=Date.now()-appStarted;assert.ok(healthy,'Isolated app health: '+logs);
   client=await MongoClient.connect(uri);const db=client.db('finance_regression');

@@ -29,15 +29,17 @@ module.exports = async function({db,call,token,other,primary,origin,pass}) {
     await page.waitForSelector(panel+' code',{visible:true})
     const code=await page.$eval(panel+' code',n=>n.textContent)
     const stamp=String(Math.floor(Date.now()/1000))
-    const body=JSON.stringify({type:'event_callback',team_id:'TFIXTURE',api_app_id:'AFIXTURE',
-      event:{type:'message',channel_type:'im',channel:'DFIXTURE',user:'UFIXTURE',ts:stamp+'.123456',text:code}})
+    assert.match(code,/^\/omf-connect [a-f0-9]{36}$/)
+    const body=new URLSearchParams({command:'/omf-connect',team_id:'TFIXTURE',api_app_id:'AFIXTURE',
+      channel_id:'CFIXTURE',channel_name:'omf-fixture',user_id:'UFIXTURE',text:code.split(' ')[1]}).toString()
     const sig='v0='+createHmac('sha256',process.env.OMF_HEALTH_SLACK_SIGNING_SECRET).update('v0:'+stamp+':'+body).digest('hex')
-    const send=signature=>fetch(origin+route+'/events',{method:'POST',headers:{'content-type':'application/json','x-slack-request-timestamp':stamp,'x-slack-signature':signature},body})
+    const send=signature=>fetch(origin+route+'/events',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded','x-slack-request-timestamp':stamp,'x-slack-signature':signature},body})
     assert.equal((await send('invalid')).status,401)
-    assert.equal((await send(sig)).status,200)
+    assert.equal((await (await send(sig)).json()).response_type,'ephemeral')
     await button('更新')
-    await button('このDMで通知を受け取る')
-    await page.waitForFunction(s=>document.querySelector(s)?.textContent.includes('通知先のSlackユーザー　UFIXTURE'),{},panel)
+    await page.waitForFunction(s=>document.querySelector(s+' a[href*="CFIXTURE"]')?.textContent==='#omf-fixture',{},panel)
+    await button('このチャンネルで通知を受け取る')
+    await page.waitForFunction(s=>document.querySelector(s)?.textContent.includes('Slack通知先'),{},panel)
     assert.equal((await call(route,{token:other})).data.enabled,false)
     const binding=await db.collection('healthsubscriptions').findOne({recipient:'UFIXTURE',enabled:true})
     await db.collection('healthnotices').insertOne({_id:'synthetic-receipt',owner:binding.owner,generation:binding.generation,

@@ -45,7 +45,7 @@ async function observe(sub:any, row:Account, now:number) {
   const added = series.transitions.filter(t => !known.has(t.id))
   if (added.length) {
     // A recovered outage while offline is recorded in full and announced once. If a
-    // red root is still open, the main DM gets that escalation with the latest counts.
+    // red root is still open, the destination gets a top-level alert with the latest counts.
     const latest = series.transitions[series.transitions.length-1]
     const selected = known.has(latest.id) ? undefined : added.find(t => t.id === series.root) ?? latest
     if (selected) await HealthNotice.updateMany({...scope,event:{$ne:'ack'},status:{$in:retryable},_id:{$nin:[selected.id,series.root]}},
@@ -75,7 +75,7 @@ async function dispatch(sub:any, row:Account, slack:HealthSlack, now:Date, lease
     const thread = root?.ts || ''
     let posted = false
     try {
-      const bot = await slack.verify(sub.channel,sub.recipient)
+      const {bot} = await slack.verify(sub.channel,sub.recipient)
       let ts: string | null
       if (n.status === 'uncertain' || n.status === 'sending') {
         ts = await slack.reconcile(sub.channel,bot,n._id,thread,n.claimedAt ?? now)

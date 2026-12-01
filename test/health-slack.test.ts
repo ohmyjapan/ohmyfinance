@@ -7,12 +7,38 @@ import {HealthNotice,HealthSubscription,HealthTracking,HealthCardFact} from '../
 import {BankAccount,BankJob} from '../server/models/FinancePaymentMatch'
 import {FinancialAccount} from '../server/models/Finance'
 import {accountHealth,replaceCardJob} from '../server/services/financeAccountHealth'
-import {changeSubscription,handleSlackEvent,subscriptionStatus} from '../server/services/healthSlackSubscription'
+import {changeSubscription,handleSlackEvent,pairSlackChannel,subscriptionStatus} from '../server/services/healthSlackSubscription'
 import {healthSlackSweep} from '../server/services/healthSlackWorker'
 import {HealthSlack,signedSlackRequest} from '../server/services/healthSlackTransport'
 
 const cfg = {team:'TFIXTURE',app:'AFIXTURE',token:'test',secret:'test',origin:'https://omf.invalid'}
 const hour = 3600000
+test('delivery verifies the workspace, exact channel and invited bot, including private and legacy conversations',async () => {
+  const target='CSELECTED'
+  let info:any={id:target,is_channel:true,is_member:true}, team=cfg.team
+  const calls:string[]=[]
+  const slack=new HealthSlack(cfg,async url=>{
+    const request=new URL(String(url)), method=request.pathname.split('/').pop()!
+    calls.push(method)
+    if (method==='auth.test') return Response.json({ok:true,user_id:'UBOT',team_id:team})
+    if (method==='conversations.info') return Response.json({ok:true,channel:info})
+    assert.equal(method,'conversations.members')
+    const second=!!request.searchParams.get('cursor')
+    return Response.json({ok:true,members:second?['UBOT']:['UMEMBER'],response_metadata:{next_cursor:second?'':'next'}})
+  })
+  assert.equal((await slack.verify(target,'UPAIRED')).bot,'UBOT')
+  for (const invalid of [{id:'CWRONG'},{is_member:false},{is_archived:true},{is_ext_shared:true},{is_mpim:true}]) {
+    info={id:target,is_channel:true,is_member:true,...invalid}
+    await assert.rejects(slack.verify(target,'UPAIRED'))
+  }
+  info={id:target,is_channel:true,is_private:true}
+  assert.equal((await slack.verify(target,'UPAIRED')).bot,'UBOT')
+  assert.equal(calls.filter(c=>c==='conversations.members').length,2)
+  team='TOTHER';await assert.rejects(slack.verify(target,'UPAIRED'))
+  team=cfg.team;info={id:'DLEGACY',user:'UPAIRED',is_im:true}
+  assert.equal((await slack.verify('DLEGACY','UPAIRED')).bot,'UBOT')
+  await assert.rejects(slack.verify('DLEGACY','UOTHER'))
+})
 test('Slack raw payload signature and five-minute clock window',() => {
   const t='1800000000', body='{"type":"event_callback"}'
   const sig='v0='+createHmac('sha256',cfg.secret).update('v0:'+t+':'+body).digest('hex')
@@ -29,7 +55,7 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
   Object.assign(process.env,{OMF_HEALTH_SLACK_ENABLED:'1',OMF_HEALTH_SLACK_TEAM:cfg.team,OMF_HEALTH_SLACK_APP:cfg.app,
     OMF_HEALTH_SLACK_BOT_TOKEN:cfg.token,OMF_HEALTH_SLACK_SIGNING_SECRET:cfg.secret,OMF_HEALTH_PUBLIC_ORIGIN:cfg.origin})
   const owner = new mongoose.Types.ObjectId(), other = new mongoose.Types.ObjectId()
-  const dm = 'DPRIMARY', recipient='UPRIMARY'
+  const primaryChannel = 'CPRIMARY', recipient='UPRIMARY'
   const sent: any[] = []
   let loseReceipt = false, rateLimit = false, hideMessages = false, revoked = false, stamp = 0, clock = Date.now()
   const slack = new HealthSlack(cfg,async (url,options) => {
@@ -37,7 +63,7 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
     const args = options?.body ? JSON.parse(String(options.body)) : Object.fromEntries(path.searchParams)
     const json = (data:any) => Response.json({ok:true,...data})
     if (method === 'auth.test') return revoked ? Response.json({ok:false,error:'token_revoked'}) : json({team_id:cfg.team,user_id:'UBOT'})
-    if (method === 'conversations.info') return json({channel:{id:args.channel,is_im:true,user:args.channel===dm?recipient:'UOTHER'}})
+    if (method === 'conversations.info') return json({channel:{id:args.channel,is_channel:true,is_private:args.channel==='GOTHER',is_member:true}})
     if (method === 'conversations.history' || method === 'conversations.replies')
       return json({messages:hideMessages ? [] : sent.filter(m=>m.channel===args.channel && (args.ts ? m.thread_ts===args.ts : !m.thread_ts))})
     assert.equal(method,'chat.postMessage')
@@ -47,19 +73,28 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
     if (loseReceipt) {loseReceipt=false;throw Error('receipt lost')}
     return json({channel:args.channel,ts})
   },()=>clock)
-  const payload = (text:string,channel=dm,user=recipient,thread?:string) => ({
-    api_app_id:cfg.app,team_id:cfg.team,event:{type:'message',channel_type:'im',channel,user,text,ts:'1800000000.990001',thread_ts:thread}
+  const payload = (text:string,channel=primaryChannel,user=recipient,thread?:string) => ({
+    api_app_id:cfg.app,team_id:cfg.team,event:{type:'message',channel_type:channel.startsWith('G')?'group':'channel',channel,user,text,ts:'1800000000.990001',thread_ts:thread}
   })
   async function pair(id:mongoose.Types.ObjectId,channel:string,user:string) {
     const start:any=await changeSubscription(String(id),'start')
     await assert.rejects(changeSubscription(String(id),'confirm'))
-    await handleSlackEvent(payload(start.code,channel,user),cfg)
+    const fields={command:'/omf-connect',text:start.code.split(' ')[1],channel_id:channel,channel_name:'omf-fixture',user_id:user,team_id:cfg.team,api_app_id:cfg.app}
+    for (const invalid of [{channel_id:'DDIRECT'},{team_id:'TOTHER'},{api_app_id:'AOTHER'}])
+      assert.equal(await pairSlackChannel(new URLSearchParams({...fields,...invalid}),cfg),false)
+    assert.equal(await pairSlackChannel(new URLSearchParams(fields),cfg),true)
+    assert.equal(await pairSlackChannel(new URLSearchParams({...fields,channel_id:'CWRONG'}),cfg),false)
     const seen=await subscriptionStatus(String(id))
     assert.equal(seen.pendingUser,user)
-    await changeSubscription(String(id),'confirm',true)
+    assert.equal(seen.pendingChannel,channel)
+    await assert.rejects(changeSubscription(String(id),'confirm',true,{channel:'CWRONG',user}))
+    revoked=true
+    await assert.rejects(changeSubscription(String(id),'confirm',true,{channel,user},slack),(e:any)=>e.statusCode===422)
+    revoked=false
+    await changeSubscription(String(id),'confirm',true,{channel,user},slack)
     assert.equal((await subscriptionStatus(String(id))).recipient,user)
   }
-  await pair(owner,dm,recipient); await pair(other,'DOTHER','UOTHER')
+  await pair(owner,primaryChannel,recipient); await pair(other,'GOTHER','UOTHER')
   const since=Date.now()+1000
   const enable={enabled:true,enabledSince:new Date(since)}
   const bank=await BankAccount.create({ownerId:owner,name:'営業 12345678',schedule:enable,balanceSetting:enable})
@@ -72,13 +107,15 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
   assert.equal(sent.length,0)
   await job(since+hour,'failed'); await sweep(since+hour)
   assert.equal(sent.length,1)
-  assert.equal(sent[0].channel,dm)
+  assert.equal(sent[0].channel,primaryChannel)
   assert.match(sent[0].text,/残高.*1回/)
   assert.doesNotMatch(sent[0].text,/12345678/)
-  await handleSlackEvent(payload('確認済み','DOTHER','UOTHER',sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み','GOTHER','UOTHER',sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み',primaryChannel,'UOTHER',sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み','GOTHER',recipient,sent[0].ts),cfg)
   assert.equal(await HealthNotice.countDocuments({ackTs:{$exists:true}}),0)
-  await handleSlackEvent(payload('確認済み',dm,recipient,sent[0].ts),cfg)
-  await handleSlackEvent(payload('確認済み',dm,recipient,sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み',primaryChannel,recipient,sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み',primaryChannel,recipient,sent[0].ts),cfg)
   await sweep(since+hour+1)
   assert.equal(sent.length,2)
   assert.equal(sent[1].thread_ts,sent[0].ts)
@@ -86,7 +123,7 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
   assert.equal(sent.length,3)
   assert.match(sent[2].text,/残高.*6回/)
   assert.equal(sent[2].thread_ts,undefined)
-  await handleSlackEvent(payload('確認済み',dm,recipient,sent[0].ts),cfg)
+  await handleSlackEvent(payload('確認済み',primaryChannel,recipient,sent[0].ts),cfg)
   assert.equal(await HealthNotice.countDocuments({ackTs:{$exists:true}}),1)
   for(let i=7;i<=10;i++){await job(since+i*hour,'complete');await sweep(since+i*hour)}
   assert.equal(sent.length,3)
@@ -114,13 +151,13 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
   const dashboard=await accountHealth(String(owner),since+49*hour)
   const tracked:any=await HealthTracking.findOne({owner,account:String(bank._id)}).lean()
   assert.deepEqual(tracked.lanes.map((l:any)=>l.signal),dashboard.accounts[0].lanes.map(l=>l.signal))
-  assert.equal(sent.filter(m=>m.channel==='DOTHER').length,0)
+  assert.equal(sent.filter(m=>m.channel==='GOTHER').length,0)
   await changeSubscription(String(owner),'disable')
   await sweep(since+72*hour)
   assert.equal(sent.length,5)
 
   // New card; rapid completions and immediate slot reuse while the alert worker is offline.
-  await pair(other,'DOTHER','UOTHER')
+  await pair(other,'GOTHER','UOTHER')
   const cardStart=since+72*hour
   const card = await FinancialAccount.create({ownerId:other,name:'業務',provider:'aplus',primaryCard:'1234',
     cardIdentifiers:['1234'],autoSync:{enabled:true,enabledSince:new Date(cardStart)}})
@@ -131,19 +168,19 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
   await Promise.all([sweep(cardStart+7*hour),sweep(cardStart+7*hour)])
   const cardEvents:any[]=await HealthNotice.find({owner:other,kind:'card'}).sort({at:1}).lean()
   assert.deepEqual(cardEvents.map(e=>e.event),['yellow','recovery'])
-  assert.equal(sent.filter(m=>m.channel==='DOTHER').length,1)
+  assert.equal(sent.filter(m=>m.channel==='GOTHER').length,1)
   assert.equal(await HealthCardFact.countDocuments({owner:other,account:card._id}),6)
   assert.equal(await BankJob.countDocuments(),n)
 
   // The client turns notifications on during an existing outage. Both lanes are visible
-  // in one DM. Disabling only statements keeps the balance incident in that same thread.
+  // in one channel post. Disabling only statements keeps the balance incident in that same thread.
   await changeSubscription(String(other),'disable')
   const enrollAt=cardStart+50*hour
   const settings={enabled:true,enabledSince:new Date(enrollAt-36*hour)}
   await BankAccount.updateOne({_id:bank._id},{$set:{schedule:settings,balanceSetting:settings}})
   for(let i=32;i>0;i--) await job(enrollAt-i*hour,'failed')
   await job(enrollAt-hour,'failed','retrieve')
-  await pair(owner,dm,recipient)
+  await pair(owner,primaryChannel,recipient)
   await HealthSubscription.updateOne({owner},{$set:{since:new Date(enrollAt)}})
   const beforePilot=sent.length
   await sweep(enrollAt+1)

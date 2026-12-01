@@ -8,5 +8,5 @@ export default defineEventHandler(async event => {
   if (event.method === 'GET') return subscriptionStatus(owner)
   if (event.method !== 'POST') throw createError({statusCode:405})
   const body = await readBody(event)
-  return changeSubscription(owner,body?.action,body?.shareNames === true)
+  return changeSubscription(owner,body?.action,body?.shareNames === true,{channel:body?.channel,user:body?.user})
 })

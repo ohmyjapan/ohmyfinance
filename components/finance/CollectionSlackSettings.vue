@@ -4,8 +4,11 @@
       <span class="ml-2 text-xs font-normal" role="status">{{ stateLabel }}</span>
     </summary>
     <div class="mt-2 max-w-xl space-y-3">
-      <p v-if="failed" role="alert">{{ t('healthSlack.failed') }}</p>
-      <p v-if="status?.enabled">{{ t('healthSlack.destination',{user:status.recipient}) }}</p>
+      <p v-if="failed" role="alert">{{ t(failed) }}</p>
+      <p v-if="status?.enabled && status.channel">
+        {{ t('healthSlack.destination') }}
+        <a :href="channelLink(status.channel)" target="_blank" rel="noopener noreferrer" class="underline">{{ displayChannel(status.channel,status.channelName) }}</a>
+      </p>
       <p v-if="status?.enabled && status.lastSent">{{ t('healthSlack.last',{time:format(status.lastSent)}) }}</p>
       <p v-if="status?.enabled && status.lastSweep">{{ t('healthSlack.checked',{time:format(status.lastSweep)}) }}</p>
       <p v-if="late" role="status">{{ t('healthSlack.late') }}</p>
@@ -20,11 +23,12 @@
           </li>
         </ul>
       </details>
-      <p v-if="status?.pendingUser">{{ t('healthSlack.confirmWho',{user:status.pendingUser,team:status.team}) }}</p>
+      <p v-if="status?.pendingUser && status.pendingChannel">{{ t('healthSlack.confirmWho',{user:status.pendingUser}) }}
+        <a :href="channelLink(status.pendingChannel)" target="_blank" rel="noopener noreferrer" class="underline">{{ displayChannel(status.pendingChannel,status.pendingChannelName) }}</a>
+      </p>
       <template v-else-if="code && status?.pending">
         <p>{{ t('healthSlack.send') }}</p>
         <code class="block select-all break-all rounded bg-gray-100 p-2 text-sm dark:bg-black/20">{{ code }}</code>
-        <a :href="link" target="_blank" rel="noopener noreferrer" class="inline-block underline">{{ t('healthSlack.open') }}</a>
       </template>
       <template v-if="status?.pendingUser">
         <p>{{ t('healthSlack.scope') }}</p>
@@ -32,7 +36,7 @@
         <button type="button" :disabled="busy" @click="action('confirm')">{{ t('healthSlack.enable') }}</button>
       </template>
       <div class="flex flex-wrap gap-2">
-        <button v-if="status?.available && !status.pendingUser && (!code || !status.pending)" type="button" :disabled="busy" @click="action('start')">{{ t(status.enabled ? 'healthSlack.change' : 'healthSlack.pair') }}</button>
+        <button v-if="status?.available && (status.pendingUser || !code || !status.pending)" type="button" :disabled="busy" @click="action('start')">{{ t(status.enabled || status.pendingUser ? 'healthSlack.change' : 'healthSlack.pair') }}</button>
         <button v-if="status?.enabled" type="button" :disabled="busy" @click="action('disable')">{{ t('healthSlack.disable') }}</button>
         <button type="button" :disabled="busy" @click="read">{{ t('collectionHealth.refresh') }}</button>
       </div>
@@ -46,8 +50,10 @@ type Status = Awaited<ReturnType<typeof subscriptionStatus>>
 const { t, locale } = useI18n()
 const user = useUserStore()
 defineProps<{accounts:{id:string;kind:string;name:string}[]}>()
-const status = ref<Status | null>(null), busy = ref(false), failed = ref(false)
-const code = ref(''), link = ref(''), names = ref(false)
+const status = ref<Status | null>(null), busy = ref(false), failed = ref('')
+const code = ref(''), names = ref(false)
+const channelLink = (id:string) => 'https://slack.com/app_redirect?team='+encodeURIComponent(status.value?.team || '')+'&channel='+encodeURIComponent(id)
+const displayChannel = (id:string,name?:string) => name ? '#'+name : id
 const stateLabel = computed(() => status.value?.enabled ? t(status.value.issue || !status.value.available ? 'healthSlack.attention' : status.value.queued ? 'healthSlack.queued' : 'healthSlack.on') : t('healthSlack.off'))
 const format = (s: string | number | Date) => new Date(s).toLocaleString(locale.value,{timeZone:'Asia/Tokyo'})+' JST'
 const late = computed(()=>{
@@ -60,13 +66,14 @@ async function request(task?:string) {
   const token = user.token
   busy.value = true
   try {
-    const result = await $fetch<Status & {code?:string;link?:string}>('/api/finance-health-slack',{headers:user.authHeader,
-      ...(task ? {method:'POST' as const,body:{action:task,shareNames:names.value}} : {})})
+    const result = await $fetch<Status & {code?:string}>('/api/finance-health-slack',{headers:user.authHeader,
+      ...(task ? {method:'POST' as const,body:{action:task,shareNames:names.value,channel:status.value?.pendingChannel,user:status.value?.pendingUser}} : {})})
     if (token !== user.token) return
     status.value = result
-    if (task || !result.pending) { code.value = result.code || ''; link.value = result.link || '' }
-    failed.value = false
-  } catch { if (token === user.token) failed.value = true }
+    if (task === 'start') names.value = false
+    if (task || !result.pending) code.value = result.code || ''
+    if (task || !result.pending || failed.value !== 'healthSlack.channelAccess') failed.value = ''
+  } catch (err:any) { if (token === user.token) failed.value = err?.response?.status === 422 ? 'healthSlack.channelAccess' : 'healthSlack.failed' }
   finally { busy.value = false }
 }
 const read = () => request()

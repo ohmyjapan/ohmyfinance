@@ -48,8 +48,25 @@ export class HealthSlack {
   async verify(channel: string, user: string) {
     const auth = await this.call('auth.test', {}, true)
     const info = await this.call('conversations.info', {channel}, true)
-    if (auth.team_id !== this.config.team || !info.channel?.is_im || info.channel.id !== channel || info.channel.user !== user) throw new SlackFailure('reconnect')
-    return auth.user_id as string
+    const target = info.channel
+    if (auth.team_id !== this.config.team || !auth.user_id || target?.id !== channel) throw new SlackFailure('reconnect')
+    const verified = {bot:auth.user_id as string,name:typeof target.name === 'string' ? target.name : undefined}
+    if (channel.startsWith('D')) {
+      if (!target.is_im || target.user !== user) throw new SlackFailure('reconnect')
+    } else {
+      if (!(target.is_channel || target.is_group) || target.is_im || target.is_mpim || target.is_archived ||
+          target.is_ext_shared || target.is_pending_ext_shared || target.is_member === false) throw new SlackFailure('reconnect')
+      if (target.is_member !== true) {
+        let cursor = ''
+        do {
+          const page = await this.call('conversations.members',{channel,limit:'200',...(cursor ? {cursor} : {})},true)
+          if (page.members?.includes(auth.user_id)) return verified
+          cursor = page.response_metadata?.next_cursor || ''
+        } while (cursor)
+        throw new SlackFailure('reconnect')
+      }
+    }
+    return verified
   }
   async reconcile(channel: string, bot: string, id: string, rootTs: string, after: Date) {
     let cursor = ''
