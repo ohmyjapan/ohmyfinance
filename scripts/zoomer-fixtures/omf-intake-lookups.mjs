@@ -101,7 +101,28 @@ const defects = [
   { name: 'pass continues after refusal', check: 22, failure: 'continued the same pass after 403',
     anchor: 'if (result.status === 403 || result.status === 429) break;', replacement: 'if (result.status === 429) break;' },
   { name: 'refused page never reread', check: 22, failure: 'refused page never read on next JST day',
-    anchor: '{ state: "unreadable", retryable: true, day: { $lt: day } }', replacement: '{ state: "unreadable", retryable: true, day: { $lt: "" } }' }
+    anchor: '{ state: "unreadable", retryable: true, day: { $lt: day } }', replacement: '{ state: "unreadable", retryable: true, day: { $lt: "" } }' },
+  { name: 'different registered name shown as matching', check: 24, failure: 'registered name comparison',
+    anchor: 'normalizeMerchant(page.name) !== normalizeMerchant(shown.company)', replacement: 'false' },
+  { name: 'purchase date omitted from tax line', check: 24, failure: 'purchase day inside registration',
+    anchor: "const purchase = isDay(purchaseDate) ? purchaseDate : '';", replacement: "const purchase = '';" },
+  { name: 'tax detail for another number accepted', check: 24, failure: 'wrong-url-number: unrelated capture',
+    anchor: " || url.searchParams.get('selRegNo') !== number.slice(1)", replacement: '' },
+  { name: 'tax detail accepted from another host', check: 24, failure: 'wrong-host: unrelated capture',
+    anchor: ' || url.host !== taxHost', replacement: '' },
+  { name: 'future end date already ended', check: 24, failure: 'future end date',
+    anchor: 'end && at >= end[1]', replacement: 'end' },
+  { name: 'expired or cancelled on purchase date ignored', check: 24, failure: 'purchase on or after end',
+    anchor: 'end && at >= end[1]', replacement: 'false' },
+  { name: 'absent number shown as registered', check: 24, failure: 'absent number',
+    anchor: "if (page.state === 'absent') return '国税庁公表サイトにこの番号はありません", replacement: "if (false) return '国税庁公表サイトにこの番号はありません" },
+  { name: 'unrecognised page shown as registered', check: 24, failure: 'unrecognised page',
+    anchor: "if (page.state === 'unrecognised') return '国税庁公表サイトのページを読み取れませんでした'", replacement: "if (false) return ''" },
+  { name: 'missing tax page never queued', check: 25, failure: 'missing page never queued',
+    anchor: 'const fields = page ? { taxPage: page } : {', replacement: 'if (!page) continue; $&' },
+  { name: 'page-only lookup queued again after no page', check: 25, failure: 'page-only job repeated after its result',
+    anchor: 'if (refused) throw ',
+    replacement: 'if (row.taxJobNumber && fields.taxPage?.state === "unread") await IntakeLookup.updateOne({ _id: row._id }, { $set: { state: "queued", attempts: 0, taxJobNumber: row.taxJobNumber } });\n$&' }
 ]
 
 async function builtModules(directory) {
@@ -181,7 +202,7 @@ export default {
       const control = await integration(app, false)
       const lines = control.text.split(/\r?\n/)
       notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
-      for (let number = 1; number <= 22; number++) {
+      for (let number = 1; number <= 25; number++) {
         if (!lines.includes('PASS lookups:' + number)) throw Error('control missing green lookups:' + number)
       }
       executed = true
