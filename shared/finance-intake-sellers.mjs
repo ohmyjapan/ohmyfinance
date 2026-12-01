@@ -135,7 +135,7 @@ function presented(row, role) {
 
 function block(fields) {
   const { host, merchant, shopName, company, number, status, registryLine, notes = [], sources = [], saved } = fields
-  const shortText = [shopName || host, company, number, status].filter(Boolean).join(' · ')
+  const shortText = (saved ? [saved.company, saved.number] : [host && (shopName || host), company, number, status]).filter(Boolean).join(' · ')
   const text = [saved?.text, merchant, host, shopName, company, number, status, registryLine, ...notes, ...sources].filter(Boolean).join(' · ')
   return { ...fields, shortText, text }
 }

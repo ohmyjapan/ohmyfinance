@@ -76,6 +76,10 @@
               <div class="col-span-2 min-w-0 xl:col-span-1">
                 <NuxtLink :to="'/intake/' + row.id" class="break-words text-sm font-medium text-primary-main dark:text-primary-light">{{ row.values.description || row.values.orderId || '（内容未入力）' }}</NuxtLink>
                 <p class="mt-0.5 break-words text-xs text-gray-500 dark:text-gray-400">{{ row.values.merchant || '購入先未定' }}<span v-if="row.identityReview" class="ml-2 rounded-md bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-300" data-identity-review>IDの対応を確認</span></p>
+                <div v-if="row.website" class="mt-2 space-y-0.5 break-words text-xs text-gray-700 dark:text-gray-300" data-order-parties>
+                  <p>サイト: {{ row.website.shortText }}</p>
+                  <p>販売者: {{ row.sellers[0]?.shortText }}<span v-if="row.sellers.length > 1"> · ほか {{ row.sellers.length - 1 }} 件</span></p>
+                </div>
               </div>
               <p class="text-right text-sm tabular-nums text-gray-900 dark:text-gray-100">{{ amountOf(row.values) }}</p>
               <p class="break-words text-xs text-gray-700 dark:text-gray-300">{{ row.values.customer || '—' }}</p>
@@ -106,8 +110,14 @@ const form = reactive(blank())
 function errorMessage(e: any) { return e.data?.data?.message || e.data?.statusMessage || e.message || '処理に失敗しました。再試行してください。' }
 async function load() {
   loading.value = true; error.value = ''
-  try { const data: any = await $fetch(api + 'records', { headers: user.authHeader, query: filter.value === 'archived' ? { archived: '1' } : {} }); records.value = data.records; counts.value = data.counts }
+  try { await refreshRecords() }
   catch (e: any) { error.value = errorMessage(e) } finally { loading.value = false }
+}
+let listRequest = 0
+async function refreshRecords() {
+  const ticket = ++listRequest
+  const data: any = await $fetch(api + 'records', { headers: user.authHeader, query: filter.value === 'archived' ? { archived: '1' } : {} })
+  if (ticket === listRequest) { records.value = data.records; counts.value = data.counts }
 }
 function setFilter(value: string) { const reload = (value === 'archived') !== (filter.value === 'archived'); filter.value = value; if (reload) load() }
 const filters = computed(() => [
@@ -120,7 +130,8 @@ const filterLabel = computed(() => filters.value.find(f => f.value === filter.va
 const filteredRows = computed(() => {
   const q = search.value.trim().toLowerCase()
   return records.value.filter(r => filter.value === 'all' || filter.value === 'archived' ? true : filter.value === 'review' ? r.identityReview : r.values.purchaseState === filter.value)
-    .filter(r => !q || [...Object.values(r.values as Record<string, string>), ...Object.values((r.extra || {}) as Record<string, string>)].join(' ').toLowerCase().includes(q))
+    .filter(r => !q || [...Object.values(r.values as Record<string, string>), ...Object.values((r.extra || {}) as Record<string, string>),
+      r.website?.text, ...(r.sellers || []).map((seller: any) => seller.text)].join(' ').toLowerCase().includes(q))
 })
 const amountOf = (v: Record<string, string>) => v.amount === '' ? '—' : v.currency === 'JPY' && Number.isFinite(Number(v.amount)) ? '¥' + Number(v.amount).toLocaleString('ja-JP') : v.amount + ' ' + v.currency
 const stateClass = (s: string) => s === 'purchased' ? 'bg-green-100 text-green-800 dark:bg-green-500/10 dark:text-green-300' : s === 'cancelled' || s === 'refunded' ? 'bg-gray-100 text-gray-600 dark:bg-white/10 dark:text-gray-300' : 'bg-primary-main/10 text-primary-main dark:text-primary-light'
@@ -130,7 +141,14 @@ async function create() {
   catch (e: any) { error.value = errorMessage(e) } finally { busy.value = false }
 }
 async function imported(batch: any) { message.value = `取込が完了しました：新規 ${batch.counts.new}・更新 ${batch.counts.update}・変更なし ${batch.counts.unchanged}`; await load() }
-onMounted(load)
+let sellerTimer: ReturnType<typeof setInterval>
+onMounted(() => {
+  load()
+  sellerTimer = setInterval(() => {
+    if (records.value[0]?.website && !loading.value && !busy.value) refreshRecords().catch(e => { error.value = errorMessage(e) })
+  }, 60000)
+})
+onBeforeUnmount(() => { listRequest++; clearInterval(sellerTimer) })
 </script>
 
 <style>

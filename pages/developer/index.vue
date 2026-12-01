@@ -100,6 +100,66 @@
           </li>
         </ul>
       </section>
+      <section class="rounded-2xl border border-gray-200 bg-white dark:border-white/10 dark:bg-white/5" aria-labelledby="developer-sites-title" data-developer-sites>
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 px-4 py-4 dark:border-white/10 sm:px-6">
+          <h2 id="developer-sites-title" class="text-lg font-medium text-gray-800 dark:text-white">サイトと販売者</h2>
+          <button type="button" class="btn btn-secondary text-sm" :disabled="sitesBusy" @click="loadSites(sites?.page || 1)">更新</button>
+        </header>
+        <div class="space-y-4 p-4 text-sm text-gray-700 dark:text-gray-300 sm:p-6" :aria-busy="sitesBusy">
+          <p v-if="sitesError" role="alert" class="text-red-700 dark:text-red-300">{{ sitesError }}</p>
+          <p v-if="sitesBusy && !sites" role="status">調査状況を読み込んでいます…</p>
+          <template v-if="sites">
+            <dl class="flex flex-wrap gap-x-8 gap-y-3">
+              <div><dt class="text-xs text-gray-500 dark:text-gray-400">調査担当</dt><dd class="mt-1">{{ !sites.worker.configured ? '調査アカウント未設定' : sites.worker.connected ? '接続中' : '未接続' }}<span v-if="sites.worker.configured"> · {{ sites.worker.intakeResearch ? '購入受付に対応' : '購入受付の対応未確認' }}</span></dd></div>
+              <div><dt class="text-xs text-gray-500 dark:text-gray-400">最終定期処理</dt><dd class="mt-1 tabular-nums">{{ sites.lastPassAt ? when(sites.lastPassAt) : '未実行' }}</dd></div>
+            </dl>
+            <p v-if="!sites.accounts.length">調査対象のアカウントはありません。</p>
+            <template v-else>
+              <ul class="divide-y divide-gray-200 border-y border-gray-200 dark:divide-white/10 dark:border-white/10">
+                <li v-for="a in sites.accounts" :key="a.id" class="space-y-2 py-3">
+                  <h3 class="break-words font-medium text-gray-900 dark:text-gray-100">{{ a.name }}</h3>
+                  <p class="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums"><span>処理済みの注文 {{ a.processed }} 件</span><span>調査待ち {{ a.waiting }} 件<span v-if="a.oldestWaitingAt">（{{ when(a.oldestWaitingAt) }} から）</span></span><span>本日終了 {{ a.endedToday }} 件</span><span>国税庁公表サイトの確認待ち {{ a.numbersWaiting }} 件</span></p>
+                  <div v-if="a.failed.length" class="flex flex-wrap gap-2">
+                    <button v-for="f in a.failed" :key="f.reason" type="button" class="btn btn-secondary text-xs" :disabled="sitesBusy" @click="retrySites(a.id, f.reason)">{{ failureText(f.reason) }}（{{ f.reason }}）{{ f.count }} 件を再調査</button>
+                  </div>
+                </li>
+              </ul>
+              <p v-if="sitesNotice" role="status">{{ sitesNotice }}</p>
+              <label class="flex flex-wrap items-center gap-3">調査結果
+                <select v-model="siteOwner" class="rounded-xl border-gray-300 text-sm dark:border-white/10 dark:bg-gray-900" :disabled="sitesBusy" @change="loadSites(1)">
+                  <option value="">すべての対象アカウント</option><option v-for="a in sites.accounts" :key="a.id" :value="a.id">{{ a.name }}</option>
+                </select>
+              </label>
+              <p v-if="!sites.rows.length">サイトと販売者の調査はまだありません。</p>
+              <ul v-else class="divide-y divide-gray-200 dark:divide-white/10">
+                <li v-for="row in sites.rows" :key="row.id" :data-lookup-id="row.id" class="space-y-2 py-3">
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0 break-words"><p class="font-medium text-gray-900 dark:text-gray-100">{{ row.type === 'website' ? '購入サイト' : '販売者' }} · {{ row.merchant || row.host }}</p>
+                      <p class="text-xs">{{ accountName(row.ownerId) }} · {{ row.state === 'failed' ? failureText(row.failure) : lookupStates[row.state] }}<span v-if="row.kind"> · {{ row.kind }}</span></p></div>
+                    <button type="button" class="rounded py-1 text-sm text-primary-main underline dark:text-primary-light" :disabled="sitesBusy" :aria-expanded="detail?.id === row.id" @click="openSite(row)">{{ detail?.id === row.id ? '閉じる' : '調査内容' }}</button>
+                  </div>
+                  <div v-if="detail?.id === row.id" class="space-y-2 border-l-2 border-gray-200 pl-3 dark:border-white/10" data-site-detail>
+                    <p v-if="row.merchantUrl" class="break-all text-xs">{{ row.merchantUrl }}</p>
+                    <p v-if="row.summary" class="whitespace-pre-wrap break-words">{{ row.summary }}</p>
+                    <p v-if="detail.shown?.company">{{ detail.shown.company }} {{ detail.shown.number }}</p>
+                    <p v-if="detail.correction" class="break-words">お客様の訂正 · {{ detail.correction.company || detail.correction.kind }} {{ detail.correction.number }} {{ detail.correction.day }} {{ detail.correction.by }}</p>
+                    <blockquote v-for="(c, i) in siteQuotes" :key="i" class="whitespace-pre-wrap break-words text-xs">{{ c.sourceId }} · {{ c.quote }}</blockquote>
+                    <details v-for="source in detail.sources.filter((s: any) => s.kind === 'web')" :key="source.id" class="text-xs">
+                      <summary class="cursor-pointer break-all py-1">{{ source.title }} · {{ source.url }}</summary>
+                      <p class="mt-2 whitespace-pre-wrap break-words">{{ source.text }}</p>
+                    </details>
+                  </div>
+                </li>
+              </ul>
+              <nav v-if="sites.total > sites.pageSize" aria-label="調査結果のページ" class="flex flex-wrap items-center gap-3">
+                <button type="button" class="btn btn-secondary text-sm" :disabled="sitesBusy || sites.page <= 1" @click="loadSites(sites.page - 1)">前へ</button>
+                <span class="tabular-nums">{{ sites.page }} / {{ Math.ceil(sites.total / sites.pageSize) }}</span>
+                <button type="button" class="btn btn-secondary text-sm" :disabled="sitesBusy || sites.page * sites.pageSize >= sites.total" @click="loadSites(sites.page + 1)">次へ</button>
+              </nav>
+            </template>
+          </template>
+        </div>
+      </section>
     </div>
   </div>
 </template>
@@ -107,6 +167,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useUserStore } from '~/stores/user'
+import { failureText } from '~/shared/finance-intake-sellers.mjs'
 
 // 開発者 (plan omf-order-mapping piece 5, §4.2, §4.5): only a developer (GET /api/developer/me, read at the server from the operator's
 // list) sees its sections; everyone else sees that the page is for developers. Entering keeps the developer's own session aside
@@ -124,6 +185,41 @@ const reason = ref('')
 const entering = ref(false)
 const enterError = ref('')
 const expanded = ref<string | null>(null)
+const sites = ref<any>(null), detail = ref<any>(null), siteOwner = ref('')
+const sitesBusy = ref(false), sitesError = ref(''), sitesNotice = ref('')
+const lookupStates: Record<string, string> = { queued: '調査待ち', working: '調査中', ready: '調査終了' }
+const accountName = (id: string) => sites.value?.accounts.find((a: any) => a.id === id)?.name
+const siteQuotes = computed(() => [detail.value?.report?.supplier, ...(detail.value?.report?.findings || [])].flatMap(part => part?.citations || []))
+
+async function loadSites(page: number) {
+  sitesBusy.value = true
+  sitesError.value = ''
+  detail.value = null
+  try {
+    sites.value = await $fetch('/api/developer/sites', { headers: user.authHeader, query: { page, ownerId: siteOwner.value || undefined } })
+  } catch (e) { sites.value = null; sitesError.value = message(e, '調査状況を読み込めませんでした。') }
+  finally { sitesBusy.value = false }
+}
+async function openSite(row: any) {
+  if (detail.value?.id === row.id) { detail.value = null; return }
+  sitesBusy.value = true
+  sitesError.value = ''
+  try {
+    const result: any = await $fetch('/api/developer/sites', { headers: user.authHeader, query: { ownerId: row.ownerId, lookupId: row.id } })
+    detail.value = result.detail
+  } catch (e) { sitesError.value = message(e, '調査内容を読み込めませんでした。') }
+  finally { sitesBusy.value = false }
+}
+async function retrySites(ownerId: string, reason: string) {
+  sitesBusy.value = true
+  sitesError.value = sitesNotice.value = ''
+  try {
+    const result: any = await $fetch('/api/developer/sites/retry', { method: 'POST', headers: user.authHeader, body: { ownerId, reason } })
+    sitesNotice.value = result.queued + ' 件を再調査の順番待ちに戻しました。'
+    await loadSites(sites.value.page)
+  } catch (e) { sitesError.value = message(e, '再調査を開始できませんでした。') }
+  finally { sitesBusy.value = false }
+}
 
 const shown = computed(() => {
   const q = search.value.normalize('NFKC').toLowerCase().trim()
@@ -168,6 +264,7 @@ onMounted(async () => {
     accounts.value = list.accounts || []
     entries.value = record.entries || []
     state.value = 'developer'
+    await loadSites(1)
   } catch (error: any) {
     loadError.value = message(error, '')
     state.value = 'failed'

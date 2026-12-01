@@ -6,6 +6,7 @@ const root=path.resolve(__dirname,'..'),file=path.join(root,'server/services/fin
 function load(){
  const calls=[];
  const intake={};
+ intake.ownedRecordParties=async(ownerId,record)=>{calls.push({name:'ownedRecordParties',args:[ownerId,record]});return undefined;};
  for(const name of ['listRecords','readRecord','readSheet','previewImport','listBatches','listTemplates'])intake[name]=async(...args)=>{calls.push({name,args});return name==='listRecords'?{records:[{id:'one',revision:1,values:{merchant:'ＡＢＣ'},archived:false}],counts:{total:1}}:{native:name,args};};
  const rows={},models={initializeIntake:async()=>{}};
  for(const name of ['IntakeRecord','IntakeBatch','IntakeTemplate','IntakeResearch'])models[name]=Object.fromEntries(['findOne','find'].map(method=>[method,query=>{calls.push({name,query});const chain={select:()=>chain,limit:()=>chain,lean:async()=>rows[name]??(method==='find'?[]:null)};return chain;}]));
@@ -45,7 +46,8 @@ test('record and existing-sheet reads use the claimed owner and native operation
  await record.run(scope,{recordId:'a'.repeat(24),ownerId:'injected-owner'});
  assert.equal(calls[0].name,'readRecord');assert.equal(calls[0].args[0],'claimed-owner','navi-intake:claimed-owner');
  await intakeActions.find(a=>a.name==='read_intake_sheet').run(scope,{documentId:'b'.repeat(24),sheet:'Orders',headerRow:3});
- assert.equal(calls[1].name,'readSheet');assert.equal(calls[1].args[2],'Orders');assert.equal(calls[1].args[3],3);
+ assert.equal(calls[1].name,'ownedRecordParties');assert.equal(calls[1].args[0],'claimed-owner');
+ assert.equal(calls[2].name,'readSheet');assert.equal(calls[2].args[2],'Orders');assert.equal(calls[2].args[3],3);
  assert.throws(()=>record.run(scope,{}),e=>e.statusCode===400);
 });
 test('search normalizes text without pretending bounded counts cover all history',async t=>{

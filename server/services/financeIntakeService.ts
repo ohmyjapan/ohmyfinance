@@ -159,8 +159,10 @@ export async function listRecords(ownerId: string, options: { archived?: boolean
 export async function readRecordSellers(ownerId: string, recordId: string) {
   await init()
   const record = await ownedRecord(ownerId, recordId)
-  const blocks = await orderSellerBlocks(ownerId, [record])
-  return blocks?.[0] ?? { website: null, sellers: [] }
+  return await ownedRecordParties(ownerId, record) ?? { website: null, sellers: [] }
+}
+export async function ownedRecordParties(ownerId: string, record: { values: any, extra: any }) {
+  return (await orderSellerBlocks(ownerId, [record]))?.[0]
 }
 export async function readRecord(ownerId: string, recordId: string) {
   await init(); const record = await ownedRecord(ownerId, recordId)

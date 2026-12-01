@@ -10,7 +10,7 @@ import {canonicalJson} from '../../shared/finance-action-proposal.mjs'
 import {actionTools,teachingTools,reconcileActions,actionReceipts,conversationReceipts,runAction} from './financeActionService'
 import {startNewOwnerConversation,listOwnerConversationArchives,getOwnerConversationArchive,archiveDiscussion,ownerTurnLimits,findOwnerReceivedRequest,sameOwnerRequestId,sameOwnerRequestMeaning} from './financeOwnerConversationService'
 import {companyClaim,companyContextLost,maskTurns} from './financeOwnerCompanyKnowledgeService'
-import {readRecord as readIntakeRecord,readSheet as readIntakeSheet} from './financeIntakeService'
+import {ownedRecordParties,readRecord as readIntakeRecord,readSheet as readIntakeSheet} from './financeIntakeService'
 import {paymentView as readOwnedPayment} from './financePaymentMatchService'
 import {postingCompanyView,type PostingCompany} from './financeNaviPostingService'
 async function init(){await ready();await Conversation.init()}
@@ -64,7 +64,7 @@ async function pageContext(ownerId:string,input:any,postingCompany:PostingCompan
  context.facts.ownerCardAccounts=await FinancialAccount.find({ownerId,active:true}).select('name primaryCard').lean()
  if(input.page==='intake'){
   context.capabilities=['Read owned purchase intake, uploaded sheets, import history/templates and company/T-number research using the supplied named tools','On explicit user instruction create/edit/archive intake, apply a previewed import, save its template, queue or confirm research using current native revisions; a tool receipt is the outcome, not a promise','On an explicit instruction in the CURRENT message, confirm_card_allocation, release_card_allocation and reconfirm_card_allocation change one allocation of an assigned-card charge to an intake record, using current revisions read with get_card_payment_match and get_record_payment_matches; bank allocations, bank CSV import and other or unassigned cards stay on the payment-matching page; a capability question never authorises one','Unresolved or partial writes need inspection, never a blind repeat','Distinguish confirmed saved history from a hypothesis; distinguish published T numbers from native NTA verified:true']
-  if(input.recordId){const r:any=await readIntakeRecord(ownerId,id(input.recordId));context.facts.intakeRecord={id:r.id,revision:r.revision,values:r.values,extra:r.extra,archived:r.archived,identityReview:r.identityReview,history:r.history.slice(-12),historyLimit:12,provenance:r.provenance}}
+  if(input.recordId){const r:any=await readIntakeRecord(ownerId,id(input.recordId));context.facts.intakeRecord={id:r.id,revision:r.revision,values:r.values,extra:r.extra,archived:r.archived,identityReview:r.identityReview,history:r.history.slice(-12),historyLimit:12,provenance:r.provenance,...await ownedRecordParties(ownerId,r)}}
   if(input.documentId)context.facts.intakeSheet=await readIntakeSheet(ownerId,id(input.documentId),input.sheet,input.headerRow)
  }
  if(input.patternId){if(input.page!=='learning')fail(400,'Choose a learning pattern');const detail:any=await learningDetail(ownerId,id(input.patternId),{});context.facts.pattern={...detail.pattern,audit:undefined};context.facts.sourceExamples=detail.items.slice(0,8).map((r:any)=>({sheet:r.sheet,row:r.row,date:r.date,merchant:r.parsed.merchant,customer:r.parsed.customer,amount:r.parsed.amount}));context.facts.sourceExampleLimit=8}

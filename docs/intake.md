@@ -145,6 +145,10 @@ npx tsx scripts/manage-lookups.ts accounts show
 
 The account list is stored in `financeintakelookupaccounts`. Website and seller jobs live in `financeintakelookups`, scoped by account. Captured pages live in `financeintakelookupevidence`, in two slots per lookup row.
 
+For listed accounts the server scans new and edited orders at startup and every minute. Set `OMF_INTAKE_SELLER_PASS_MS=0` to disable the pass. The initial scan takes 500 orders at a time, ordered by update time and record ID. Subsequent passes look back ten minutes for late writes. Each distinct HTTPS host gets one website lookup in its account. A worker outage is retried after the JST day changes. If another lookup delivered a report between two outages of the same lookup, automatic retries for that row end. A developer can retry failed lookups by reason.
+
+The list, the order's 購入サイトと販売者 section and Navi's intake reads show the website and seller results. The list searches those texts. For one order, `GET /api/finance-intake/records/:id/seller` returns its website block and one seller block per item link. A stored company or T number stays on the order and is labelled separately. These reads leave the order's revision and history intact. The company, number and website name come from captured pages. Another site's evidence is identified by its host. A number currently shows 国税庁公表サイトを確認中 until its public registration page has been interpreted.
+
 `financeintakerecords` (unique ownerId+key; `extra` per record), `financeintakedocuments` (unique ownerId+hash), `financeintakebatches`
 (with `extras`; a file-kind import adds `fileType` and `checks`), `financeintaketemplates` (unique ownerId+name; with `extras`), `financeintakeresearch` (unique ownerId+recordId). All
 owner-scoped by `financeUser`; collector tokens never reach these routes; the worker routes are scoped to the agent's owner.

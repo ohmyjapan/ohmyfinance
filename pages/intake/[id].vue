@@ -47,6 +47,27 @@
         </div>
       </section>
 
+      <p v-if="sellerError" role="alert" class="mb-6 text-sm text-red-700 dark:text-red-300">{{ sellerError }}
+        <button type="button" class="underline" @click="loadSellers">再読込</button>
+      </p>
+      <section v-if="parties?.website" class="card mb-6 p-4 sm:p-6" aria-labelledby="order-parties-title" data-order-parties>
+        <h2 id="order-parties-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">購入サイトと販売者</h2>
+        <div class="mt-4 divide-y divide-gray-200 dark:divide-white/10">
+          <div v-for="(block, i) in [parties.website, ...parties.sellers]" :key="i" class="grid gap-2 py-3 text-sm first:pt-0 last:pb-0 sm:grid-cols-[7rem_minmax(0,1fr)]">
+            <h3 class="font-medium text-gray-700 dark:text-gray-300">{{ i === 0 ? '購入サイト' : '販売者' }}<span v-if="i > 0 && parties.sellers.length > 1"> {{ i }}</span></h3>
+            <div class="min-w-0 space-y-1 break-words text-gray-800 dark:text-gray-100">
+              <p v-if="block.saved" class="mb-2"><span class="block text-xs text-gray-500 dark:text-gray-400">この受付に保存された会社名・登録番号</span>{{ [block.saved.company, block.saved.number].filter(Boolean).join(' · ') }}</p>
+              <p v-if="block.host || block.merchant">{{ [block.host, block.shopName, block.merchant].filter(Boolean).join(' · ') }}</p>
+              <p v-if="block.company && (!block.saved || block.saved.company !== block.company || block.saved.number !== block.number)"><span class="mr-2 text-xs text-gray-500 dark:text-gray-400">{{ i === 0 ? 'サイト運営会社' : '会社名' }}</span>{{ block.company }}<span v-if="block.number" class="ml-2 tabular-nums">{{ block.number }}</span></p>
+              <p v-if="block.status">{{ block.status }}</p>
+              <p v-if="block.registryLine" class="text-xs text-gray-600 dark:text-gray-300">{{ block.registryLine }}</p>
+              <p v-for="note in block.notes" :key="note" class="text-xs text-gray-600 dark:text-gray-300">{{ note }}</p>
+              <p v-for="source in block.sources" :key="source" class="break-all text-xs text-gray-500 dark:text-gray-400">出典 · {{ source }}</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="card mb-6 p-4 sm:p-6" aria-label="会社・登録番号の調査" data-intake-research>
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -96,6 +117,7 @@
         </details>
       </section>
 
+      <p v-if="parties?.website && researchData && !researchData.connected" class="-mt-3 mb-6 px-4 text-xs text-gray-600 dark:text-gray-300 sm:px-6">販売者は上の『購入サイトと販売者』に表示されます</p>
       <IntakePaymentMatches class="mb-6" side="record" :record-id="recordId" :record="record" :disabled="busy || record.archived" @changed="load" />
       <section class="card mb-6 p-4 sm:p-6" aria-label="添付・原本">
         <h2 class="text-sm font-semibold text-gray-900 dark:text-gray-100">添付・原本</h2>
@@ -166,7 +188,17 @@ async function run(action: () => Promise<void>) {
   catch (e: any) { error.value = errorMessage(e); conflict.value = (e.statusCode || e.status) === 409; if (conflict.value) { try { record.value = await $fetch(endpoint, { headers: user.authHeader }) } catch {} } }
   finally { busy.value = false }
 }
-async function load() { loading.value = true; await run(async () => receive(await $fetch(endpoint, { headers: user.authHeader }))); loading.value = false; await loadResearch() }
+const parties = ref<any>(null), sellerError = ref('')
+let sellerRequest = 0
+async function loadSellers() {
+  if (!record.value) return
+  const ticket = ++sellerRequest
+  try {
+    const data = await $fetch(endpoint + '/seller', { headers: user.authHeader })
+    if (ticket === sellerRequest) { parties.value = data; sellerError.value = '' }
+  } catch (e) { if (ticket === sellerRequest) sellerError.value = errorMessage(e) }
+}
+async function load() { loading.value = true; await run(async () => receive(await $fetch(endpoint, { headers: user.authHeader }))); loading.value = false; await Promise.all([loadResearch(), loadSellers()]) }
 // Receipts identify affected records; they are not a replacement for fresh state. Keep the old revision and local
 // form together while the user edits, so a later save cannot silently overwrite a newer Navi change.
 watch(() => assistant.intakeSavedSequence, async () => {
@@ -179,7 +211,7 @@ watch(() => assistant.intakeSavedSequence, async () => {
       if (!dirty.value && !busy.value) receive(fresh)
       else { error.value = 'OMFが保存内容を更新しました。編集中の内容は保持しています。確認するには再読み込みしてください。'; conflict.value = true }
     }
-    await loadResearch()
+    await Promise.all([loadResearch(), loadSellers()])
   }
   catch (e) { error.value = errorMessage(e) }
 })
@@ -189,7 +221,7 @@ async function save() {
     const extra: Record<string, string> = {}; for (const n of extraNames.value) if ((extraForm[n] || '') !== (record.value.extra?.[n] || '')) extra[n] = extraForm[n]
     receive(await $fetch(endpoint, { method: 'PATCH', headers: user.authHeader, body: { revision: record.value.revision, values, extra } })); message.value = '保存しました。'
   })
-  await loadResearch()
+  await Promise.all([loadResearch(), loadSellers()])
 }
 async function archive(archived: boolean) { await run(async () => { receive(await $fetch(endpoint + '/archive', { method: 'PUT', headers: user.authHeader, body: { revision: record.value.revision, archived } })); message.value = archived ? 'アーカイブしました。' : '元に戻しました。' }) }
 async function attach(event: Event) {
@@ -226,10 +258,12 @@ async function loadResearch() {
 }
 async function researchAction(fn: () => Promise<void>) { busy.value = true; researchError.value = ''; try { await fn() } catch (e: any) { researchError.value = errorMessage(e); if ((e.statusCode || e.status) === 409) await loadResearch() } finally { busy.value = false } }
 async function startResearch() { await researchAction(async () => { researchSequence++; researchData.value = await $fetch(endpoint + '/research', { method: 'POST', headers: user.authHeader, body: { revision: record.value.revision, researchRevision: research.value?.revision || 0, requestId: requestId(), instruction: researchInstruction.value } }) }) }
-async function confirmResearch() { await researchAction(async () => { researchSequence++; const result: any = await $fetch(endpoint + '/research/confirm', { method: 'POST', headers: user.authHeader, body: { revision: record.value.revision, researchRevision: research.value.revision, confirm: true } }); const { record: saved, ...view } = result; receive(saved); researchData.value = view; message.value = '会社名と登録番号を受付に保存しました。' }) }
+async function confirmResearch() { await researchAction(async () => { researchSequence++; const result: any = await $fetch(endpoint + '/research/confirm', { method: 'POST', headers: user.authHeader, body: { revision: record.value.revision, researchRevision: research.value.revision, confirm: true } }); const { record: saved, ...view } = result; receive(saved); researchData.value = view; message.value = '会社名と登録番号を受付に保存しました。'; await loadSellers() }) }
 let researchTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => { load(); researchTimer = setInterval(() => { if (researchPending.value && !busy.value) loadResearch() }, 4000) })
-onBeforeUnmount(() => { disposed = true; researchSequence++; clearInterval(researchTimer) })
+let sellerTimer: ReturnType<typeof setInterval>
+onMounted(() => { sellerTimer = setInterval(() => { if (parties.value?.website || sellerError.value) loadSellers() }, 60000) })
+onBeforeUnmount(() => { disposed = true; researchSequence++; sellerRequest++; clearInterval(researchTimer); clearInterval(sellerTimer) })
 </script>
 
 <style>

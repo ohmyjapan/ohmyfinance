@@ -77,15 +77,18 @@ const mutate = (name: string, effect: 'write' | 'queue', description: string, pr
   }
 })
 export const intakeActions: any[] = [
-  read('list_intake_records', 'Read owned purchase-intake records. Use a detail read for their saved history/evidence. Counts are limited to the native service population, not an exhaustive accounting total.', { archived: { type: 'boolean' }, search: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1 } },
+  read('list_intake_records', 'Read owned purchase-intake records. Search their saved values and scheduled website and seller results. Use a detail read for saved history/evidence. Counts are limited to the native service population.', { archived: { type: 'boolean' }, search: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1 } },
     async (scope: any, args: any) => {
       const result = await intake.listRecords(scope.ownerId, { archived: args.archived === true })
       const query = String(args.search || '').normalize('NFKC').toLowerCase(), limit = Math.min(args.limit || 50, 100)
-      const records = result.records.filter((r: any) => !query || Object.values(r.values || {}).some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
-      return { records: records.slice(0, limit).map((r: any) => ({ id: r.id, revision: r.revision, values: r.values, archived: r.archived, identityReview: r.identityReview })), counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
+      const records = result.records.filter((r: any) => !query || [...Object.values(r.values || {}), r.website?.text || '',
+        ...(r.sellers || []).map((s: any) => s.text)].some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
+      return { records: records.slice(0, limit).map((r: any) => ({ id: r.id, revision: r.revision, values: r.values, archived: r.archived, identityReview: r.identityReview,
+        ...(r.website ? { website: r.website, sellers: r.sellers } : {}) })), counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
     }),
   read('get_intake_record', 'Read one owned intake record, its exact saved values, original-file provenance, revisions, history and attachments. A company/T number here is not a ledger entry or proof of tax charged.', recordArgs,
-    (scope: any, args: any) => intake.readRecord(scope.ownerId, required(args.recordId, '受付'))),
+    (scope: any, args: any) => intake.readRecord(scope.ownerId, required(args.recordId, '受付')).then(async record =>
+      ({ ...record, ...await intake.ownedRecordParties(scope.ownerId, record) }))),
   read('read_intake_sheet', 'Read JSON headers, first20 nonempty rows, total row count and guessed mapping from an existing uploaded intake document. No second upload is needed. File bytes are not a model tool.', sheetArgs,
     (scope: any, args: any) => intake.readSheet(scope.ownerId, required(args.documentId, '取込ファイル'), args.sheet, args.headerRow)),
   read('preview_intake_import', 'Preview mapping of an existing intake upload. Returns counts/proposed changes only; it does not import or save a template.', { ...sheetArgs, mapping: { type: 'object' }, defaults: { type: 'object' }, extras: { type: 'array', maxItems: 30, items: { type: 'object' } }, fileType: fileTypeArg },

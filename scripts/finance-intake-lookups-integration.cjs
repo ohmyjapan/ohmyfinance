@@ -424,11 +424,11 @@ async function main() {
       assert.equal(b.state, 'queued')
       const record = (await list(west)).records[0]
       const blocks = await detail(west, record)
-      assert.match(JSON.stringify(blocks), /運営会社を調査中/)
+      assert.match(JSON.stringify(blocks), /運営会社を調査中/, 'second account reads its own waiting website')
       assert.doesNotMatch(JSON.stringify([blocks, record]), new RegExp(legalName + '|' + secretSummary))
       const ownRecord = (await list(east)).records[0]
       assert.match(JSON.stringify(await detail(east, ownRecord)), new RegExp(legalName))
-      assert.equal(await rows.countDocuments({ ownerId: unlisted._id }), 0)
+      assert.equal(await rows.countDocuments({ ownerId: unlisted._id }), 0, 'unlisted account acquired a lookup')
       const ordinary = (await list(unlisted)).records[0]
       assert.equal(ordinary.website, undefined)
       assert.equal(ordinary.sellers, undefined)
@@ -530,7 +530,7 @@ async function main() {
         const blocks = await detail(east, rec)
         assert.equal((await lookup(east, host)).kind || '', expected, 'kind from ' + label)
         for (const s of [host, legalName, number, '国税庁公表サイトを確認中']) assert.ok(blocks.website.text.includes(s), s)
-        if (label === 'another') assert.doesNotMatch(JSON.stringify(blocks), /架空の未掲載名/)
+        if (label === 'another') assert.doesNotMatch(JSON.stringify(blocks), /架空の未掲載名/, 'unverified site name reached the order')
         else assert.match(blocks.website.text, /架空商店/)
         assert.ok(blocks.sellers[0].text.includes(sellerText), label + ' seller state')
         if (label === 'own') assert.ok(blocks.sellers[0].text.includes(legalName))
@@ -557,7 +557,7 @@ async function main() {
         const rec = await create(east, address, { merchant: 'TestSeller' }, extra)
         await website(east, new URL(address).hostname)
         assert.ok((await detail(east, rec)).sellers[0].text.includes(expected), address + ' ruling')
-        if (expected === '個人の出品') assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', merchantUrl: address }), 0)
+        if (expected === '個人の出品') assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', merchantUrl: address }), 0, 'private address queued for lookup')
       }
     })
 
@@ -589,6 +589,8 @@ async function main() {
         await age(id)
         permanent.push(id)
       }
+      await pause(2 * passMs)
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'page and refusal do not retry')
       for (const code of ['interpreter_failed', 'timed_out', 'worker_lost', 'delivery_failed']) {
         const id = await queue('retry-' + code.replace('_', '-'), 'website', new Date(), east)
         await fail(id, code)
@@ -651,7 +653,7 @@ async function main() {
       const route = recordPath(rec.id) + '/seller'
       const own = await ok(route, east.token)
       assert.equal((await call(route, west.token)).status, 404)
-      assert.doesNotMatch(JSON.stringify([own, await list(east)]), new RegExp(secretSummary))
+      assert.doesNotMatch(JSON.stringify([own, await list(east)]), new RegExp(secretSummary), 'customer received developer summary')
       const entry = await ok('developer/entries', developer.token, { userId: String(east._id), reason: 'Invented acceptance check' })
       assert.deepEqual(await ok(route, entry.token), own)
       const audit = col('financeintakelookuprequests'), entryAudit = col('developerentryrequests')
@@ -781,12 +783,31 @@ async function main() {
       const browser = await browserFor(path.join(directory, 'lookup-profile'), { headless: true })
       try {
         const page = await browser.newPage()
-        await page.goto(origin + '/login', { waitUntil: 'domcontentloaded' })
-        await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
-          sessionId: 'test-' + crypto.randomUUID(), tokens: { accessToken: listed.token }, user: { _id: String(listed._id), email: listed.email }, organizations: []
-        })
+        async function signIn(user) {
+          await page.goto(origin + '/login', { waitUntil: 'networkidle2' })
+          await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
+            sessionId: 'test-' + crypto.randomUUID(), tokens: { accessToken: user.token }, user: { _id: String(user._id), email: user.email }, organizations: []
+          })
+        }
+        async function inspect(selector, label, width) {
+          const section = await page.waitForSelector(selector, { visible: true })
+          await section.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+          const box = await section.boundingBox()
+          assert.ok(box && box.width > 0 && box.x >= 0 && box.x + box.width <= width + 1, label + ' fits the viewport')
+          assert.ok(await section.evaluate(el => {
+            const r = el.getBoundingClientRect()
+            return el.contains(document.elementFromPoint(r.left + 12, r.top + 12))
+          }), label + ' is visible below the fixed navigation')
+          if (process.env.OMF_LOOKUPS_SCREENSHOTS) {
+            await fsp.mkdir(process.env.OMF_LOOKUPS_SCREENSHOTS, { recursive: true })
+            await section.screenshot({ path: path.join(process.env.OMF_LOOKUPS_SCREENSHOTS, label + '-' + width + '.png') })
+          }
+        }
+        await signIn(listed)
+        await page.setViewport({ width: 1365, height: 900 })
         await page.goto(origin + '/intake', { waitUntil: 'networkidle2' })
         await page.waitForSelector('[data-record]')
+        await inspect('[data-record="' + rec.id + '"] [data-order-parties]', 'intake-row', 1365)
         for (const [term, match] of [[legalName, true], ['運営会社を調査中', false]]) {
           await page.$eval('input[type=search]', (input, term) => { input.value = term; input.dispatchEvent(new Event('input', { bubbles: true })) }, term)
           await until('list search for ' + term, () => page.evaluate(({ id, match }) => {
@@ -794,6 +815,28 @@ async function main() {
             return records.length === 1 && (records[0].dataset.record === id) === match
           }, { id: rec.id, match }))
         }
+        await page.goto(origin + '/intake/' + rec.id, { waitUntil: 'networkidle2' })
+        const parties = await page.waitForSelector('[data-order-parties]', { visible: true })
+        const display = await parties.evaluate(el => el.innerText)
+        for (const s of ['購入サイトと販売者', legalName, number, '国税庁公表サイトを確認中', 'サイトの調査結果: 自社販売']) assert.ok(display.includes(s), s)
+        assert.ok(!display.includes(secretSummary))
+        for (const width of [1365, 390]) {
+          await page.setViewport({ width, height: 900 })
+          await inspect('[data-order-parties]', 'intake-detail', width)
+        }
+        await signIn(developer)
+        await page.goto(origin + '/developer', { waitUntil: 'networkidle2' })
+        const lookupId = (await lookup(listed, 'searchable.example.invalid'))._id
+        const button = await page.waitForSelector('[data-lookup-id="' + lookupId + '"] button', { visible: true })
+        await button.focus()
+        await page.keyboard.press('Enter')
+        await page.waitForSelector('[data-site-detail]', { visible: true })
+        assert.match(await page.$eval('[data-site-detail]', el => el.innerText), new RegExp(secretSummary))
+        for (const width of [390, 1365]) {
+          await page.setViewport({ width, height: 900 })
+          await inspect('[data-developer-sites]', 'developer-sites', width)
+        }
+        console.log('Browser: list search, order blocks and developer evidence at 390 and 1365 pixels')
       } finally { await browser.close() }
     })
 
