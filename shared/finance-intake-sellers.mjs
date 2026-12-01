@@ -248,9 +248,9 @@ function presented(row, role, purchaseDate) {
     if (page?.state === 'registered' && normalizeMerchant(page.name) !== normalizeMerchant(shown.company)) {
       notes.push('国税庁の登録名は「' + page.name + '」です（ページの記載と一致しません）')
     }
-    if (page?.day) notes.push(taxSource + '（閲覧日 ' + page.day + '）')
     return { company: shown.company, number: shown.number || '', shopName: shown.shopName || '', sources: shown.sources || [],
-      notes, registryLine: shown.number ? taxLine(page, purchaseDate) : '登録番号の記載なし' }
+      notes, registryLine: shown.number ? taxLine(page, purchaseDate) : '登録番号の記載なし',
+      ...(page?.day ? { registrySource: taxSource + '（閲覧日 ' + page.day + '）' } : {}) }
   }
   if (shown?.state === 'private') return { status: privateAt('販売ページの調査結果', shown.day) }
   if (shown?.state === 'unidentified') return { status: dated('このページでは販売者を特定できません', shown.day) }
@@ -264,9 +264,9 @@ function presented(row, role, purchaseDate) {
 }
 
 function block(fields) {
-  const { host, merchant, shopName, company, number, status, registryLine, notes = [], sources = [], saved } = fields
+  const { host, merchant, shopName, company, number, status, registryLine, registrySource, notes = [], sources = [], saved } = fields
   const shortText = (saved ? [saved.company, saved.number] : [host && (shopName || host), company, number, status]).filter(Boolean).join(' · ')
-  const text = [saved?.text, merchant, host, shopName, company, number, status, registryLine, ...notes, ...sources].filter(Boolean).join(' · ')
+  const text = [saved?.text, merchant, host, shopName, company, number, status, registryLine, ...notes, ...sources, registrySource].filter(Boolean).join(' · ')
   return { ...fields, shortText, text }
 }
 

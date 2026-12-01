@@ -185,7 +185,7 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     catch (error: any) { refused = true; failure = error.message === 'non_public_source' ? error.message : 'result_refused' }
   }
   const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt: new Date() }
-  if (retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
+  if (!row.taxJobNumber && retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
   else Object.assign(fields, { workerFailedAt: null, retryStopped: false })
   if (row.taxJobNumber) {
     // A follow-up supplies the registration only. Preserve the published identity and kind,
@@ -203,13 +203,10 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     }).select('shown correction').lean() : null
     Object.assign(fields, sortLookupResult({ type: row.type, host: row.host, report: result.report, sources: result.sources,
       day: row.context.source.purchaseDate, website: website?.correction?.company ? website.correction : website?.shown }))
-    const number = fields.shown.number
-    if (number) {
-      const page = capturedTaxPage(number, result.sources)
-      if (page) fields.taxPage = page
-      else if (row.taxPage?.number !== number || row.taxPage?.state === 'unread') fields.taxPage = null
-      fields.taxRequested = ''
-    }
+    // Step three of the pass reads the published evidence revision. Keep an earlier
+    // copy available for its own number while the new capture is waiting to be read.
+    fields.taxScanPending = !!fields.shown.number
+    fields.taxRequested = ''
   }
   if (result) {
     fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)

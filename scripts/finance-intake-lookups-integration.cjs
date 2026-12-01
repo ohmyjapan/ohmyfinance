@@ -893,7 +893,11 @@ async function main() {
         }
         async function inspect(selector, label, width) {
           const section = await page.waitForSelector(selector, { visible: true })
-          await section.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+          await section.evaluate(el => {
+            el.scrollIntoView({ block: 'start', behavior: 'instant' })
+            const header = document.querySelector('[data-app-header]').getBoundingClientRect()
+            window.scrollBy({ top: Math.min(0, el.getBoundingClientRect().top - header.bottom - 8), behavior: 'instant' })
+          })
           const box = await section.boundingBox()
           assert.ok(box && box.width > 0 && box.x >= 0 && box.x + box.width <= width + 1, label + ' fits the viewport')
           assert.ok(await section.evaluate(el => {
@@ -902,7 +906,11 @@ async function main() {
           }), label + ' is visible below the fixed navigation')
           if (process.env.OMF_LOOKUPS_SCREENSHOTS) {
             await fsp.mkdir(process.env.OMF_LOOKUPS_SCREENSHOTS, { recursive: true })
-            await section.screenshot({ path: path.join(process.env.OMF_LOOKUPS_SCREENSHOTS, label + '-' + width + '.png') })
+            const clip = await section.evaluate(el => {
+              const r = el.getBoundingClientRect()
+              return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: Math.min(r.height, innerHeight - r.top) }
+            })
+            await page.screenshot({ clip, path: path.join(process.env.OMF_LOOKUPS_SCREENSHOTS, label + '-' + width + '.png') })
           }
         }
         await signIn(listed)
@@ -1034,6 +1042,7 @@ async function main() {
         const invoice = mode === 'own' ? number : ''
         const page = captured(mode === 'external' ? 'https://' + external + privatePath : address(i), [company, invoice, '販売の説明'].join(' '))
         const sources = ['no-page', 'context'].includes(mode) ? job.sources : [...job.sources, page]
+        if (mode === 'own') sources.push(taxCapture())
         const report = blankReport()
         if (['own', 'name', 'external', 'ordinary', 'context'].includes(mode)) {
           report.supplier = { shopName: '架空売店', legalName: company, invoiceNumber: invoice,
@@ -1088,7 +1097,8 @@ async function main() {
       }
       const retained = await evidence.find({ lookupId: r._id }).sort({ revision: 1 }).toArray()
       assert.deepEqual(retained.map(e => e.revision), revisions.slice(-2))
-      assert.match((await detail(east, first)).sellers[0].registryLine, /購入日（2024-01-15）に登録あり/)
+      await until('seller capture read on the scheduled pass', async () =>
+        (await detail(east, first)).sellers[0].registryLine.includes('購入日（2024-01-15）に登録あり'))
       await add('Fourth')
       const otherOrder = await add('NoCompany', 'OtherSeller')
       const otherSeller = await awaitSeller(east, 'seller-id:OtherSeller')
@@ -1247,7 +1257,7 @@ async function main() {
       const normal = await deliverTaxCase('registered', taxCapture())
       const inside = '国税庁公表サイト: 購入日（2024-01-15）に登録あり（登録日 2023-10-01・閲覧日 2024-01-31）'
       const first = await expectLine(normal.rec, inside, 'purchase day inside registration')
-      assert.ok(first.text.includes(taxSource) && first.text.includes('2024-01-31'), 'source attribution and capture day')
+      assert.ok(first.text.endsWith(taxSource + '（閲覧日 2024-01-31）'), 'source attribution and capture day at the end of the block')
       assert.equal((await detail(east, normal.rec)).sellers[0].registryLine, first.registryLine, 'own-site seller reads its tax line')
       for (const [date, expected] of [
         ['2023-09-30', '購入日（2023-09-30）は登録日（2023-10-01）より前です（閲覧日 2024-01-31）'],
@@ -1287,6 +1297,14 @@ async function main() {
       // A pre-upgrade row still has its original evidence slot, but no extracted copy.
       await rows.updateOne({ _id: normal.id }, { $unset: { taxPage: '', taxRequested: '' } })
       await expectLine(normal.rec, inside, 'pre-upgrade captured page')
+      // Once extracted, the display must survive replacement of the two evidence slots.
+      await evidence.deleteMany({ lookupId: normal.id })
+      const legacy = rawOrder(east, 'legacy-date', 'registered.example.invalid', new Date())
+      legacy.values.purchaseDate = '2024-02-31'
+      await orders.insertOne(legacy)
+      const retained = await expectLine({ id: String(legacy._id) },
+        '閲覧日（2024-01-31）時点で登録あり（登録日 2023-10-01）', 'unreadable purchase date and retained copy')
+      assert.ok(!retained.registryLine.includes('購入日はそれより後です'))
       const other = 'T1234567800002'
       for (const [label, page] of [
         ['wrong-url-number', taxCapture(taxText(), taxUrl(other))],
@@ -1332,6 +1350,25 @@ async function main() {
       assert.equal(retry.context.merchantUrl, taxUrl(number))
       assert.equal((await post(retry, { sources: [...retry.sources, taxCapture()], report: blankReport() })).status, 200)
       assert.equal((await accountRead()).numbersRead, 2)
+      for (const ending of ['worker-failure', 'lost-lease']) {
+        const { rec, id } = await deliverTaxCase(ending)
+        await until('missing page queued after ' + ending, async () => (await rows.findOne({ _id: id })).state === 'queued')
+        const job = await mustClaim(String(id))
+        if (ending === 'worker-failure') {
+          assert.equal((await post(job, { failed: true, diagnostic: { code: 'timed_out' } })).status, 200)
+        } else {
+          const expire = () => rows.updateOne({ _id: id }, { $set: { leaseUntil: new Date(0) } })
+          await expire()
+          assert.equal((await mustClaim(String(id))).context.merchantUrl, taxUrl(number))
+          await expire()
+          assert.equal(await claim(), null)
+        }
+        const block = await expectLine(rec, '国税庁公表サイトを読めませんでした', ending)
+        assert.deepEqual([block.company, block.number], [legalName, number])
+        await rows.updateOne({ _id: id }, { $set: { finishedAt: new Date(0) } })
+        await pause(2 * passMs)
+        assert.equal(await claim(), null, ending + ' was retried on another day')
+      }
     })
 
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {

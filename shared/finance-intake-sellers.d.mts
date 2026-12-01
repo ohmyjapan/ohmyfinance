@@ -30,6 +30,7 @@ export interface OrderPartyBlock extends Identity {
   shopName?: string
   status?: string
   registryLine?: string
+  registrySource?: string
   sources?: string[]
   notes?: string[]
   saved?: Identity & { text: string }

@@ -63,6 +63,7 @@
               <p v-if="block.registryLine" class="text-xs text-gray-600 dark:text-gray-300">{{ block.registryLine }}</p>
               <p v-for="note in block.notes" :key="note" class="text-xs text-gray-600 dark:text-gray-300">{{ note }}</p>
               <p v-for="source in block.sources" :key="source" class="break-all text-xs text-gray-500 dark:text-gray-400">出典 · {{ source }}</p>
+              <p v-if="block.registrySource" class="text-xs text-gray-500 dark:text-gray-400">{{ block.registrySource }}</p>
             </div>
           </div>
         </div>

@@ -159,15 +159,16 @@ async function readTaxCaptures(ownerIds: any[]) {
   const cursor = IntakeLookup.find({ ownerId: { $in: ownerIds }, state: { $in: ['ready', 'failed'] },
     $or: [{ 'shown.number': { $gt: '' } }, { 'correction.number': { $gt: '' } }],
     $expr: { $and: [{ $ne: [displayedNumber, ''] },
-      { $ne: [displayedNumber, { $ifNull: ['$taxPage.number', ''] }] },
+      { $or: [{ $eq: ['$taxScanPending', true] }, { $ne: [displayedNumber, { $ifNull: ['$taxPage.number', ''] }] }] },
       { $ne: [displayedNumber, { $ifNull: ['$taxRequested', ''] }] }] }
-  }).select('ownerId revision state shown.number correction evidenceRevision').lean().cursor()
+  }).select('ownerId revision state shown.number correction evidenceRevision taxScanPending').lean().cursor()
   for await (const row of cursor) {
     const number = row.correction?.company ? row.correction.number : row.shown.number
     const filter = { _id: row._id, ownerId: row.ownerId, revision: row.revision, state: row.state }
     let page = null
     if (!row.correction?.company && typeof row.evidenceRevision === 'number') {
-      const captures = await IntakeLookupEvidence.find({ lookupId: row._id, revision: { $lte: row.evidenceRevision } })
+      const revision = row.taxScanPending ? row.evidenceRevision : { $lte: row.evidenceRevision }
+      const captures = await IntakeLookupEvidence.find({ lookupId: row._id, revision })
         .sort({ revision: -1 }).select('sources').lean()
       for (const capture of captures) {
         page = capturedTaxPage(number, capture.sources)
@@ -176,7 +177,7 @@ async function readTaxCaptures(ownerIds: any[]) {
     }
     const fields = page ? { taxPage: page } : { taxRequested: number, taxJobNumber: number,
       state: 'queued', repeat: true, attempts: 0, queuedAt: new Date() }
-    await IntakeLookup.updateOne(filter, { $set: fields, $inc: { revision: 1 } })
+    await IntakeLookup.updateOne(filter, { $set: { ...fields, taxScanPending: false }, $inc: { revision: 1 } })
   }
 }
 
