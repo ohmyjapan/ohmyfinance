@@ -10,7 +10,7 @@ import { requireAuth } from '../../middleware/auth'
 import { isDeveloper, requireDeveloper } from '../../utils/developerAccess'
 import { requestClient } from '../../utils/request-client'
 import { listEnterableAccounts, listEntries, startEntry } from '../../services/developerEntryService'
-import { developerSites, recordSiteRequest, repairSiteLookups } from '../../services/financeIntakeSellerService'
+import { developerSites, recordSiteRequest, repairSiteLookups, rereadAuctionPages } from '../../services/financeIntakeSellerService'
 
 export default defineEventHandler(async event => {
   setHeader(event, 'Cache-Control', 'no-store')
@@ -27,6 +27,7 @@ export default defineEventHandler(async event => {
     await requireDeveloper(event)
     if (parts.length === 1 && method === 'GET') return developerSites(query)
     if (parts.length === 2 && parts[1] === 'retry' && method === 'POST') return repairSiteLookups(ownerId, body?.reason)
+    if (parts.length === 3 && parts[1] === 'pages' && parts[2] === 'reread' && method === 'POST') return rereadAuctionPages(ownerId, body?.reason)
     throw createError({ statusCode: 404, statusMessage: 'Developer endpoint not found' })
   }
   const { auth, user } = await requireDeveloper(event)

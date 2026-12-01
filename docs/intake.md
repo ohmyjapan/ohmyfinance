@@ -149,6 +149,10 @@ For listed accounts the server scans new and edited orders at startup and every 
 
 The list, the order's 購入サイトと販売者 section and Navi's intake reads show the website and seller results. The list searches those texts. For one order, `GET /api/finance-intake/records/:id/seller` returns its website block and one seller block per item link. A stored company or T number stays on the order and is labelled separately. These reads leave the order's revision and history intact. The company, number and website name come from captured pages. Another site's evidence is identified by its host. A number currently shows 国税庁公表サイトを確認中 until its public registration page has been interpreted.
 
+The pass queues a seller lookup for each business item address, or once per Seller ID for an auction store, within the listed account. A new order updates that seller's item address and requeues a failed Seller ID. When a website lookup finishes, older orders on that site also receive their seller lines. An order sheet retains a line for every item link.
+
+Auction remittance lists supply their own STORE mark. For other auction links the server reads the auction's public page. It checks the auction ID and store flag in the page's item data. The pass allows three seconds between reads, handles the newest orders first and ends its page step on HTTP 403 or 429. Refusals, server errors and connection failures become eligible again on the next JST day. A missing page or an unrecognised store flag stays on the order with its reason. 開発者 → サイトと販売者 shows the counts per account and lets a developer reread pages for a chosen reason.
+
 `financeintakerecords` (unique ownerId+key; `extra` per record), `financeintakedocuments` (unique ownerId+hash), `financeintakebatches`
 (with `extras`; a file-kind import adds `fileType` and `checks`), `financeintaketemplates` (unique ownerId+name; with `extras`), `financeintakeresearch` (unique ownerId+recordId). All
 owner-scoped by `financeUser`; collector tokens never reach these routes; the worker routes are scoped to the agent's owner.

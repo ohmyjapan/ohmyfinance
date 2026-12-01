@@ -249,7 +249,8 @@ async function main() {
     const website = (user, host) => until('pass wrote no website row for ' + host, () => lookup(user, host))
     async function importFile(user, name, bytes, kind) {
       const file = await fetch(origin + '/api/finance-intake/files?name=' + name, { method: 'POST',
-        headers: { authorization: 'Bearer ' + user.token, 'content-type': 'application/octet-stream' }, body: bytes })
+        headers: { authorization: 'Bearer ' + user.token, 'content-type': name.endsWith('.xlsx') ?
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'application/vnd.ms-excel' }, body: bytes })
       assert.equal(file.status, 200, 'upload ' + kind)
       const upload = await file.json()
       assert.equal(upload.fileType?.kind, kind)
@@ -565,7 +566,9 @@ async function main() {
         for (const s of [host, legalName, number, '国税庁公表サイトを確認中']) assert.ok(blocks.website.text.includes(s), s)
         if (label === 'another') assert.doesNotMatch(JSON.stringify(blocks), /架空の未掲載名/, 'unverified site name reached the order')
         else assert.match(blocks.website.text, /架空商店/)
-        assert.ok(blocks.sellers[0].text.includes(sellerText), label + ' seller state')
+        if (sellerText === '未調査') {
+          await until(label + ' seller lookup queued', async () => (await detail(east, rec)).sellers[0].status === '調査中')
+        } else assert.ok(blocks.sellers[0].text.includes(sellerText), label + ' seller state')
         if (label === 'own') assert.ok(blocks.sellers[0].text.includes(legalName))
       }
       for (const [label, hasPage, state] of [['empty', true, '運営会社は見つかりませんでした'], ['failed', false, 'ページを読めませんでした']]) {
@@ -580,16 +583,16 @@ async function main() {
     await check(11, async () => {
       const auction = 'https://auctions.yahoo.co.jp/jp/auction/TestA'
       for (const [address, expected, extra] of [
-        [auction, '未調査', { 'ファイルの種類': 'オークション送金リスト', '出品者区分': 'STORE' }],
+        [auction, '調査中', { 'ファイルの種類': 'オークション送金リスト', '出品者区分': 'STORE' }],
         [auction, '個人の出品（ファイルにSTORE表示なし）', { 'ファイルの種類': 'オークション送金リスト' }],
-        ['https://jp.mercari.com/shops/product/Invented', '未調査'],
+        ['https://jp.mercari.com/shops/product/Invented', '調査中'],
         ['https://jp.mercari.com/item/Invented', '個人の出品'],
         ['https://paypayfleamarket.yahoo.co.jp/item/Invented', '個人の出品'],
         ['https://item.fril.jp/Invented', '個人の出品']
       ]) {
         const rec = await create(east, address, { merchant: 'TestSeller' }, extra)
         await website(east, new URL(address).hostname)
-        assert.ok((await detail(east, rec)).sellers[0].text.includes(expected), address + ' ruling')
+        await until(address + ' ruling: ' + expected, async () => (await detail(east, rec)).sellers[0].text.includes(expected))
         if (expected === '個人の出品') assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', merchantUrl: address }), 0, 'private address queued for lookup')
       }
     })
@@ -693,7 +696,8 @@ async function main() {
       const audit = col('financeintakelookuprequests'), entryAudit = col('developerentryrequests')
       const auditCount = () => audit.countDocuments()
       const query = 'developer/sites?ownerId=' + east._id
-      for (const [path, body] of [[query, undefined], ['developer/sites/retry', { ownerId: String(east._id), reason: 'page_unreadable' }]]) {
+      for (const [path, body] of [[query, undefined], ['developer/sites/retry', { ownerId: String(east._id), reason: 'page_unreadable' }],
+        ['developer/sites/pages/reread', { ownerId: String(east._id), reason: 'no_flag' }]]) {
         const beforeEntry = await entryAudit.countDocuments()
         assert.equal((await call(path, entry.token, body)).status, 403)
         assert.equal(await entryAudit.countDocuments(), beforeEntry + 1)
@@ -915,6 +919,8 @@ async function main() {
           await page.setViewport({ width, height: 900 })
           await inspect('[data-order-parties]', 'intake-detail', width)
         }
+        await pages.insertOne({ key: hash(JSON.stringify([String(listed._id), 'auctions.yahoo.co.jp', 'DisplayTest'])),
+          ownerId: listed._id, auctionId: 'DisplayTest', newestOrderAt: new Date(), state: 'unreadable', reason: 'no_flag' })
         await signIn(developer)
         await page.goto(origin + '/developer', { waitUntil: 'networkidle2' })
         const lookupId = (await lookup(listed, 'searchable.example.invalid'))._id
@@ -926,7 +932,15 @@ async function main() {
         for (const width of [390, 1365]) {
           await page.setViewport({ width, height: 900 })
           await inspect('[data-developer-sites]', 'developer-sites', width)
+          await inspect('[data-auction-counts]', 'developer-auction-counts', width)
         }
+        const reread = await page.waitForSelector('[data-reread="no_flag"]', { visible: true })
+        assert.match(await reread.evaluate(el => el.innerText), /1 件のページをもう一度読む/)
+        await reread.focus()
+        await page.keyboard.press('Enter')
+        await page.waitForFunction(() => document.body.innerText.includes('1 件のページを確認待ちに戻しました。'))
+        await until('keyboard reread did not reach page reader', async () =>
+          (await pages.findOne({ ownerId: listed._id, auctionId: 'DisplayTest' }))?.reason === 'missing')
         console.log('Browser: list search, order blocks and developer evidence at 390 and 1365 pixels')
       } finally { await browser.close() }
     })
@@ -985,7 +999,7 @@ async function main() {
         const sources = ['no-page', 'context'].includes(mode) ? job.sources : [...job.sources, page]
         const report = blankReport()
         if (['own', 'name', 'external', 'ordinary', 'context'].includes(mode)) {
-          report.supplier = { shopName: '', legalName: company, invoiceNumber: invoice,
+          report.supplier = { shopName: '架空売店', legalName: company, invoiceNumber: invoice,
             citations: [{ sourceId: mode === 'context' ? job.sources[0].id : page.id, quote: mode === 'context' ? company : page.text }] }
         } else if (['個人', '特定できない'].includes(mode)) {
           report.findings.push({ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify(mode), reason: '掲載内容',
@@ -1057,6 +1071,7 @@ async function main() {
     })
 
     await check(22, async () => {
+      requests.length = 0
       const ids = ['StoreOne', 'StoreTwo', 'PrivateOne', 'Gone', 'Moved']
       const history = id => requests.filter(r => r.url === '/jp/auction/' + id)
       let released = false
@@ -1092,8 +1107,8 @@ async function main() {
         assert.deepEqual(blocks.slice(0, 2).map(b => b.status), ['調査中', '調査中'])
         assert.match(blocks[2].text, /個人の出品（オークションページで確認・\d{4}-\d\d-\d\d）/)
         assert.match(blocks[3].text, /ページがありません/)
-        assert.match(blocks[4].text, /ページを読めませんでした/)
         assert.ok(!requests.some(r => r.url === '/redirect-target'), 'reader followed a redirect')
+        assert.match(blocks[4].text, /ページを読めませんでした/)
         assert.deepEqual(requests.map(r => r.url).sort(), ids.map(id => '/jp/auction/' + id).sort())
         assert.ok(requests.every(r => r.method === 'GET' && !r.cookie && r.agent === 'OhMyFinance supplier research'))
         for (const [id, html] of [['NoFlag', '<p>ended</p>'], ['WrongId', auctionHtml('Different', true)]]) {

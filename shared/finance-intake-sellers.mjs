@@ -21,6 +21,41 @@ function httpsAddress(value) {
 }
 export const websiteHost = address => httpsAddress(address)?.hostname || ''
 
+export function auctionId(address) {
+  // URL normalisation discards an explicit :443 and resolves dot segments.
+  const match = /^https:\/\/auctions\.yahoo\.co\.jp(\/[^?#]*)(?:[?#].*)?$/i.exec(address)
+  return match?.[1].match(/^\/jp\/auction\/([a-zA-Z0-9]+)\/?$/)?.[1] || ''
+}
+
+export function readAuctionPage(id, html) {
+  const unreadable = { state: 'unreadable', reason: 'no_flag' }
+  let json
+  // HTML raw-text elements consume their contents up to their own closing tag.
+  // Read the script's id attribute and parse the whole data block exactly once.
+  const elements = /<!--[\s\S]*?-->|<(script|style|textarea|title)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/\1\s*>/gi
+  for (const element of html.matchAll(elements)) {
+    if (element[1]?.toLowerCase() !== 'script') continue
+    const attributes = element[2].matchAll(/\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)
+    const attr = [...attributes].find(a => a[1].toLowerCase() === 'id')
+    if ((attr?.[2] ?? attr?.[3] ?? attr?.[4]) !== '__NEXT_DATA__') continue
+    if (json !== undefined) return unreadable
+    json = element[3]
+  }
+  try {
+    const item = JSON.parse(json).props.pageProps.initialState.item.detail.item
+    if (item.auctionId !== id) return unreadable
+    const seller = item.seller
+    if (seller?.isStore === false) return { state: 'private' }
+    if (seller?.isStore === true && typeof seller.aucUserId === 'string' && seller.aucUserId.trim()) {
+      return { state: 'store', sellerId: seller.aucUserId }
+    }
+  } catch { /* A changed or missing data block cannot identify the seller. */ }
+  return unreadable
+}
+
+export const auctionSellerIdentity = sellerId => 'seller-id:' +
+  sellerId.replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+
 // The importer stores the order sheet's complete link column separated by spaces.
 // A hand edit can change the primary URL. 購入サイト always uses that field itself.
 export function orderAddresses(order) {
@@ -34,12 +69,13 @@ export function orderAddresses(order) {
 export function sellerTarget(order, address, website) {
   const url = httpsAddress(address)
   if (!url) return { kind: 'no-address' }
-  const ruling = rulings.find(([host, start]) => url.host === host && url.pathname.startsWith(start))?.[2]
+  let ruling = rulings.find(([host, start]) => url.host === host && url.pathname.startsWith(start))?.[2]
+  if (ruling === 'auction' && !auctionId(address)) ruling = undefined
   if (ruling === 'auction') {
     if (order.extra?.[FILE_TYPE_EXTRA] !== FILE_KINDS['proxy-auction-remittance-list']) return { kind: 'auction' }
     if (order.extra['出品者区分'] !== 'STORE') return { kind: 'file-private' }
-    const id = (order.values?.merchant || '').replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
-    if (id) return { kind: 'seller-id', identity: 'seller-id:' + id }
+    const id = order.values?.merchant
+    if (id) return { kind: 'seller-id', identity: auctionSellerIdentity(id) }
     return { kind: 'unknown' }
   }
   if (ruling === 'private') return { kind: 'private' }
@@ -149,7 +185,8 @@ const auctionReasons = { missing: 'ページがありません', no_flag: 'ペ�
 function auctionDisplay(page) {
   if (page?.state === 'private') return { status: privateAt('オークションページで確認', page.day) }
   if (page?.state === 'unreadable') return { status: 'ストアか個人か確認できませんでした（' +
-    (Object.hasOwn(auctionReasons, page.reason) ? auctionReasons[page.reason] : 'ページを読めませんでした') + '）' }
+    (Object.hasOwn(auctionReasons, page.reason) ? auctionReasons[page.reason] : 'ページを読めませんでした') + '）',
+    notes: page.retryable ? ['次回の定期処理でもう一度読みます'] : [] }
   return { status: 'オークションページを確認中' }
 }
 

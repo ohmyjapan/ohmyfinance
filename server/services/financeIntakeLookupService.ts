@@ -44,7 +44,17 @@ export async function queueIntakeLookup(input: LookupInput) {
     if (!row) throw error
   }
   if (row.newestOrderAt < newestOrderAt) {
-    await IntakeLookup.updateOne({ _id: row._id, newestOrderAt: { $lt: newestOrderAt } }, { $set: { newestOrderAt, merchantUrl, merchant } })
+    const newer = { _id: row._id, newestOrderAt: { $lt: newestOrderAt } }
+    const next: Record<string, any> = { newestOrderAt, merchantUrl: { $literal: merchantUrl }, merchant: { $literal: merchant } }
+    if (type === 'seller' && identity.startsWith('seller-id:')) {
+      // Test state and advance the newest address in the same write. An overlap scan
+      // can never requeue the same failed seller for the same order a second time.
+      for (const [field, value] of Object.entries({ state: 'queued', attempts: 0, repeat: true, queuedAt: created,
+        retryStopped: false, workerFailedAt: null, revision: { $add: ['$revision', 1] } })) {
+        next[field] = { $cond: [{ $eq: ['$state', 'failed'] }, value, '$' + field] }
+      }
+    }
+    await IntakeLookup.updateOne(newer, [{ $set: next }], { updatePipeline: true })
   }
   return String(row._id)
 }

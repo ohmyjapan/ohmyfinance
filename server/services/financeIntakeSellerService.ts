@@ -1,11 +1,12 @@
 import { ensureConnection } from '../config/database'
 import { IntakeRecord, initializeIntake } from '../models/FinanceIntake'
-import { IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, IntakeLookupRequest, initializeIntakeLookups } from '../models/FinanceIntakeLookup'
+import { IntakeAuctionPage, IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, IntakeLookupRequest, initializeIntakeLookups } from '../models/FinanceIntakeLookup'
 import { FinanceChatAgent } from '../models/FinanceChat'
 import User from '../models/User'
 import { createError } from 'h3'
 import { intakeLookupKey, queueIntakeLookup } from './financeIntakeLookupService'
-import { orderAddresses, sellerBlock, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
+import { auctionId, auctionSellerIdentity, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
+import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
@@ -13,6 +14,59 @@ const orderProjection = {
   updatedAt: 1, 'values.merchant': 1, 'values.merchantUrl': 1,
   'extra.ファイルの種類': 1, 'extra.出品者区分': 1, 'extra.商品URL（全件）': 1
 } as const
+
+type Candidate = { first: number, newest: Date, host: string, identity: string, merchantUrl: string, merchant: string }
+
+async function scanSellers(ownerId: string, orders: any[], websites: Map<string, any>, onlyEnded = false) {
+  const sellers = new Map<string, Candidate>(), auctions = new Map<string, Candidate>()
+  const remember = (map: Map<string, Candidate>, key: string, candidate: Candidate) => {
+    const seen = map.get(key)
+    if (!seen || +seen.newest < +candidate.newest) map.set(key, { ...candidate, first: Math.min(seen?.first ?? Infinity, candidate.first) })
+  }
+  for (const [first, order] of orders.entries()) {
+    for (const address of orderAddresses(order)) {
+      const host = websiteHost(address)
+      if (onlyEnded && !websites.has(host)) continue
+      const target = sellerTarget(order, address, websites.get(host))
+      const candidate = { first, newest: order.updatedAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
+      if (target.kind === 'auction') {
+        const id = auctionId(address)
+        remember(auctions, auctionPageKey(ownerId, id), { ...candidate, identity: id })
+      } else if (target.kind === 'item' || target.kind === 'seller-id') {
+        remember(sellers, intakeLookupKey(ownerId, 'seller', host, target.identity), { ...candidate, identity: target.identity,
+          merchantUrl: target.kind === 'item' ? target.identity : address })
+      }
+    }
+  }
+  let failed = orders.length
+  if (auctions.size) {
+    const existing = await IntakeAuctionPage.find({ ownerId, key: { $in: [...auctions.keys()] } })
+      .select('key newestOrderAt state sellerId').lean()
+    const seen = new Map(existing.map(row => [row.key, row]))
+    for (const [key, item] of auctions) {
+      const page = seen.get(key)
+      if (page?.state === 'store') {
+        const identity = auctionSellerIdentity(page.sellerId)
+        remember(sellers, intakeLookupKey(ownerId, 'seller', item.host, identity), { ...item, identity,
+          merchant: page.sellerId, merchantUrl: 'https://' + item.host + '/jp/auction/' + item.identity })
+      }
+      if (page && +page.newestOrderAt >= +item.newest) continue
+      try { await queueAuctionPage(ownerId, item.identity, item.newest) }
+      catch (error: any) { failed = Math.min(failed, item.first); console.error('[Finance] intake auction row failed', error?.name || 'Error') }
+    }
+  }
+  if (sellers.size) {
+    const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } }).select('key newestOrderAt').lean()
+    const seen = new Map(existing.map(row => [row.key, +row.newestOrderAt]))
+    for (const [key, item] of sellers) {
+      if ((seen.get(key) ?? -Infinity) >= +item.newest) continue
+      try { await queueIntakeLookup({ ownerId, type: 'seller', host: item.host, identity: item.identity,
+        merchant: item.merchant, merchantUrl: item.merchantUrl, newestOrderAt: item.newest }) }
+      catch (error: any) { failed = Math.min(failed, item.first); console.error('[Finance] intake seller row failed', error?.name || 'Error') }
+    }
+  }
+  return failed
+}
 
 async function scanAccount(account: any, started: Date) {
   const ownerId = String(account.ownerId)
@@ -36,7 +90,7 @@ async function scanAccount(account: any, started: Date) {
   let firstFailure = orders.length
   if (hosts.size) {
     const keys = [...hosts.keys()].map(host => intakeLookupKey(ownerId, 'website', host))
-    const existing = await IntakeLookup.find({ ownerId, key: { $in: keys } }).select('host newestOrderAt').lean()
+    const existing = await IntakeLookup.find({ ownerId, key: { $in: keys } }).select('host newestOrderAt state kind shown correction').lean()
     const seen = new Map(existing.map(row => [row.host, +row.newestOrderAt]))
     for (const [host, { first, newest }] of hosts) {
       if ((seen.get(host) ?? -Infinity) >= +newest) continue
@@ -48,6 +102,7 @@ async function scanAccount(account: any, started: Date) {
         console.error('[Finance] intake website row failed', error?.name || 'Error')
       }
     }
+    firstFailure = Math.min(firstFailure, await scanSellers(ownerId, orders, new Map(existing.map(row => [row.host, row]))))
   }
   // Advance only the checkpoint we read. Another pass or a removed membership
   // cannot have its progress overwritten by this one.
@@ -59,6 +114,35 @@ async function scanAccount(account: any, started: Date) {
     const markAt = orders[firstFailure]?.updatedAt || started
     await IntakeLookupAccount.updateOne(checkpoint, { $set: { markAt }, $unset: { cursorId: '' } })
   }
+}
+
+// A site's result can arrive after its orders have passed the overlap. Revisit the
+// account once for all newly settled sites and checkpoint each result only after its
+// seller writes succeed. This also picks up sites settled by a previous app version.
+async function releaseWaitingSellers(ownerId: string) {
+  const settled = await IntakeLookup.find({ ownerId, type: 'website', finishedAt: { $type: 'date' },
+    $expr: { $ne: ['$finishedAt', { $ifNull: ['$sellersScannedAt', null] }] } })
+    .select('host kind state shown correction finishedAt').lean()
+  if (!settled.length) return
+  const targets = new Map(settled.filter(row => {
+    const kind = row.correction?.kind || row.kind
+    return !['自社販売', '個人が出品'].includes(kind)
+  }).map(row => [row.host, row]))
+  if (targets.size) {
+    const cursor = IntakeRecord.find({ ownerId }, orderProjection).lean().cursor()
+    const scan = async (batch: any[]) => {
+      if (await scanSellers(ownerId, batch, targets, true) < batch.length) throw Error('Seller write failed')
+    }
+    let batch: any[] = []
+    for await (const order of cursor) {
+      batch.push(order)
+      if (batch.length === batchSize) { await scan(batch); batch = [] }
+    }
+    if (batch.length) await scan(batch)
+  }
+  await IntakeLookup.bulkWrite(settled.map(site => ({ updateOne: {
+    filter: { _id: site._id, finishedAt: site.finishedAt }, update: { $set: { sellersScannedAt: site.finishedAt } }
+  } })))
 }
 
 let lastPassAt: Date | null = null
@@ -73,17 +157,25 @@ async function retryWorkerFailures(ownerIds: any[], now: Date) {
   }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: { revision: 1 } })
 }
 
-export async function runIntakeSellerPass() {
+export async function runIntakeSellerPass(intervalMs = 60000) {
   await ensureConnection()
   await initializeIntakeLookups()
   const started = new Date()
+  // Piece 2 checkpoints covered websites only. The first seller pass replays those
+  // orders through exactly the same paged, restartable scan as a newly listed account.
+  await IntakeLookupAccount.updateMany({ key: /^account:/, sellerScanVersion: { $ne: 3 } },
+    { $unset: { cursorId: '', markAt: '' }, $set: { sellerScanVersion: 3 } })
   const accounts = await IntakeLookupAccount.find({ key: /^account:/ }).select('ownerId markAt cursorId').lean()
   if (accounts.length) {
     await initializeIntake()
     for (const account of accounts) {
       try { await scanAccount(account, started) }
       catch (error: any) { console.error('[Finance] intake order scan failed', error?.name || 'Error') }
+      try { await releaseWaitingSellers(String(account.ownerId)) }
+      catch (error: any) { console.error('[Finance] intake waiting sellers failed', error?.name || 'Error') }
     }
+    try { await readWaitingAuctionPages(accounts.map(account => account.ownerId), intervalMs) }
+    catch (error: any) { console.error('[Finance] intake auction pages failed', error?.name || 'Error') }
     try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
   }
@@ -93,20 +185,40 @@ export async function runIntakeSellerPass() {
 export async function orderSellerBlocks(ownerId: string, records: any[]) {
   if (!await IntakeLookupAccount.exists({ key: 'account:' + ownerId, ownerId })) return null
   const hosts = new Set<string>()
+  const sellerKeys = new Set<string>(), pageKeys = new Set<string>()
   for (const record of records) {
-    for (const address of [record.values?.merchantUrl, ...orderAddresses(record)]) {
+    const mainHost = websiteHost(record.values?.merchantUrl)
+    if (mainHost) hosts.add(mainHost)
+    for (const address of orderAddresses(record)) {
       const host = websiteHost(address)
-      if (host) hosts.add(host)
+      if (!host) continue
+      hosts.add(host)
+      // Include the possible per-item row in the single batched lookup. The website
+      // returned by that same query decides whether the order actually displays it.
+      const possible = sellerTarget(record, address, { state: 'ready' })
+      if ('identity' in possible) sellerKeys.add(intakeLookupKey(ownerId, 'seller', host, possible.identity))
+      if (possible.kind === 'auction') pageKeys.add(auctionPageKey(ownerId, auctionId(address)))
     }
   }
-  const keys = [...hosts].map(host => intakeLookupKey(ownerId, 'website', host))
+  const pages = pageKeys.size ? await IntakeAuctionPage.find({ ownerId, key: { $in: [...pageKeys] } })
+    .select('key state sellerKey reason retryable day').lean() : []
+  const byPage = new Map(pages.map(page => [page.key, page]))
+  for (const page of pages) if (page.sellerKey) sellerKeys.add(page.sellerKey)
+  const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys]
   const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })
-    .select('host state kind failure shown correction retryStopped').lean() : []
-  const websites = new Map(rows.map(row => [row.host, row]))
+    .select('type host key state kind failure shown correction retryStopped').lean() : []
+  const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
+  const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
   return records.map(record => {
     const address = record.values?.merchantUrl || ''
     const website = websiteBlock(address, websites.get(websiteHost(address)))
-    const sellers = orderAddresses(record).map(link => sellerBlock(record, link, websites.get(websiteHost(link))))
+    const sellers = orderAddresses(record).map(link => {
+      const host = websiteHost(link), site = websites.get(host)
+      const target = sellerTarget(record, link, site)
+      const page = target.kind === 'auction' ? byPage.get(auctionPageKey(ownerId, auctionId(link))) : undefined
+      const key = 'identity' in target ? intakeLookupKey(ownerId, 'seller', host, target.identity) : page?.sellerKey
+      return sellerBlock(record, link, site, sellersByKey.get(key), page)
+    })
     return { website, sellers }
   })
 }
@@ -131,7 +243,7 @@ async function accountStats(account: any, today: Date) {
   const throughMark = account.cursorId
     ? { $or: [{ updatedAt: { $lt: account.markAt } }, { updatedAt: account.markAt, _id: { $lte: account.cursorId } }] }
     : { updatedAt: { $lte: account.markAt } }
-  const [processed, counts, user] = await Promise.all([
+  const [processed, counts, pageCounts, user] = await Promise.all([
     account.markAt ? IntakeRecord.countDocuments({ ownerId, ...throughMark }) : 0,
     IntakeLookup.aggregate([
       { $match: { ownerId } },
@@ -140,6 +252,9 @@ async function accountStats(account: any, today: Date) {
         oldest: { $min: { $ifNull: ['$queuedAt', '$createdAt'] } },
         numbersWaiting: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$shown.number', ''] }, ''] }, 1, 0] } } } }
     ]),
+    IntakeAuctionPage.aggregate([{ $match: { ownerId } }, { $group: {
+      _id: { state: '$state', reason: '$reason' }, count: { $sum: 1 }
+    } }]),
     User.findById(ownerId).select('name email').lean()
   ])
   let waiting = 0, oldestWaitingAt: Date | null = null, endedToday = 0, numbersWaiting = 0
@@ -154,7 +269,8 @@ async function accountStats(account: any, today: Date) {
     if (group._id.state === 'failed') failed.push({ reason: group._id.failure, count: group.count })
   }
   return { id: String(ownerId), name: user?.name || user?.email || String(ownerId), processed,
-    waiting, oldestWaitingAt, endedToday, failed, numbersWaiting }
+    waiting, oldestWaitingAt, endedToday, failed, numbersWaiting,
+    auctionPages: pageCounts.map(group => ({ state: group._id.state, reason: group._id.reason || '', count: group.count })) }
 }
 
 export async function developerSites(query: Record<string, unknown>) {
@@ -197,5 +313,14 @@ export async function repairSiteLookups(ownerId: unknown, reason: unknown) {
   const updated = await IntakeLookup.updateMany({ ...scope, state: 'failed', failure: reason },
     { $set: { state: 'queued', repeat: true, attempts: 0, workerFailedAt: null, failure: '', queuedAt: new Date() },
       $inc: { revision: 1 } })
+  return { queued: updated.modifiedCount }
+}
+
+export async function rereadAuctionPages(ownerId: unknown, reason: unknown) {
+  if (typeof reason !== 'string' || !reason) throw createError({ statusCode: 400, statusMessage: 'Choose one page failure reason' })
+  const ids = await IntakeLookupAccount.distinct('ownerId', { key: /^account:/ })
+  const scope = listedScope(ownerId, ids.map(String))
+  const updated = await IntakeAuctionPage.updateMany({ ...scope, state: 'unreadable', reason },
+    { $set: { state: 'pending' }, $unset: { reason: '', retryable: '', day: '', status: '' } })
   return { queued: updated.modifiedCount }
 }

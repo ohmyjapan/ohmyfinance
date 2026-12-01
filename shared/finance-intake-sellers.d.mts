@@ -40,6 +40,10 @@ interface Report {
 }
 export const websiteKinds: readonly WebsiteKind[]
 export function websiteHost(address: unknown): string
+export function auctionId(address: string): string
+export function auctionSellerIdentity(sellerId: string): string
+export function readAuctionPage(id: string, html: string):
+  { state: 'unreadable', reason: 'no_flag' } | { state: 'store', sellerId: string } | { state: 'private' }
 export function orderAddresses(order: Order): string[]
 export function sellerTarget(order: Order, address: string, website?: DisplayRow | null):
   { kind: 'item' | 'seller-id', identity: string } |
@@ -51,4 +55,4 @@ export function sortLookupResult(input: { type: 'website' | 'seller', host: stri
   website?: Identity | null }): { kind: WebsiteKind | SellerKind | '', shown: LookupDisplay }
 export function websiteBlock(address: string, row?: DisplayRow | null): OrderPartyBlock
 export function sellerBlock(order: Order, address: string, website?: DisplayRow | null, seller?: DisplayRow | null,
-  auctionPage?: { state?: string, reason?: string, day?: string } | null): OrderPartyBlock
+  auctionPage?: { state?: string, reason?: string, day?: string, retryable?: boolean } | null): OrderPartyBlock

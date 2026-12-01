@@ -8,7 +8,7 @@ export default defineNitroPlugin(() => {
   const tick = () => {
     if (running) return
     running = true
-    runIntakeSellerPass().catch(error => console.error('[Finance] intake seller pass failed', error?.name || 'Error'))
+    runIntakeSellerPass(every).catch(error => console.error('[Finance] intake seller pass failed', error?.name || 'Error'))
       .finally(() => { running = false })
   }
   setTimeout(tick, 0).unref()

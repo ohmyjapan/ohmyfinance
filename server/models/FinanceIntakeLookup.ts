@@ -7,7 +7,7 @@ const mixed = Schema.Types.Mixed
 const membership = new Schema({
   key: { type: String, required: true, unique: true },
   ownerId: { type: oid, required: true },
-  markAt: Date, cursorId: oid
+  markAt: Date, cursorId: oid, sellerScanVersion: Number
 }, { timestamps: true })
 
 const lookup = new Schema({
@@ -29,7 +29,7 @@ const lookup = new Schema({
   report: mixed, finishedAt: Date, queuedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
   workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean,
   // A new run can be working while orders still display the last published result.
-  shown: mixed, kind: String
+  shown: mixed, kind: String, sellersScannedAt: Date
 }, { timestamps: true, minimize: false })
 lookup.index({ ownerId: 1, state: 1, repeat: 1, type: -1, newestOrderAt: -1 })
 lookup.index({ lastDeliveredAt: -1 }, { sparse: true })
@@ -49,6 +49,15 @@ export const IntakeLookupAccount: mongoose.Model<any> = mongoose.models.FinanceI
   mongoose.model('FinanceIntakeLookupAccount', membership, 'financeintakelookupaccounts')
 export const IntakeLookupEvidence: mongoose.Model<any> = mongoose.models.FinanceIntakeLookupEvidence ||
   mongoose.model('FinanceIntakeLookupEvidence', evidence, 'financeintakelookupevidence')
+const auctionPage = new Schema({
+  key: { type: String, required: true, unique: true }, ownerId: { type: oid, required: true },
+  auctionId: { type: String, required: true }, newestOrderAt: { type: Date, required: true },
+  state: { type: String, enum: ['pending', 'store', 'private', 'unreadable'], default: 'pending' },
+  day: String, status: Number, reason: String, retryable: Boolean, sellerKey: String, sellerId: String
+}, { timestamps: true })
+auctionPage.index({ ownerId: 1, state: 1, newestOrderAt: -1 })
+export const IntakeAuctionPage: mongoose.Model<any> = mongoose.models.FinanceIntakeAuctionPage ||
+  mongoose.model('FinanceIntakeAuctionPage', auctionPage, 'financeintakeauctionpages')
 const request = new Schema({ actorId: { type: oid, required: true }, ownerId: oid,
   method: { type: String, required: true }, path: { type: String, required: true }, reason: String,
   at: { type: Date, required: true } })
@@ -56,5 +65,5 @@ export const IntakeLookupRequest: mongoose.Model<any> = mongoose.models.FinanceI
   mongoose.model('FinanceIntakeLookupRequest', request, 'financeintakelookuprequests')
 
 export async function initializeIntakeLookups() {
-  await Promise.all([IntakeLookup.init(), IntakeLookupAccount.init(), IntakeLookupEvidence.init(), IntakeLookupRequest.init()])
+  await Promise.all([IntakeLookup.init(), IntakeLookupAccount.init(), IntakeLookupEvidence.init(), IntakeLookupRequest.init(), IntakeAuctionPage.init()])
 }

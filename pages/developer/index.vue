@@ -122,6 +122,16 @@
                   <div v-if="a.failed.length" class="flex flex-wrap gap-2">
                     <button v-for="f in a.failed" :key="f.reason" type="button" class="btn btn-secondary text-xs" :disabled="sitesBusy" @click="retrySites(a.id, f.reason)">{{ failureText(f.reason) }}（{{ f.reason }}）{{ f.count }} 件を再調査</button>
                   </div>
+                  <div v-if="a.auctionPages.length" class="space-y-1" :data-auction-counts="a.id">
+                    <h4 class="text-sm font-medium">オークションページ</h4>
+                    <ul class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular-nums">
+                      <li v-for="p in a.auctionPages" :key="p.state + p.reason">
+                        <button v-if="p.state === 'unreadable'" type="button" class="btn btn-secondary text-xs" :disabled="sitesBusy"
+                          :data-reread="p.reason" @click="retrySites(a.id, p.reason, true)">{{ pageReason(p.reason) }} · {{ p.count }} 件のページをもう一度読む</button>
+                        <span v-else>{{ pageStates[p.state] }} {{ p.count }} 件</span>
+                      </li>
+                    </ul>
+                  </div>
                 </li>
               </ul>
               <p v-if="sitesNotice" role="status">{{ sitesNotice }}</p>
@@ -210,12 +220,17 @@ async function openSite(row: any) {
   } catch (e) { sitesError.value = message(e, '調査内容を読み込めませんでした。') }
   finally { sitesBusy.value = false }
 }
-async function retrySites(ownerId: string, reason: string) {
+const pageStates: Record<string, string> = { pending: '確認待ち', store: 'ストア', private: '個人' }
+const pageReasons: Record<string, string> = { missing: 'ページがありません', no_flag: 'ストア表示なし',
+  too_large: 'サイズ超過', timeout: '時間切れ', connection: '接続失敗' }
+const pageReason = (reason: string) => pageReasons[reason] || reason.replace(/^http_(\d+)$/, 'HTTP $1')
+async function retrySites(ownerId: string, reason: string, pages = false) {
   sitesBusy.value = true
   sitesError.value = sitesNotice.value = ''
   try {
-    const result: any = await $fetch('/api/developer/sites/retry', { method: 'POST', headers: user.authHeader, body: { ownerId, reason } })
-    sitesNotice.value = result.queued + ' 件を再調査の順番待ちに戻しました。'
+    const route = pages ? '/api/developer/sites/pages/reread' : '/api/developer/sites/retry'
+    const result: any = await $fetch(route, { method: 'POST', headers: user.authHeader, body: { ownerId, reason } })
+    sitesNotice.value = pages ? result.queued + ' 件のページを確認待ちに戻しました。' : result.queued + ' 件を再調査の順番待ちに戻しました。'
     await loadSites(sites.value.page)
   } catch (e) { sitesError.value = message(e, '再調査を開始できませんでした。') }
   finally { sitesBusy.value = false }
