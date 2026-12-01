@@ -265,7 +265,7 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
   for (const page of pages) if (page.sellerKey) sellerKeys.add(page.sellerKey)
   const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys]
   const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })
-    .select('type host key revision state kind failure shown correction.company correction.number correction.private correction.kind correction.day correction.business retryStopped taxPage taxJobNumber').lean() : []
+    .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped taxPage taxJobNumber').lean() : []
   const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
   const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
   return records.map(record => {
@@ -289,14 +289,21 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{24}$/i.test(value)
 
-export async function correctionMarker(ownerId: string, operation: { operationId: string, name: string }) {
-  const row = await IntakeLookup.findOne({ ownerId, correctionOperations: { $elemMatch: operation } })
+export async function correctionMarker(ownerId: string, key: string, operation: { operationId: string, name: string }) {
+  const row = await IntakeLookup.findOne({ ownerId, key, correctionOperations: { $elemMatch: operation } })
     .select({ correctionOperations: { $elemMatch: operation } }).lean()
   const marker = row?.correctionOperations?.[0]
   return marker ? { recordId: marker.recordId, lookupId: String(row._id), revision: marker.revision } : null
 }
 
 const correctionConflict = () => createError({ statusCode: 409, statusMessage: 'Read the current order and lookup revision again' })
+
+async function usesScheduledSeller(ownerId: string, record: any, link: string, identity: string) {
+  const site = await IntakeLookup.findOne({ ownerId, key: intakeLookupKey(ownerId, 'website', websiteHost(link)) })
+    .select('kind correction.kind state shown.state').lean()
+  const automatic = sellerTarget(record, link, site)
+  return 'identity' in automatic || (automatic.kind === 'auction' && identity.startsWith('seller-id:'))
+}
 
 export async function correctIntakeParty(ownerId: string, record: any, args: any, operation: { operationId: string, name: string }) {
   const blocks = await orderSellerBlocks(ownerId, [record])
@@ -319,6 +326,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
   const stamp = { by: ownerId, day, at: now, operationId: operation.operationId, before: previous }
   const fields: Record<string, any> = {}
   const link = 'address' in target ? target.address : record.values.merchantUrl
+  const identity = 'identity' in target ? target.identity || '' : ''
   if (change === 'kind') {
     fields.correction = { ...row?.correction, ...stamp, kind: args.kind }
   } else if (change === 'undo') {
@@ -345,12 +353,12 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
       lease: null, leaseUntil: null, agentId: null, taxJobNumber: null, taxResumeLookup: false })
   }
   if (change === 'undo' && !website && !row?.shown && (fields.state || row?.state) === 'ready') {
-    const site = await IntakeLookup.findOne({ ownerId, key: intakeLookupKey(ownerId, 'website', websiteHost(link)) })
-      .select('kind correction.kind state shown.state').lean()
-    const automatic = sellerTarget(record, link, site)
-    if ('identity' in automatic || (automatic.kind === 'auction' && 'identity' in target && target.identity?.startsWith('seller-id:'))) {
+    if (await usesScheduledSeller(ownerId, record, link, identity)) {
       Object.assign(fields, { state: 'queued', queuedAt: now, attempts: 0, repeat: false })
     }
+  }
+  if (change === 'reread' && !website && !row?.correction && !await usesScheduledSeller(ownerId, record, link, identity)) {
+    fields.correction = { ...stamp, reread: true }
   }
   if (change === 'business' || change === 'reread') {
     Object.assign(fields, { state: 'queued', queuedAt: now, repeat: true, attempts: 0, failure: '', workerFailedAt: null,
@@ -364,7 +372,6 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     if (!result.matchedCount) throw correctionConflict()
   } else {
     const host = websiteHost(link)
-    const identity = 'identity' in target ? target.identity : ''
     try {
       await IntakeLookup.create({ key, ownerId, type: args.block, host,
         identity, merchantUrl: website ? 'https://' + host + '/' : identity?.startsWith('seller-id:') ? link : identity,

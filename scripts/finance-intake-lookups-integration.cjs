@@ -1481,6 +1481,22 @@ async function main() {
       await pause(2 * passMs)
       assert.equal(await claim(), null, 'later ordinary delivery repeated the customer tax lookup')
       assert.equal((await detail(east, pendingOrder)).website.company, company)
+      const implicit = await create(east, urlOf('reread-seller'))
+      await finishWebsite(east, 'reread-seller.example.invalid', { kind: '個人が出品', invoice: '' })
+      const rereadSeller = async change => {
+        const before = (await detail(east, implicit)).sellers[0]
+        const answer = await navi.act(correctionAction, { recordId: implicit.id, block: 'seller',
+          lookupKey: before.lookupKey, revision: before.revision, change })
+        assert.equal(answer.data.receipt?.state, 'done')
+      }
+      await rereadSeller('reread')
+      assert.match((await detail(east, implicit)).sellers[0].status, /個人の出品/)
+      const perItem = await sellerRow(east, urlOf('reread-seller'))
+      const itemJob = await mustClaim(String(perItem._id))
+      assert.equal((await post(itemJob, siteAnswer(itemJob, { kind: '事業者', company: later, invoice: '' }))).status, 200)
+      assert.equal((await detail(east, implicit)).sellers[0].company, later, 'explicit seller reread must show its delivered result')
+      await rereadSeller('undo')
+      assert.match((await detail(east, implicit)).sellers[0].status, /個人の出品/)
       const auctionOrders = []
       for (const id of ['FirstCorrectedStore', 'SecondCorrectedStore']) {
         auctionOrders.push(await create(east, auctionUrl(id), { merchant: 'InventedStoreId' }, auctionExtra('STORE')))

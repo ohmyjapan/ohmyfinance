@@ -289,7 +289,9 @@ export function sellerBlock(order, address, website, seller, auctionPage) {
   let fields
   if (kind === 'no-address') fields = { status: noAddress }
   else if (seller?.correction?.business && ['queued', 'working'].includes(seller.state) && !seller.taxJobNumber) fields = { status: '調査中' }
-  else if (seller?.correction) fields = presented(seller, 'seller', order.values?.purchaseDate)
+  else if (seller?.correction && (!seller.correction.reread || seller.finishedAt >= seller.correction.at)) {
+    fields = presented(seller, 'seller', order.values?.purchaseDate)
+  }
   else if (!website) fields = { status: pending }
   else if (kind === 'file-private') fields = { status: privateAt('ファイルにSTORE表示なし') }
   else if (kind === 'private') fields = { status: '個人の出品' }

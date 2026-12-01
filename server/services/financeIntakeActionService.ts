@@ -39,7 +39,7 @@ export async function intakeActionOutcome(ownerId: string, op: any): Promise<any
   const matches = (m: any) => m?.operationId === operation.operationId && m?.name === operation.name
   const done = (nativeResourceIds: any, acceptedRevision: number | null = null, outcome?: string) => ({ state: 'done', ...(outcome ? { outcome } : {}), receipt: { requestedFields: requestedFields(op.name, args), acceptedRevision, nativeResourceIds } })
   if (op.name === 'correct_intake_party') {
-    const marker = await correctionMarker(ownerId, operation)
+    const marker = await correctionMarker(ownerId, args.lookupKey, operation)
     return marker ? done({ recordId: marker.recordId, lookupId: marker.lookupId }, marker.revision) : null
   }
   if (op.name === 'apply_intake_import') {
