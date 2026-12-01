@@ -1,0 +1,88 @@
+// Run through the hub: node scripts/zoomer-verify.mjs --run-fixture omf-intake-lookups.mjs --cwd <worktree>
+// On a copy of the built app: numbered HTTP checks against an owned MongoDB, followed by
+// five compiled defects. The real-worker leg runs once in the control. When its variables
+// are missing the fixture reports that separately and still tests every compiled defect.
+import { execFile } from 'node:child_process'
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../../', import.meta.url))
+const script = 'scripts/finance-intake-lookups-integration.cjs'
+export const timeoutMs = 3600000
+const defects = [
+  { name: 'any worker claims', check: 1, anchor: /!operator \|\| agent\.researchEnabled !== true/g, replacement: 'agent.researchEnabled !== true' },
+  { name: 'oldest order first', check: 1, anchor: /sort: \{ repeat: 1, type: -1, newestOrderAt: -1,/g, replacement: 'sort: { repeat: 1, type: -1, newestOrderAt: 1,' },
+  { name: 'unused private source kept', check: 4, anchor: /\[row\.firstSource, \.\.\.all\.filter\(\(s\) => s\.kind === "web"\)\]/g, replacement: 'all' },
+  { name: 'unread page accepted as no company', check: 4, anchor: /!report\.supplier && !ownPage \? "page_unreadable" : ""/g, replacement: '""' },
+  { name: 'worker ends a refused result', check: 4, anchor: /refused = true;/g, replacement: 'throw createError({ statusCode: 400, statusMessage: "Lookup evidence refused" });' }
+]
+
+async function builtModules(directory) {
+  const files = []
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const file = path.join(directory, entry.name)
+    if (entry.isDirectory()) files.push(...await builtModules(file))
+    else if (entry.name.endsWith('.mjs')) files.push(file)
+  }
+  return files
+}
+
+async function integration(app, mutant) {
+  const env = { ...process.env, MONGO_URI: '', MONGODB_URI: '', NUXT_MONGO_URI: '', OMF_LOOKUPS_APP_ROOT: app }
+  if (mutant) env.OMF_LOOKUPS_MUTANT = '1'
+  else delete env.OMF_LOOKUPS_MUTANT
+  return new Promise(resolve => execFile(process.execPath, [script], {
+    cwd: root, env, windowsHide: true, timeout: 1200000, maxBuffer: 8 * 1024 * 1024
+  }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
+}
+
+export default {
+  name: 'omf-intake-lookups',
+  covers: [script, 'scripts/manage-lookups.ts', 'server/api/finance-research/[...path].ts',
+    'server/models/FinanceIntakeLookup.ts', 'server/services/financeIntakeLookupService.ts', 'docs/intake.md'],
+  async run() {
+    const app = await mkdtemp(path.join(root, '.zoomer-intake-lookups-'))
+    const notes = []
+    let pass = true
+    let executed = false
+    try {
+      const output = path.join(app, '.output')
+      await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })
+      const control = await integration(app, false)
+      const lines = control.text.split(/\r?\n/)
+      notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
+      for (let number = 1; number <= 7; number++) {
+        if (!lines.includes('PASS lookups:' + number)) throw Error('control missing green lookups:' + number)
+      }
+      executed = true
+      pass = control.code === 0 && lines.includes('PASS lookups:real-worker')
+      const files = await builtModules(path.join(output, 'server/chunks'))
+      for (const defect of defects) {
+        let original, target, hits = 0
+        for (const file of files) {
+          const text = await readFile(file, 'utf8')
+          const matches = text.match(defect.anchor)
+          if (matches) { hits += matches.length; original = text; target = file }
+        }
+        if (hits !== 1) { notes.push(defect.name + ': anchor matches ' + hits); pass = false; continue }
+        try {
+          await writeFile(target, original.replace(defect.anchor, defect.replacement))
+          const run = await integration(app, true)
+          const failure = run.text.split(/\r?\n/).find(l => l.startsWith('FAIL lookups:' + defect.check + ' '))
+          const flipped = run.code === 1 && !!failure
+          if (!flipped) pass = false
+          notes.push(defect.name + ': ' + (flipped ? failure : 'NOT DETECTED, exit ' + run.code))
+        } finally {
+          await writeFile(target, original)
+        }
+      }
+    } catch (error) {
+      pass = false
+      notes.push(error.message)
+    } finally {
+      await rm(app, { recursive: true, force: true, maxRetries: 5 })
+    }
+    return { pass, databaseCoverage: { executed, ownedProcess: executed }, message: notes.join(' · ') }
+  }
+}
