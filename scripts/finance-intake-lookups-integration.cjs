@@ -1463,6 +1463,13 @@ async function main() {
       assert.equal((await detail(east, rec)).website.company, legalName, 'keeps previous result while rereading')
       assert.equal((await post(reread, siteAnswer(reread, { kind: '出店者が販売', company: later, invoice: '' }))).status, 200)
       assert.equal((await detail(east, rec)).website.company, later)
+      const outageId = await queue('customer-page-retry', 'website', new Date(), west)
+      const outage = { failed: true, diagnostic: { code: 'interpreter_failed' } }
+      assert.equal((await post(await mustClaim(outageId), outage)).status, 200)
+      // Only move the retry date. Its first failure still follows every earlier delivery.
+      await rows.updateOne({ _id: new mongoose.Types.ObjectId(outageId) }, { $set: { finishedAt: new Date(0) } })
+      await until('other lookup did not retry', async () => (await row(outageId)).state === 'queued')
+      const retry = await mustClaim(outageId)
       const pendingHost = 'queued-correction.example.invalid'
       const pendingOrder = await create(east, 'https://' + pendingHost + '/one')
       const pendingSite = await website(east, pendingHost)
@@ -1475,6 +1482,8 @@ async function main() {
       const follow = await mustClaim(String(pendingSite._id))
       assert.equal(follow.context.merchantUrl, taxUrl(number))
       assert.equal((await post(follow, { report: blankReport(), sources: [...follow.sources, taxCapture()] })).status, 200)
+      assert.equal((await post(retry, outage)).status, 200)
+      assert.equal((await row(outageId)).retryStopped, true, 'customer tax page delivery stops another repeated worker failure')
       const original = await mustClaim(String(pendingSite._id))
       assert.equal(original.context.merchantUrl, 'https://' + pendingHost + '/', 'original website lookup remains queued')
       assert.equal((await post(original, siteAnswer(original, { invoice: number }))).status, 200)

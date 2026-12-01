@@ -184,7 +184,8 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     try { result = checkedResult(row, body); failure = result.failure }
     catch (error: any) { refused = true; failure = error.message === 'non_public_source' ? error.message : 'result_refused' }
   }
-  const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt: new Date() }
+  const finishedAt = new Date()
+  const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt }
   if (!row.taxJobNumber && retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
   else Object.assign(fields, { workerFailedAt: null, retryStopped: false })
   if (row.taxJobNumber) {
@@ -215,7 +216,7 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
   if (result) {
     fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
     fields.evidenceRevision = row.revision
-    fields.lastDeliveredAt = fields.finishedAt
+    fields.lastDeliveredAt = finishedAt
   }
   const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
   if (!update.matchedCount) throw expired()
