@@ -205,6 +205,7 @@ async function main(){
   const register=async email=>{const r=await call('/api/auth/register',{method:'POST',body:{email,password:'Synthetic-password-Only1!',name:'Finance test'}});assert.equal(r.status,200);return r.data;};
   const primary=await register('finance-a@example.invalid'),secondary=await register('finance-b@example.invalid');
   let token=primary.tokens.accessToken,other=secondary.tokens.accessToken;
+  if(process.env.OMF_TEST_HEALTH_SLACK_ONLY){await require('./finance-health-slack-ui.cjs')({db,call,token,other,primary,origin,pass});return;}
   if(process.env.OMF_TEST_ACCOUNT_HEALTH_ONLY){await require('./finance-account-health-integration.cjs')({db,call,token,other,primary,secondary,origin,uri,pass});return;}
   const unselectedToken=token;
   const masterCompany=new ObjectId(),masterOwner=(await db.collection('users').findOne({email:'finance-a@example.invalid'}))._id;

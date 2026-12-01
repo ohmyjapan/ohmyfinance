@@ -16,7 +16,7 @@
       <div class="columns column-labels mt-4 rounded-lg bg-gray-50 text-xs font-medium text-gray-600 dark:bg-white/5 dark:text-gray-300" aria-hidden="true">
         <span>{{ t('collectionHealth.accounts') }}</span><span>{{ t('collectionHealth.statementsShort') }}</span><span>{{ t('collectionHealth.balanceShort') }}</span>
       </div>
-      <details v-for="account in ordered" :key="account.kind + account.id" class="account border-b border-gray-200 dark:border-white/10">
+      <details v-for="account in ordered" :id="'collection-'+account.kind+'-'+account.id" :key="account.kind + account.id" class="account border-b border-gray-200 dark:border-white/10">
         <summary class="columns row rounded-lg hover:bg-gray-50 dark:hover:bg-white/5">
           <span class="account-name">
             <i class="light" :data-signal="account.signal" aria-hidden="true" />
@@ -59,6 +59,7 @@
         <details class="legend"><summary>{{ t('collectionHealth.legend') }}</summary><p class="mt-1 max-w-md leading-relaxed">{{ t('collectionHealth.rules') }}</p></details>
       </footer>
     </template>
+    <CollectionSlackSettings v-if="report" :key="tokenClaims(user.token)?.userId" :accounts="report.accounts" />
   </section>
 </template>
 
@@ -96,6 +97,16 @@ function laneStatus(lane: Lane) {
   return t('collectionHealth.' + lane.signal)
 }
 let generation = 0
+const route = useRoute()
+watch([() => route.hash, () => report.value?.accounts.some(a => '#collection-'+a.kind+'-'+a.id === route.hash)], async () => {
+  if (!import.meta.client || !/^#collection-(bank|card)-[a-f0-9]{24}$/.test(route.hash)) return
+  await nextTick()
+  const row = document.getElementById(route.hash.slice(1))
+  if (row instanceof HTMLDetailsElement && !row.open) {
+    row.open = true
+    row.scrollIntoView({block:'center'})
+  }
+},{flush:'post'})
 async function refresh() {
   if (!user.token || busy.value) return
   const id = generation

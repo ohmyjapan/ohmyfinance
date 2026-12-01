@@ -1,0 +1,82 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import type { AlertLane } from './healthAlertTimeline'
+
+export interface SlackConfig { team: string; app: string; origin: string; token: string; secret: string }
+export function healthSlackConfig(): SlackConfig | null {
+  const { OMF_HEALTH_SLACK_TEAM: team, OMF_HEALTH_SLACK_APP: app, OMF_HEALTH_PUBLIC_ORIGIN: origin,
+    OMF_HEALTH_SLACK_BOT_TOKEN: token, OMF_HEALTH_SLACK_SIGNING_SECRET: secret } = process.env
+  if (process.env.OMF_HEALTH_SLACK_ENABLED !== '1' || !team || !app || !token || !secret || !origin) return null
+  try {
+    const url = new URL(origin)
+    if (url.origin !== origin || url.protocol !== 'https:') return null
+  } catch { return null }
+  return { team, app, origin, token, secret }
+}
+
+export function signedSlackRequest(body: string, stamp: string, signature: string, secret: string, now = Date.now()) {
+  if (!/^\d{10}$/.test(stamp) || Math.abs(now/1000 - Number(stamp)) > 300 || !/^v0=[0-9a-f]{64}$/.test(signature)) return false
+  const expected = 'v0=' + createHmac('sha256', secret).update('v0:'+stamp+':'+body).digest('hex')
+  return timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
+}
+
+export class SlackFailure extends Error {
+  constructor(public kind: 'delayed' | 'reconnect' | 'uncertain', public seconds = 60) { super(kind) }
+}
+export class HealthSlack {
+  private limitedUntil = new Map<string,number>()
+  constructor(readonly config: SlackConfig, private request: typeof fetch = fetch, private clock = Date.now) {}
+  async call(method: string, fields: Record<string,unknown>, read = false) {
+    const remaining = (this.limitedUntil.get(method) || 0) - this.clock()
+    if (remaining > 0) throw new SlackFailure('delayed',Math.ceil(remaining/1000))
+    const url = new URL('https://slack.com/api/'+method)
+    if (read) for (const [key,val] of Object.entries(fields)) url.searchParams.set(key,String(val))
+    const response = await this.request(url, { method: read ? 'GET' : 'POST', redirect:'error', signal:AbortSignal.timeout(9000),
+      headers:{ Authorization:'Bearer '+this.config.token,'Content-Type':'application/json; charset=utf-8' }, ...(read ? {} : {body:JSON.stringify(fields)}) })
+    if (response.status === 429) {
+      const seconds = Math.max(1,Number(response.headers.get('retry-after')) || 60)
+      this.limitedUntil.set(method,this.clock()+seconds*1000)
+      throw new SlackFailure('delayed',seconds)
+    }
+    if (!response.ok) throw new SlackFailure('uncertain')
+    const result = await response.json() as any
+    if (!result.ok) {
+      if (['invalid_auth','account_inactive','token_revoked','missing_scope','channel_not_found','not_in_channel','is_archived','invalid_arguments'].includes(result.error)) throw new SlackFailure('reconnect')
+      throw new SlackFailure('uncertain')
+    }
+    return result
+  }
+  async verify(channel: string, user: string) {
+    const auth = await this.call('auth.test', {}, true)
+    const info = await this.call('conversations.info', {channel}, true)
+    if (auth.team_id !== this.config.team || !info.channel?.is_im || info.channel.id !== channel || info.channel.user !== user) throw new SlackFailure('reconnect')
+    return auth.user_id as string
+  }
+  async reconcile(channel: string, bot: string, id: string, rootTs: string, after: Date) {
+    let cursor = ''
+    do {
+      const result = await this.call(rootTs ? 'conversations.replies' : 'conversations.history', {
+        channel, oldest:String(Math.max(0,+after/1000-60)), limit:'100', ...(rootTs ? {ts:rootTs} : {}), ...(cursor ? {cursor} : {}),
+      },true)
+      const found = result.messages?.find((m:any) => m.user === bot && m.blocks?.some((b:any) => b.block_id === 'omf-health-'+id))
+      if (found) return found.ts as string
+      cursor = result.response_metadata?.next_cursor || ''
+    } while (cursor)
+    return null
+  }
+}
+export function alertText(notice: any, name: string, config: SlackConfig) {
+  const titles: Record<string,string> = {yellow:'取得に失敗しました',red:'取得状況が赤になりました',update:'取得状況が変わりました',
+    recovery:'取得の復旧を確認しました', stopped:'監視設定が変更されました', ack:'確認済みとして記録しました'}
+  const safe = name.replace(/[<>&|\r\n]/g,' ').slice(0,60)
+  const url = config.origin+'/#collection-'+notice.kind+'-'+notice.account
+  const lines = [safe+' ・ '+titles[notice.event]]
+  if (notice.event !== 'ack') for (const lane of notice.lanes as AlertLane[]) {
+    const status = {green:'正常',waiting:'初回取得待ち',off:'監視停止',yellow:'注意',red:'要対応'}[lane.signal]
+    const reason = lane.stale ? '成功した取得が48時間を超えてありません' : lane.failures ? lane.failures+'回連続で失敗' : ''
+    lines.push((lane.kind === 'balance' ? '残高' : '明細')+'　'+status+(reason ? '（'+reason+'）' : '')+
+      (lane.lastSuccess ? '　最終成功 '+new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(lane.lastSuccess)+' JST' : ''))
+  }
+  lines.push('<'+url+'|OMFで取得履歴を見る>')
+  if (notice.event === 'red' || notice.event === 'yellow') lines.push('確認したら、このスレッドに「確認済み」と返信してください。')
+  return lines.join('\n')
+}

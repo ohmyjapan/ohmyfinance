@@ -17,6 +17,7 @@ const account = new Schema({
   // every closed enqueue in that same atomic write. Absent is the closed statement, as every job before it, so an account that never asked for recent activity never holds this field.
   jobSource: { type: String, enum: ['recent'] },
   statementHealth: { type: Schema.Types.Mixed, select: false }, jobFinishedAt: Date,
+  pendingHealthFacts: { type: [Schema.Types.Mixed], default: undefined, select: false },
   jobDeviceId: oid, jobLeaseUntil: Date, lastAttemptAt: Date, lastSuccessAt: Date, lastMessage: String,
     aplusRunHistory: { type: [new Schema({ jobId: String, attempt: String, stage: String, outcome: String, state: String, month: String, scheduledDay: String, statementFiles: Number, pendingFiles: Number, unavailableMonths: { type: [String], default: undefined }, recovery:{type:new Schema({registered:Number,reconciled:Number,pendingReconciled:Number,conflictMonths:[String],unrestoredMonths:[String],collectionFailed:Boolean},{_id:false}),default:undefined}, at: Date }, { _id: false })], default: undefined, select: false },
   aplusExportReservations: { type: [new Schema({ month: String, jobId: String, attemptId: String, deviceId: oid }, { _id: false })], default: undefined, select: false },
