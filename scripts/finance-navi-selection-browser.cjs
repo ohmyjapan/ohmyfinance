@@ -83,7 +83,13 @@ module.exports=async ctx=>{
   assert.equal(await turnsWith(org,text),1,'SETUP message stored once '+text);await until(async()=>(await navi()).composer==='','SETUP composer acknowledged',30000,describeNavi)};
  const consultedJob=async(expected,label)=>{const job=await claim(WG,'SETUP gui claim');assert.deepEqual({...job.target},expected,label+' '+JSON.stringify(job.target));await answered(WG,job,'GUI synthetic reply');return job};
  const openDay=async day=>{const box=await page.$eval('[data-calendar-day="'+day+'"] span',e=>{e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2}});await page.mouse.click(box.x,box.y);await waitFor(()=>!!document.querySelector('[data-calendar-day-detail]'),[],'SETUP day detail open')};
- const rowButton=async(consultSelector,index)=>{const handle=await page.evaluateHandle((s,i)=>document.querySelector(s)?.closest('tr')?.querySelectorAll('td:last-child button')[i],consultSelector,index);const el=handle.asElement();assert.ok(el,'SETUP row action '+index);await page.hover(consultSelector);return el};
+ async function clickInvoiceAction(consultSelector,title){
+  await page.hover(consultSelector);
+  const handle=await page.evaluateHandle((s,label)=>document.querySelector(s)?.closest('tr')?.querySelector('button[title="'+CSS.escape(label)+'"]'),consultSelector,title);
+  const button=handle.asElement();
+  assert.ok(button,'SETUP invoice action '+title);
+  await button.click();
+ }
  const login=async()=>{await page.goto(origin+'/login',{waitUntil:'networkidle2',timeout:SETUP_READY_MS});await page.waitForSelector('#email',{visible:true,timeout:SETUP_READY_MS});await page.type('#email',G.email);await page.type('#password',G.password);await page.$eval('button[type=submit]',e=>e.click());await waitFor(()=>location.pathname==='/'&&!!document.querySelector('[data-assistant-toggle]'),[],'SETUP login',SETUP_READY_MS)};
  try{
   directory=await fs.mkdtemp(path.join(os.tmpdir(),'omf-navi-selection-chrome-'));
@@ -169,14 +175,14 @@ module.exports=async ctx=>{
    await activate(one,'mouse');await chip('SEL-LIFE-INV-1');
    const other=await send(t.ga,'GUI lifecycle another tab asks to delete',{page:'invoices'});assert.equal(other.r.status,200,'SETUP other question '+other.r.raw.slice(0,200));
    const writesBefore=writes.length;
-   await (await rowButton(consultOf('invoice',i2),1)).click();
-   await waitFor(()=>!!document.querySelector('.fixed.inset-0.z-50 form textarea'),[],'SETUP invoice editor open');
+   await clickInvoiceAction(consultOf('invoice',i2),'編集');
+   await waitFor(()=>!!document.querySelector('[data-invoice-form] #invoice-notes'),[],'SETUP invoice editor open');
    await until(async()=>(await navi()).chip===null,'gui:editor-clears',10000,describeNavi);
-   await page.type('.fixed.inset-0.z-50 form textarea','GUI_DIRTY_NOTE');
+   await page.type('#invoice-notes','GUI_DIRTY_NOTE');
    const job=await claim(WG,'SETUP delete claim');const read=await act(WG,job,'get_company_invoice',{invoiceId:i3},1);assert.equal(read.status,200,'SETUP read '+read.raw.slice(0,200));
    const del=await act(WG,job,'delete_company_invoice',{invoiceId:i3,expectedUpdatedAt:read.data.result.invoice.updatedAt},2);assert.equal(del.status,200,'SETUP navi delete '+del.raw.slice(0,200));await answered(WG,job,'GUI deleted another invoice');
    await waitFor(s=>!document.querySelector(s),[consultOf('invoice',i3)],'gui:native-refresh-kept',30000);
-   const editor=await page.evaluate(()=>({open:!!document.querySelector('.fixed.inset-0.z-50 form'),note:document.querySelector('.fixed.inset-0.z-50 form textarea')?.value}));
+   const editor=await page.evaluate(()=>({open:!!document.querySelector('[data-invoice-form]'),note:document.querySelector('#invoice-notes')?.value}));
    assert.deepEqual(editor,{open:true,note:'GUI_DIRTY_NOTE'},'gui:dirty-editor-kept '+JSON.stringify(editor));assert.equal((await navi()).chip,null,'gui:editor-clears');
    const cancelEditor=()=>page.evaluate(()=>[...document.querySelectorAll('.fixed.inset-0.z-50 form button[type=button]')].find(b=>b.textContent.trim()==='キャンセル')?.click());
    await cancelEditor();await waitFor(()=>!document.querySelector('.fixed.inset-0.z-50 form'),[],'SETUP editor cancelled');
@@ -425,14 +431,14 @@ module.exports=async ctx=>{
    // (d) the page's own native delete: successful clears, cancelled or failed keeps
    await visit('/invoices');await closeNavi();await waitFor(s=>!!document.querySelector(s),[inv(i1)],'SETUP invoice rows');
    await activate(inv(i1),'mouse');await chip('SEL-DEL-INV-1');
-   dialogAnswer='accept';await (await rowButton(inv(i1),2)).click();
+   dialogAnswer='accept';await clickInvoiceAction(inv(i1),'削除');
    await until(async()=>(await navi()).chip===null,'gui:page-delete-clears',20000,describeNavi);await waitFor(s=>!document.querySelector(s),[inv(i1)],'SETUP deleted row gone',20000);
    await activate(inv(i2),'mouse');await chip('SEL-DEL-INV-2');
-   dialogAnswer='dismiss';await (await rowButton(inv(i2),2)).click();await pause(1500);
+   dialogAnswer='dismiss';await clickInvoiceAction(inv(i2),'削除');await pause(1500);
    assert.ok((await navi()).chip?.includes('SEL-DEL-INV-2'),'gui:cancelled-delete-keeps '+await describeNavi());
    await activate(inv(i3),'mouse');await chip('SEL-DEL-INV-3');
    await ok('/api/invoices/'+i3,t.ma,'DELETE');// another member removes it first (native route)
-   dialogAnswer='accept';await (await rowButton(inv(i3),2)).click();await pause(2000);
+   dialogAnswer='accept';await clickInvoiceAction(inv(i3),'削除');await pause(2000);
    assert.ok((await navi()).chip?.includes('SEL-DEL-INV-3'),'gui:failed-delete-keeps-pointer '+await describeNavi());dialogAnswer='accept';seen('gui|page-delete');
    await press('#omf-assistant [data-assistant-selection-clear]');await closeNavi();
    // (e) an issuer bill's suppression clears the selected displayed entry; its saved facts stay
