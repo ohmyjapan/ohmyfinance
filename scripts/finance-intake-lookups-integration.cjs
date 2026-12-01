@@ -775,17 +775,34 @@ async function main() {
         await until('pass reaches order ' + count, () => lookup(user, 'volume-last.example.invalid'), 240000)
         assert.equal(await rows.countDocuments({ ownerId: user._id, type: 'website' }), 102)
         assert.match((await detail(user, { id: String(oldest._id) })).website.text, /運営会社を調査中/)
-        await db.command({ profile: 2, filter: { 'command.find': { $in: [rows.collectionName, evidence.collectionName] } } })
+        const namespaces = [rows, evidence, pages].map(c => db.databaseName + '.' + c.collectionName)
+        await db.command({ profile: 2, filter: { op: 'query', ns: { $in: namespaces } } })
         let listed
         try {
           const since = new Date()
           listed = await list(user)
-          const reads = await col('system.profile').find({ ts: { $gte: since }, 'command.find': { $in: [rows.collectionName, evidence.collectionName] } }).toArray()
-          assert.equal(reads.filter(r => r.command.find === evidence.collectionName).length, 0, 'list read captured pages')
-          const lookupReads = reads.filter(r => r.command.find === rows.collectionName && JSON.stringify(r.command.filter).includes(String(user._id)))
+          const reads = await col('system.profile').find({ ts: { $gte: since }, op: 'query', ns: { $in: namespaces } }).toArray()
+          assert.equal(reads.filter(r => r.ns === namespaces[1]).length, 0, 'list read captured pages')
+          const accountReads = reads.filter(r => r.ns === namespaces[0])
+          // The independent timer checks for newly finished websites even on an idle
+          // account. Distinguish that exact query while counting all other lookup reads.
+          const releaseScan = r => r.command.filter?.type === 'website' && r.command.filter.finishedAt?.$type === 'date' &&
+            JSON.stringify(r.command.filter.$expr || null).includes('sellersScannedAt') && r.command.projection?.finishedAt === 1
+          const lookupReads = accountReads.filter(r => !releaseScan(r))
+          console.log('Volume profile: ' + accountReads.length + ' account reads, ' + (accountReads.length - lookupReads.length) +
+            ' website completion scans, ' + lookupReads.length + ' list reads')
           assert.equal(lookupReads.length, 1, 'one lookup collection read for 5000 orders')
-          assert.ok(lookupReads[0].command.projection?.shown, 'list selects display fields')
-          assert.ok(!lookupReads[0].command.projection.report, 'list excludes raw reports')
+          // MongoDB replaces the recorded command with $truncated when the $in
+          // contains thousands of per-item keys. Its profiler predicate sees the
+          // full command before truncation. Repeat the list with that predicate.
+          await db.command({ profile: 2, filter: { op: 'query', ns: namespaces[0], 'command.projection.shown': 1,
+            'command.projection.report': { $exists: false }, 'command.projection.kind': 1, 'command.filter.ownerId': user._id } })
+          const verifySince = new Date()
+          await list(user)
+          const projected = await col('system.profile').find({ ts: { $gte: verifySince }, op: 'query', ns: namespaces[0] }).toArray()
+          const sameRead = projected.filter(r => r.planCacheShapeHash === lookupReads[0].planCacheShapeHash &&
+            r.queryHash === lookupReads[0].queryHash && r.nreturned === lookupReads[0].nreturned)
+          assert.equal(sameRead.length, 1, 'list selects display fields and excludes raw reports')
         } finally { await db.command({ profile: 0 }) }
         assert.equal(listed.records.length, Math.min(5000, count))
         assert.ok(listed.records.every(r => r.website && r.sellers.length))
@@ -1117,6 +1134,11 @@ async function main() {
           await waitRead(id)
           assert.match((await detail(east, rec)).sellers[0].text, /ページにストア表示がありません/, 'reader accepted missing flag or different auction ID')
         }
+        const stats = (await ok('developer/sites', developer.token)).accounts.find(a => a.id === String(east._id))
+        const counts = Object.fromEntries(stats.auctionPages.map(p => [p.reason || p.state, p.count]))
+        assert.deepEqual(counts, { store: 2, private: 1, missing: 1, http_302: 1, no_flag: 2 }, 'auction counts by account and outcome')
+        assert.equal((await page('Gone')).status, 404)
+        assert.equal((await page('Moved')).status, 302)
         await create(east, auctionUrl('ListOnly'), { merchant: 'DemoStore' }, auctionExtra('STORE'))
         await until('store row did not share auction and file seller ID', async () => (await row(String(seller._id))).merchantUrl === auctionUrl('ListOnly'))
         assert.equal(history('ListOnly').length, 0)
