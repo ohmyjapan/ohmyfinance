@@ -1,6 +1,6 @@
 // Run through the hub: node scripts/zoomer-verify.mjs --run-fixture omf-intake-lookups.mjs --cwd <worktree>
 // On a copy of the built app: numbered HTTP checks against an owned MongoDB, followed by
-// compiled defects and the two identity defects in the pure unit suite. The real-worker
+// compiled defects and the identity and auction reader defects in the pure unit suite. The real-worker
 // leg runs once in the control. A missing CLI login still allows the mutation checks.
 import { execFile } from 'node:child_process'
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -48,7 +48,7 @@ const defects = [
   { name: 'scan starts at its mark', check: 9, failure: 'pass wrote no website row for late.example.invalid',
     anchor: 'new Date(+account.markAt - overlapMs)', replacement: 'account.markAt' },
   { name: 'list loads captured pages', check: 16, failure: 'list read captured pages',
-    anchor: 'const websites = new Map(rows.map((row) => [row.host, row]));',
+    anchor: 'const websites = new Map(rows.filter((row) => row.type === "website").map((row) => [row.host, row]));',
     replacement: 'await IntakeLookupEvidence.find({ lookupId: { $in: rows.map(row => row._id) } }).lean();\n$&' },
   { name: 'unverified site name shown', check: 10, failure: 'unverified site name reached the order',
     anchor: 'supplier.shopName && pages.some(p => own(p) && p.text.includes(supplier.shopName))',
@@ -62,7 +62,46 @@ const defects = [
   { name: 'developer summary on customer order', check: 14, failure: 'customer received developer summary',
     anchor: 'return await ownedRecordParties(ownerId, record) ?? { website: null, sellers: [] };',
     replacement: `const row = await IntakeLookup.findOne({ ownerId, host: websiteHost(record.values.merchantUrl), type: "website" }).select("report.summary").lean();
-      return { ...await ownedRecordParties(ownerId, record), summary: row?.report?.summary };` }
+      return { ...await ownedRecordParties(ownerId, record), summary: row?.report?.summary };` },
+  { name: 'unmarked auction-list seller queued', check: 18, failure: 'unmarked auction sent to worker',
+    anchor: 'const target = sellerTarget(order, address, websites.get(host));',
+    replacement: `$&
+      if (target.kind === "file-private") await queueIntakeLookup({ ownerId, type: "seller", host,
+        identity: auctionSellerIdentity(order.values.merchant), merchant: order.values.merchant,
+        merchantUrl: address, newestOrderAt: order.updatedAt });` },
+  { name: 'seller shared across accounts', check: 19, failure: 'another account read the delivered seller',
+    anchor: 'const sellersByKey = new Map(rows.filter((row) => row.type === "seller").map((row) => [row.key, row]));',
+    replacement: `$&
+      for (const seller of await IntakeLookup.find({ type: "seller", host: { $in: [...hosts] }, state: "ready" }).lean()) {
+        sellersByKey.set(intakeLookupKey(ownerId, "seller", seller.host, seller.identity), seller);
+      }` },
+  { name: 'seller company from job text', check: 19, failure: 'context missing',
+    anchor: 'quotedPages(supplier.citations, pages, supplier.legalName)', replacement: 'quotedPages(supplier.citations, sources, supplier.legalName)' },
+  { name: 'same website number sentence omitted', check: 19, failure: 'own missing',
+    anchor: "notes.push('サイト運営会社と同じ登録番号です');", replacement: 'void 0;' },
+  { name: 'other website sentence omitted', check: 19, failure: 'external missing',
+    anchor: "const notes = external.map(other => '販売ページとは別のサイト（' + other + '）の記載です');", replacement: 'const notes = [];' },
+  { name: 'same website name sentence omitted', check: 19, failure: 'name missing',
+    anchor: "notes.push('サイト運営会社と同じ会社名です');", replacement: 'void 0;' },
+  { name: 'whole address of another site', check: 19, failure: 'another site exposed its full address',
+    anchor: 'used.map(p => own(p) ? p.url : websiteHost(p.url))', replacement: 'used.map(p => p.url)' },
+  { name: 'worker failure prose on order', check: 19, failure: 'unknown-failure missing',
+    anchor: /return \{ status: failureText\(failure\), notes \}([\s\S]*?)fields\.shown = \{ state: "failed", failure \};/g,
+    replacement: 'return { status: shown?.message || failureText(failure), notes }$1fields.shown = { state: "failed", failure, message: body.error };' },
+  { name: 'auction queued before reading page', check: 22, failure: 'auction queued before reading its page',
+    anchor: 'const id = auctionId(address);', replacement: `$&
+      await queueIntakeLookup({ ownerId, type: "seller", host, identity: address, merchant: "", merchantUrl: address, newestOrderAt: order.updatedAt });` },
+  { name: 'unreadable auction sent to worker', check: 22, failure: 'unread auction queued for lookup',
+    anchor: 'const sellerId = "sellerId" in result ? result.sellerId : void 0;',
+    replacement: 'const sellerId = "sellerId" in result ? result.sellerId : result.state === "unreadable" ? page.auctionId : void 0;' },
+  { name: 'auction redirect followed', check: 22, failure: 'reader followed a redirect',
+    anchor: /fetch\(origin \+ pathFor\(id\), \{\s*redirect: "manual"/g, replacement: 'fetch(origin + pathFor(id), { redirect: "follow"' },
+  { name: 'wrong auction ID accepted', check: 22, failure: 'reader accepted missing flag or different auction ID',
+    anchor: 'if (item.auctionId !== id) return unreadable', replacement: 'if (false) return unreadable' },
+  { name: 'pass continues after refusal', check: 22, failure: 'continued the same pass after 403',
+    anchor: 'if (result.status === 403 || result.status === 429) break;', replacement: 'if (result.status === 429) break;' },
+  { name: 'refused page never reread', check: 22, failure: 'refused page never read on next JST day',
+    anchor: '{ state: "unreadable", retryable: true, day: { $lt: day } }', replacement: '{ state: "unreadable", retryable: true, day: { $lt: "" } }' }
 ]
 
 async function builtModules(directory) {
@@ -89,9 +128,9 @@ async function integration(app, check) {
   }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
 }
 
-// These two rules run under node --test against the pure module, as on the app.
+// The identity and page reader rules run under node --test against the pure module.
 // Give the test its own modules beside the packaged app before introducing a defect.
-async function identityDefects(app) {
+async function unitDefects(app) {
   await mkdir(path.join(app, 'scripts'), { recursive: true })
   await mkdir(path.join(app, 'shared'), { recursive: true })
   for (const relative of [unitScript, ruleModule, 'shared/finance-intake-filetypes.mjs', 'shared/finance-intake.mjs', 'shared/finance-draft.mjs']) {
@@ -105,16 +144,18 @@ async function identityDefects(app) {
   const notes = ['seller unit control: ' + control.text.match(/# pass \d+/)[0]]
   const file = path.join(app, ruleModule)
   const original = await readFile(file, 'utf8')
-  for (const [name, anchor, replacement] of [
-    ['seller-id-case', "'seller-id:' + id", "'seller-id:' + id.toLowerCase()"],
-    ['shop-item-address', 'identity: url.origin + url.pathname + url.search', 'identity: order.values.merchant']
+  for (const [check, name, anchor, replacement] of [
+    [15, 'seller-id-case', "sellerId.replace(/[！-～]/g", "sellerId.toLowerCase().replace(/[！-～]/g"],
+    [15, 'shop-item-address', 'identity: url.origin + url.pathname + url.search', 'identity: order.values.merchant'],
+    [21, 'text-flag', 'seller?.isStore === true', "String(seller?.isStore) === 'true'"],
+    [21, 'flag-elsewhere', 'const seller = item.seller', `const seller = html.includes('"isStore":true') ? { isStore: true, aucUserId: 'DemoShop' } : item.seller`]
   ]) {
     if (original.split(anchor).length !== 2) throw Error(name + ': unit anchor must occur once')
     try {
       await writeFile(file, original.replace(anchor, replacement))
       const result = await unit()
       if (result.code !== 1 || !result.text.includes(name)) throw Error(name + ': unit defect did not flip its assertion')
-      notes.push('lookups:15 red on ' + name)
+      notes.push('lookups:' + check + ' red on ' + name)
     } finally { await writeFile(file, original) }
   }
   return notes
@@ -124,7 +165,7 @@ export default {
   name: 'omf-intake-lookups',
   covers: [script, unitScript, ruleModule, 'scripts/manage-lookups.ts', 'server/api/finance-research/[...path].ts',
     'server/models/FinanceIntakeLookup.ts', 'server/services/financeIntakeLookupService.ts', 'server/services/financeIntakeSellerService.ts',
-    'server/plugins/intakeSellerPass.ts', 'server/models/FinanceIntake.ts', 'server/services/financeIntakeService.ts',
+    'server/plugins/intakeSellerPass.ts', 'server/services/financeIntakeAuctionPageService.ts', 'server/models/FinanceIntake.ts', 'server/services/financeIntakeService.ts',
     'server/api/finance-intake/[...path].ts', 'server/api/developer/[...path].ts', 'server/services/financeIntakeActionService.ts',
     'server/services/financeAssistantService.ts', 'pages/intake/index.vue', 'pages/intake/[id].vue', 'pages/developer/index.vue',
     'docs/intake.md', 'docs/developer-entry.md'],
@@ -136,11 +177,11 @@ export default {
     try {
       const output = path.join(app, '.output')
       await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })
-      notes.push(...await identityDefects(app))
+      notes.push(...await unitDefects(app))
       const control = await integration(app, false)
       const lines = control.text.split(/\r?\n/)
       notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
-      for (let number = 1; number <= 17; number++) {
+      for (let number = 1; number <= 22; number++) {
         if (!lines.includes('PASS lookups:' + number)) throw Error('control missing green lookups:' + number)
       }
       executed = true
