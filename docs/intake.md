@@ -131,6 +131,20 @@ agent without a recent call shows 「調査担当に接続できません」.
 
 ## Collections
 
+Scheduled website and seller research uses a separately designated worker account. Its own per-order research takes priority. Among scheduled jobs the worker takes first lookups before repeats, websites before sellers, and the newest order first within each group. A waiting job remains queued while the worker is offline. An expired lease can be claimed once more. Results use the job's context and captured public pages. The server discards unused private sources and rejects a result that cites one.
+
+The operator commands use `MONGO_URI`. Preview a change first or append `--apply` to write it. Removing a listed account retains its lookup rows and stops offering its jobs.
+
+```sh
+npx tsx scripts/manage-lookups.ts worker set <email-or-user-id>
+npx tsx scripts/manage-lookups.ts worker show
+npx tsx scripts/manage-lookups.ts accounts add <email-or-user-id>
+npx tsx scripts/manage-lookups.ts accounts remove <email-or-user-id>
+npx tsx scripts/manage-lookups.ts accounts show
+```
+
+The account list is stored in `financeintakelookupaccounts`. Website and seller jobs live in `financeintakelookups`, scoped by account. Captured pages live in `financeintakelookupevidence`, in two slots per lookup row.
+
 `financeintakerecords` (unique ownerId+key; `extra` per record), `financeintakedocuments` (unique ownerId+hash), `financeintakebatches`
 (with `extras`; a file-kind import adds `fileType` and `checks`), `financeintaketemplates` (unique ownerId+name; with `extras`), `financeintakeresearch` (unique ownerId+recordId). All
 owner-scoped by `financeUser`; collector tokens never reach these routes; the worker routes are scoped to the agent's owner.

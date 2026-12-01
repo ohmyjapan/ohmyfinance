@@ -7,6 +7,7 @@ import {FinanceChatAgent} from '../../models/FinanceChat'
 import {chatAgent} from '../../services/financeChatService'
 import {researchView,queueResearch,claimResearch,researchProgress,researchDocument,finishResearch,applyResearch,saveResearchSupplier} from '../../services/financeResearchService'
 import {claimIntakeResearch,intakeResearchProgress,finishIntakeResearch} from '../../services/financeIntakeResearchService'
+import {claimIntakeLookup,holdsIntakeLookup,intakeLookupProgress,finishIntakeLookup} from '../../services/financeIntakeLookupService'
 import {calendarCompany} from '../../utils/calendarAccess'
 export default defineEventHandler(async event=>{
  setHeader(event,'Cache-Control','no-store')
@@ -27,9 +28,16 @@ export default defineEventHandler(async event=>{
     fail(404,'Evaluation worker endpoint not found')
    }
    if(parts[1]==='intake'){
-    if(parts.length===3&&parts[2]==='claim')return claimIntakeResearch(agent)
-    if(parts.length===4&&parts[3]==='progress')return intakeResearchProgress(agent,parts[2],await body())
-    if(parts.length===4&&parts[3]==='result')return finishIntakeResearch(agent,parts[2],await body())
+    if(parts.length===3&&parts[2]==='claim'){
+     const own=await claimIntakeResearch(agent)
+     return own.job?own:claimIntakeLookup(agent)
+    }
+    if(parts.length===4&&(parts[3]==='progress'||parts[3]==='result')){
+     const posted=await body()
+     const lookup=await holdsIntakeLookup(agent,parts[2],posted?.lease)
+     if(parts[3]==='progress')return lookup?intakeLookupProgress(agent,parts[2],posted):intakeResearchProgress(agent,parts[2],posted)
+     return lookup?finishIntakeLookup(agent,parts[2],posted):finishIntakeResearch(agent,parts[2],posted)
+    }
     fail(404,'Intake research worker endpoint not found')
    }
    if(parts.length===2&&parts[1]==='claim')return await claimResearch(agent)

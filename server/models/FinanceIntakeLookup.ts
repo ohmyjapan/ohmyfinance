@@ -1,0 +1,52 @@
+import mongoose, { Schema } from 'mongoose'
+
+const oid = Schema.Types.ObjectId
+const mixed = Schema.Types.Mixed
+
+// The singleton key "worker" and one "account:<user id>" membership per listed user.
+const membership = new Schema({
+  key: { type: String, required: true, unique: true },
+  ownerId: { type: oid, required: true }
+}, { timestamps: true })
+
+const lookup = new Schema({
+  key: { type: String, required: true, unique: true },
+  ownerId: { type: oid, required: true },
+  type: { type: String, enum: ['website', 'seller'], required: true },
+  host: { type: String, required: true },
+  identity: String,
+  newestOrderAt: { type: Date, required: true },
+  merchantUrl: String, merchant: String,
+  state: { type: String, enum: ['queued', 'working', 'ready', 'failed'], default: 'queued' },
+  repeat: { type: Boolean, default: false },
+  revision: { type: Number, default: 0 },
+  attempts: { type: Number, default: 0 },
+  agentId: oid, lease: String, leaseUntil: Date,
+  instruction: String, context: mixed, firstSource: mixed,
+  events: { type: [mixed], default: [] },
+  failure: { type: String, default: '' },
+  report: mixed, finishedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
+  // A new run can be working while orders still display the last published result.
+  shown: mixed, kind: String
+}, { timestamps: true, minimize: false })
+lookup.index({ ownerId: 1, state: 1, repeat: 1, type: -1, newestOrderAt: -1 })
+
+// Two alternating slots keep page text out of order-list reads. A revision identifies
+// the claim that supplied a slot, even if two workers finish around a lease expiry.
+const evidence = new Schema({
+  lookupId: { type: oid, required: true }, slot: { type: Number, required: true },
+  revision: { type: Number, required: true }, digest: { type: String, required: true },
+  sources: { type: [mixed], required: true }
+}, { minimize: false })
+evidence.index({ lookupId: 1, slot: 1 }, { unique: true })
+
+export const IntakeLookup: mongoose.Model<any> = mongoose.models.FinanceIntakeLookup ||
+  mongoose.model('FinanceIntakeLookup', lookup, 'financeintakelookups')
+export const IntakeLookupAccount: mongoose.Model<any> = mongoose.models.FinanceIntakeLookupAccount ||
+  mongoose.model('FinanceIntakeLookupAccount', membership, 'financeintakelookupaccounts')
+export const IntakeLookupEvidence: mongoose.Model<any> = mongoose.models.FinanceIntakeLookupEvidence ||
+  mongoose.model('FinanceIntakeLookupEvidence', evidence, 'financeintakelookupevidence')
+
+export async function initializeIntakeLookups() {
+  await Promise.all([IntakeLookup.init(), IntakeLookupAccount.init(), IntakeLookupEvidence.init()])
+}
