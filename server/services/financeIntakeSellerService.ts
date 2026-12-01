@@ -1,6 +1,9 @@
 import { ensureConnection } from '../config/database'
 import { IntakeRecord, initializeIntake } from '../models/FinanceIntake'
-import { IntakeLookup, IntakeLookupAccount, initializeIntakeLookups } from '../models/FinanceIntakeLookup'
+import { IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, IntakeLookupRequest, initializeIntakeLookups } from '../models/FinanceIntakeLookup'
+import { FinanceChatAgent } from '../models/FinanceChat'
+import User from '../models/User'
+import { createError } from 'h3'
 import { intakeLookupKey, queueIntakeLookup } from './financeIntakeLookupService'
 import { orderAddresses, sellerBlock, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 
@@ -106,4 +109,88 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     const sellers = orderAddresses(record).map(link => sellerBlock(record, link, websites.get(websiteHost(link))))
     return { website, sellers }
   })
+}
+
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{24}$/i.test(value)
+const missingLookup = () => createError({ statusCode: 404, statusMessage: 'Listed account or lookup not found' })
+
+export async function recordSiteRequest(actorId: string, method: string, path: string, ownerId: unknown, reason: unknown) {
+  await ensureConnection()
+  await IntakeLookupRequest.create({ actorId, method, path, at: new Date(),
+    ownerId: validId(ownerId) ? ownerId : undefined, reason: typeof reason === 'string' ? reason : undefined })
+}
+
+async function accountStats(account: any, today: Date) {
+  const ownerId = account.ownerId
+  const throughMark = account.cursorId
+    ? { $or: [{ updatedAt: { $lt: account.markAt } }, { updatedAt: account.markAt, _id: { $lte: account.cursorId } }] }
+    : { updatedAt: { $lte: account.markAt } }
+  const [processed, counts, user] = await Promise.all([
+    account.markAt ? IntakeRecord.countDocuments({ ownerId, ...throughMark }) : 0,
+    IntakeLookup.aggregate([
+      { $match: { ownerId } },
+      { $group: { _id: { state: '$state', failure: '$failure' }, count: { $sum: 1 },
+        endedToday: { $sum: { $cond: [{ $gte: ['$finishedAt', today] }, 1, 0] } },
+        oldest: { $min: { $ifNull: ['$queuedAt', '$createdAt'] } },
+        numbersWaiting: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$shown.number', ''] }, ''] }, 1, 0] } } } }
+    ]),
+    User.findById(ownerId).select('name email').lean()
+  ])
+  let waiting = 0, oldestWaitingAt: Date | null = null, endedToday = 0, numbersWaiting = 0
+  const failed = []
+  for (const group of counts) {
+    endedToday += group.endedToday
+    numbersWaiting += group.numbersWaiting
+    if (group._id.state === 'queued') {
+      waiting += group.count
+      if (!oldestWaitingAt || group.oldest < oldestWaitingAt) oldestWaitingAt = group.oldest
+    }
+    if (group._id.state === 'failed') failed.push({ reason: group._id.failure, count: group.count })
+  }
+  return { id: String(ownerId), name: user?.name || user?.email || String(ownerId), processed,
+    waiting, oldestWaitingAt, endedToday, failed, numbersWaiting }
+}
+
+export async function developerSites(query: Record<string, unknown>) {
+  const memberships = await IntakeLookupAccount.find({ key: /^account:/ }).sort({ key: 1 }).lean()
+  const ids = memberships.map(m => String(m.ownerId))
+  if (query.ownerId !== undefined && (!validId(query.ownerId) || !ids.includes(query.ownerId))) throw missingLookup()
+  const scope = { ownerId: query.ownerId || { $in: ids } }
+  if (query.lookupId !== undefined) {
+    if (!validId(query.lookupId)) throw missingLookup()
+    const row: any = await IntakeLookup.findOne({ ...scope, _id: query.lookupId })
+      .select('report evidenceRevision evidenceSlot shown correction').lean()
+    if (!row) throw missingLookup()
+    const evidence = typeof row.evidenceRevision === 'number' ? await IntakeLookupEvidence.findOne({
+      lookupId: row._id, slot: row.evidenceSlot, revision: row.evidenceRevision
+    }).select('sources').lean() : null
+    return { detail: { id: String(row._id), report: row.report, shown: row.shown,
+      correction: row.correction, sources: evidence?.sources || [] } }
+  }
+  const pageSize = 20, page = Number(query.page ?? 1)
+  if (!Number.isSafeInteger(page) || page < 1) throw createError({ statusCode: 400, statusMessage: 'Invalid page number' })
+  const operator = await IntakeLookupAccount.findOne({ key: 'worker' }).select('ownerId').lean()
+  const now = new Date()
+  const [agent, accounts, rows, total] = await Promise.all([
+    operator && FinanceChatAgent.findOne({ ownerId: operator.ownerId, researchEnabled: true, enabled: true, revokedAt: null })
+      .sort({ lastSeenAt: -1 }).select('lastSeenAt researchStatus.intakeResearch').lean(),
+    Promise.all(memberships.map(account => accountStats(account, startOfJstDay(now)))),
+    IntakeLookup.find(scope).sort({ newestOrderAt: -1, _id: 1 }).skip((page - 1) * pageSize).limit(pageSize)
+      .select('ownerId type host identity merchant merchantUrl state kind failure shown finishedAt report.summary').lean(),
+    IntakeLookup.countDocuments(scope)
+  ])
+  return { worker: { configured: !!operator, connected: !!agent?.lastSeenAt && +agent.lastSeenAt > +now - 65000,
+    intakeResearch: agent?.researchStatus?.intakeResearch === true }, lastPassAt, accounts, page, pageSize, total,
+    rows: rows.map(row => ({ id: String(row._id), ownerId: String(row.ownerId), type: row.type, host: row.host,
+      identity: row.identity, merchant: row.merchant, merchantUrl: row.merchantUrl, state: row.state, kind: row.kind,
+      failure: row.failure, shown: row.shown, finishedAt: row.finishedAt, summary: row.report?.summary })) }
+}
+
+export async function repairSiteLookups(ownerId: unknown, reason: unknown) {
+  if (!validId(ownerId) || !await IntakeLookupAccount.exists({ key: 'account:' + ownerId, ownerId })) throw missingLookup()
+  if (typeof reason !== 'string' || !reason) throw createError({ statusCode: 400, statusMessage: 'Choose one failure reason' })
+  const updated = await IntakeLookup.updateMany({ ownerId, state: 'failed', failure: reason },
+    { $set: { state: 'queued', repeat: true, attempts: 0, workerFailedAt: null, retryStopped: false, failure: '', queuedAt: new Date() },
+      $inc: { revision: 1 } })
+  return { queued: updated.modifiedCount }
 }

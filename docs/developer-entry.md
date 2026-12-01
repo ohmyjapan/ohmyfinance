@@ -84,6 +84,14 @@ Their sessions keep working; their password, 2FA, PIN, trusted devices, session 
 - 2FA is checked when an entry starts, not at each request inside it.
 - Some reads change small bookkeeping, as they do for the customer (an order's lookup card settles a lookup whose worker went away).
 
+## サイトと販売者
+
+The third section on the developer page reads scheduled website and seller lookups for listed accounts. It uses the same developer sign-in and two-factor check as the rest of the page. It shows the last pass, the designated worker's connection and intake support, and each account's order checkpoint, waiting and finished lookups, and failures by reason.
+
+`GET /api/developer/sites` returns 20 lookup rows per page. Select an account with `ownerId` and a page with `page`. Opening a row requests `lookupId` and returns its report, quotes and captured sources. A repair posts one account and one stored failure reason to `/api/developer/sites/retry`. Matching failed rows return to the worker's repeat queue.
+
+Signed-in site requests record the actor, method, path, account if supplied, repair reason and time in `financeintakelookuprequests` before the read or repair. Inside an entry the existing entry log records the refusal. The entry can read its customer's `GET /api/finance-intake/records/:id/seller`.
+
 ## Verification
 
 `scripts/developer-integration.cjs` (built app, its own throwaway MongoDB, invented people and companies, installed Chrome headless with `OMF_DEVELOPER_BROWSER=1`) and `scripts/developer-entry-session.test.cjs` (the browser session code), run through the hub verifier as the fixture `omf-developer-entry`, which also runs a packaged copy of the build and four copies with one defect put back each (no entry-row check; every write allowed; `verifyAccessToken` accepting the entry type; `developerEntry.ts` doing nothing) and requires the named checks to fail on each.

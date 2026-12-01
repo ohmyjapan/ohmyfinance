@@ -49,7 +49,12 @@ export const IntakeLookupAccount: mongoose.Model<any> = mongoose.models.FinanceI
   mongoose.model('FinanceIntakeLookupAccount', membership, 'financeintakelookupaccounts')
 export const IntakeLookupEvidence: mongoose.Model<any> = mongoose.models.FinanceIntakeLookupEvidence ||
   mongoose.model('FinanceIntakeLookupEvidence', evidence, 'financeintakelookupevidence')
+const request = new Schema({ actorId: { type: oid, required: true }, ownerId: oid,
+  method: { type: String, required: true }, path: { type: String, required: true }, reason: String,
+  at: { type: Date, required: true } })
+export const IntakeLookupRequest: mongoose.Model<any> = mongoose.models.FinanceIntakeLookupRequest ||
+  mongoose.model('FinanceIntakeLookupRequest', request, 'financeintakelookuprequests')
 
 export async function initializeIntakeLookups() {
-  await Promise.all([IntakeLookup.init(), IntakeLookupAccount.init(), IntakeLookupEvidence.init()])
+  await Promise.all([IntakeLookup.init(), IntakeLookupAccount.init(), IntakeLookupEvidence.init(), IntakeLookupRequest.init()])
 }

@@ -661,11 +661,24 @@ async function main() {
         const beforeEntry = await entryAudit.countDocuments()
         assert.equal((await call(path, entry.token, body)).status, 403)
         assert.equal(await entryAudit.countDocuments(), beforeEntry + 1)
+        const beforeRefusal = await auditCount()
         assert.equal((await call(path, east.token, body)).status, 403)
+        assert.equal(await auditCount(), beforeRefusal + 1, 'record a refused signed-in request')
         const n = await auditCount()
         const developerAnswer = await ok(path, developer.token, body)
         assert.equal(await auditCount(), n + 1, 'one audit line per developer request')
-        if (body === undefined) assert.match(JSON.stringify(developerAnswer), new RegExp(secretSummary))
+        if (body === undefined) {
+          assert.match(JSON.stringify(developerAnswer.rows), new RegExp(secretSummary))
+          assert.equal(developerAnswer.worker.configured, true)
+          assert.equal(developerAnswer.worker.intakeResearch, true)
+          assert.ok(Date.parse(developerAnswer.lastPassAt))
+          const account = developerAnswer.accounts.find(a => a.id === String(east._id))
+          assert.ok(account && account.processed >= 1 && account.endedToday >= 1)
+          const selected = await ok(query + '&lookupId=' + developerAnswer.rows[0].id, developer.token)
+          assert.ok(selected.detail.report)
+          assert.ok(selected.detail.sources.some(s => s.kind === 'web'))
+          assert.equal((await call('developer/sites?ownerId=' + west._id + '&lookupId=' + selected.detail.id, developer.token)).status, 404)
+        }
       }
       const failed = []
       for (const reason of ['page_unreadable', 'output_invalid']) {
