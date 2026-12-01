@@ -158,10 +158,13 @@ const displayedNumber = { $cond: [{ $ifNull: ['$correction.private', false] }, '
     { $ifNull: ['$correction.number', ''] }, { $ifNull: ['$shown.number', ''] }] }] }
 
 async function readTaxCaptures(ownerIds: any[]) {
-  const cursor = IntakeLookup.find({ ownerId: { $in: ownerIds }, state: { $in: ['ready', 'failed'] },
+  const cursor = IntakeLookup.find({ ownerId: { $in: ownerIds }, $and: [{ $or: [
+    { state: { $in: ['ready', 'failed'] } }, { state: 'queued', 'correction.number': { $gt: '' }, taxJobNumber: null }
+  ] }],
     $or: [{ 'shown.number': { $gt: '' } }, { 'correction.number': { $gt: '' } }],
     $expr: { $and: [{ $ne: [displayedNumber, ''] },
-      { $or: [{ $eq: ['$taxScanPending', true] }, { $ne: [displayedNumber, { $ifNull: ['$taxPage.number', ''] }] }] },
+      { $or: [{ $and: [{ $eq: ['$taxScanPending', true] }, { $eq: [{ $ifNull: ['$correction.company', ''] }, ''] }] },
+        { $ne: [displayedNumber, { $ifNull: ['$taxPage.number', ''] }] }] },
       { $ne: [displayedNumber, { $ifNull: ['$taxRequested', ''] }] }] }
   }).select('ownerId revision state shown.number correction evidenceRevision taxScanPending').lean().cursor()
   for await (const row of cursor) {
@@ -178,7 +181,7 @@ async function readTaxCaptures(ownerIds: any[]) {
       }
     }
     const fields = page ? { taxPage: page } : { taxRequested: number, taxJobNumber: number,
-      state: 'queued', repeat: true, attempts: 0, queuedAt: new Date() }
+      taxResumeLookup: row.state === 'queued', state: 'queued', repeat: true, attempts: 0, queuedAt: new Date() }
     await IntakeLookup.updateOne(filter, { $set: { ...fields, taxScanPending: false }, $inc: { revision: 1 } })
   }
 }
@@ -298,7 +301,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
       (website && ['private', 'business'].includes(change)) || (change === 'company' && !args.company?.trim())) {
     throw createError({ statusCode: 400, statusMessage: 'Choose the corresponding order block and correction fields' })
   }
-  const row = await IntakeLookup.findOne({ ownerId, key }).select('revision correction state kind shown taxPage taxJobNumber lookupTaxPage').lean()
+  const row = await IntakeLookup.findOne({ ownerId, key }).select('revision correction state kind shown taxPage taxJobNumber taxResumeLookup lookupTaxPage').lean()
   if ((row?.revision ?? -1) !== args.revision) throw correctionConflict()
   const now = new Date(), revision = args.revision + 1, recordId = record.id
   const marker = { ...operation, revision, recordId }
@@ -328,7 +331,8 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     fields.taxScanPending = change === 'undo' && !fields.taxPage && !!row?.shown?.number
     // Retire an in-flight job for the previous displayed number. An ordinary
     // lookup keeps its lease and may still publish the underlying result.
-    if (row?.taxJobNumber) Object.assign(fields, { state: 'ready', lease: null, leaseUntil: null, agentId: null, taxJobNumber: null })
+    if (row?.taxJobNumber) Object.assign(fields, { state: row.taxResumeLookup ? 'queued' : 'ready', attempts: 0,
+      lease: null, leaseUntil: null, agentId: null, taxJobNumber: null, taxResumeLookup: false })
   }
   if (change === 'business' || change === 'reread') {
     Object.assign(fields, { state: 'queued', queuedAt: now, repeat: true, attempts: 0, failure: '', workerFailedAt: null,

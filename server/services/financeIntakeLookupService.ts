@@ -92,12 +92,12 @@ export async function claimIntakeLookup(agent: any) {
   const scope = { ownerId: { $in: listed } }
   const now = new Date()
   const expiredFilter = { ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } }
-  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt taxJobNumber').lean()
+  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt taxJobNumber taxResumeLookup').lean()
   for (const row of lost) {
     if (row.taxJobNumber) {
       await IntakeLookup.updateOne({ ...expiredFilter, _id: row._id, lease: row.lease },
-        { $set: { state: 'ready', failure: '', taxPage: { state: 'unread', number: row.taxJobNumber },
-          finishedAt: now }, $unset: { ...release, taxJobNumber: '' }, $inc: { revision: 1 } })
+        { $set: { state: row.taxResumeLookup ? 'queued' : 'ready', failure: '', attempts: 0, taxPage: { state: 'unread', number: row.taxJobNumber },
+          ...(row.taxResumeLookup ? {} : { finishedAt: now }) }, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
       continue
     }
     const retry = await workerFailureFields(row, now)
@@ -193,7 +193,11 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     const page = result && capturedTaxPage(row.taxJobNumber, result.sources)
     fields.taxPage = page || { state: 'unread', number: row.taxJobNumber }
     fields.failure = ''
-    fields.state = 'ready'
+    fields.state = row.taxResumeLookup ? 'queued' : 'ready'
+    if (row.taxResumeLookup) {
+      fields.attempts = 0
+      delete fields.finishedAt
+    }
   } else if (failure) {
     fields.shown = { state: 'failed', failure }
     fields.kind = ''
@@ -213,7 +217,7 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     fields.evidenceRevision = row.revision
     fields.lastDeliveredAt = fields.finishedAt
   }
-  const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '' }, $inc: { revision: 1 } })
+  const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
   if (!update.matchedCount) throw expired()
   if (refused) throw createError({ statusCode: 400, statusMessage: 'Lookup evidence refused' })
   return { success: true }

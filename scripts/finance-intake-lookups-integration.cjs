@@ -840,10 +840,10 @@ async function main() {
       await website(listed, 'pending.example.invalid')
       await ok('finance-chat/worker/heartbeat', other.token, {})
       const workspace = 'finance-chat/workspace'
-      const ask = async context => {
+      const ask = async (context, text = '購入先を確認してください') => {
         const view = await ok(workspace, listed.token)
         await ok(workspace, listed.token, { requestId: crypto.randomUUID(), chatRevision: view.conversation?.revision || 0,
-          text: '購入先を確認してください', context })
+          text, context })
         return (await ok('finance-chat/worker/workspace-claim', other.token, {})).job
       }
       const job = await ask({ page: 'intake', recordId: rec.id })
@@ -863,6 +863,8 @@ async function main() {
         proposal: { kind: 'unclear', summary: '受付を読みました。', patch: {}, quotes: {} } })
       const noOrder = await ask({ page: 'intake' })
       assert.equal((await action(noOrder, 'get_intake_record')).status, 400)
+      await ok('finance-chat/worker/workspace/' + noOrder.id + '/result', other.token, { lease: noOrder.lease,
+        proposal: { kind: 'unclear', summary: '受付を選択してください。', patch: {}, quotes: {} } })
 
       // Launch a new headless browser with this test's own new profile, as the
       // developer integration does. A collector profile and its process probe
@@ -963,6 +965,12 @@ async function main() {
         }
         await pages.insertOne({ key: hash(JSON.stringify([String(listed._id), 'auctions.yahoo.co.jp', 'DisplayTest'])),
           ownerId: listed._id, auctionId: 'DisplayTest', newestOrderAt: new Date(), state: 'unreadable', reason: 'no_flag' })
+        await ok('finance-chat/worker/heartbeat', other.token, {})
+        const edit = await ask({ page: 'intake', recordId: rec.id }, 'このサイトの種類を自社販売に訂正してください。')
+        const fresh = (await action(edit, 'get_intake_record')).data.result.website
+        const corrected = await action(edit, 'correct_intake_party', { block: 'website', change: 'kind', kind: '自社販売',
+          lookupKey: fresh.lookupKey, revision: fresh.revision })
+        assert.equal(corrected.data.receipt?.state, 'done', 'customer correction for the developer detail')
         await signIn(developer)
         await page.goto(origin + '/developer', { waitUntil: 'networkidle2' })
         const lookupId = (await lookup(listed, 'searchable.example.invalid'))._id
@@ -971,6 +979,9 @@ async function main() {
         await page.keyboard.press('Enter')
         await page.waitForSelector('[data-site-detail]', { visible: true })
         assert.match(await page.$eval('[data-site-detail]', el => el.innerText), new RegExp(secretSummary))
+        const correctionText = await page.$eval('[data-site-detail]', el => el.innerText)
+        assert.match(correctionText, /お客様の訂正 ·\s*自社販売/)
+        assert.ok(correctionText.includes('訂正前 ·') && correctionText.includes(legalName), 'developer sees prior display')
         const taxCounts = '[data-tax-counts="' + listed._id + '"]'
         assert.match(await page.$eval(taxCounts, el => el.innerText), /確認済み 1 件/)
         for (const width of [390, 1365]) {
@@ -978,6 +989,7 @@ async function main() {
           await inspect('[data-developer-sites]', 'developer-sites', width)
           await inspect('[data-auction-counts]', 'developer-auction-counts', width)
           await inspect(taxCounts, 'developer-tax-counts', width)
+          await inspect('[data-site-detail]', 'developer-correction', width)
         }
         const reread = await page.waitForSelector('[data-reread="no_flag"]', { visible: true })
         assert.match(await reread.evaluate(el => el.innerText), /1 件のページをもう一度読む/)
@@ -1449,6 +1461,24 @@ async function main() {
       assert.equal((await detail(east, rec)).website.company, legalName, 'keeps previous result while rereading')
       assert.equal((await post(reread, siteAnswer(reread, { kind: '出店者が販売', company: later, invoice: '' }))).status, 200)
       assert.equal((await detail(east, rec)).website.company, later)
+      const pendingHost = 'queued-correction.example.invalid'
+      const pendingOrder = await create(east, 'https://' + pendingHost + '/one')
+      const pendingSite = await website(east, pendingHost)
+      const pendingParty = (await detail(east, pendingOrder)).website
+      const applied = await navi.act(correctionAction, { recordId: pendingOrder.id, block: 'website',
+        lookupKey: pendingParty.lookupKey, revision: pendingParty.revision, change: 'company', company, number })
+      assert.equal(applied.data.receipt?.state, 'done')
+      await until('queued website did not schedule the customer number on the next pass',
+        async () => (await lookup(east, pendingHost)).taxJobNumber === number)
+      const follow = await mustClaim(String(pendingSite._id))
+      assert.equal(follow.context.merchantUrl, taxUrl(number))
+      assert.equal((await post(follow, { report: blankReport(), sources: [...follow.sources, taxCapture()] })).status, 200)
+      const original = await mustClaim(String(pendingSite._id))
+      assert.equal(original.context.merchantUrl, 'https://' + pendingHost + '/', 'original website lookup remains queued')
+      assert.equal((await post(original, siteAnswer(original, { invoice: number }))).status, 200)
+      await pause(2 * passMs)
+      assert.equal(await claim(), null, 'later ordinary delivery repeated the customer tax lookup')
+      assert.equal((await detail(east, pendingOrder)).website.company, company)
     })
     await check(27, async () => {
       const host = 'sorting.example.invalid', links = ['a', 'b'].map(id => 'https://' + host + '/' + id)
