@@ -5,7 +5,7 @@ import { FinanceChatAgent } from '../models/FinanceChat'
 import User from '../models/User'
 import { createError } from 'h3'
 import { intakeLookupKey, queueIntakeLookup } from './financeIntakeLookupService'
-import { auctionId, auctionSellerIdentity, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
+import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 
 const batchSize = 500
@@ -150,6 +150,36 @@ export const intakeSellerLastPass = () => lastPassAt
 
 const startOfJstDay = (date: Date) => new Date(Math.floor((+date + 9 * 3600000) / 86400000) * 86400000 - 9 * 3600000)
 
+// A company correction supplies its own number, including a deliberately blank one.
+const displayedNumber = { $cond: [{ $ifNull: ['$correction.private', false] }, '',
+  { $cond: [{ $ne: [{ $ifNull: ['$correction.company', ''] }, ''] },
+    { $ifNull: ['$correction.number', ''] }, { $ifNull: ['$shown.number', ''] }] }] }
+
+async function readTaxCaptures(ownerIds: any[]) {
+  const cursor = IntakeLookup.find({ ownerId: { $in: ownerIds }, state: { $in: ['ready', 'failed'] },
+    $or: [{ 'shown.number': { $gt: '' } }, { 'correction.number': { $gt: '' } }],
+    $expr: { $and: [{ $ne: [displayedNumber, ''] },
+      { $ne: [displayedNumber, { $ifNull: ['$taxPage.number', ''] }] },
+      { $ne: [displayedNumber, { $ifNull: ['$taxRequested', ''] }] }] }
+  }).select('ownerId revision state shown.number correction evidenceRevision').lean().cursor()
+  for await (const row of cursor) {
+    const number = row.correction?.company ? row.correction.number : row.shown.number
+    const filter = { _id: row._id, ownerId: row.ownerId, revision: row.revision, state: row.state }
+    let page = null
+    if (!row.correction?.company && typeof row.evidenceRevision === 'number') {
+      const captures = await IntakeLookupEvidence.find({ lookupId: row._id, revision: { $lte: row.evidenceRevision } })
+        .sort({ revision: -1 }).select('sources').lean()
+      for (const capture of captures) {
+        page = capturedTaxPage(number, capture.sources)
+        if (page) break
+      }
+    }
+    const fields = page ? { taxPage: page } : { taxRequested: number, taxJobNumber: number,
+      state: 'queued', repeat: true, attempts: 0, queuedAt: new Date() }
+    await IntakeLookup.updateOne(filter, { $set: fields, $inc: { revision: 1 } })
+  }
+}
+
 async function retryWorkerFailures(ownerIds: any[], now: Date) {
   await IntakeLookup.updateMany({
     ownerId: { $in: ownerIds }, state: 'failed', failure: { $in: workerFailures },
@@ -176,6 +206,8 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
     }
     try { await readWaitingAuctionPages(accounts.map(account => account.ownerId), intervalMs) }
     catch (error: any) { console.error('[Finance] intake auction pages failed', error?.name || 'Error') }
+    try { await readTaxCaptures(accounts.map(account => account.ownerId)) }
+    catch (error: any) { console.error('[Finance] intake tax pages failed', error?.name || 'Error') }
     try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
   }
@@ -206,12 +238,12 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
   for (const page of pages) if (page.sellerKey) sellerKeys.add(page.sellerKey)
   const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys]
   const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })
-    .select('type host key state kind failure shown correction retryStopped').lean() : []
+    .select('type host key state kind failure shown correction retryStopped taxPage').lean() : []
   const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
   const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
   return records.map(record => {
     const address = record.values?.merchantUrl || ''
-    const website = websiteBlock(address, websites.get(websiteHost(address)))
+    const website = websiteBlock(address, websites.get(websiteHost(address)), record.values?.purchaseDate)
     const sellers = orderAddresses(record).map(link => {
       const host = websiteHost(link), site = websites.get(host)
       const target = sellerTarget(record, link, site)
@@ -243,33 +275,46 @@ async function accountStats(account: any, today: Date) {
   const throughMark = account.cursorId
     ? { $or: [{ updatedAt: { $lt: account.markAt } }, { updatedAt: account.markAt, _id: { $lte: account.cursorId } }] }
     : { updatedAt: { $lte: account.markAt } }
-  const [processed, counts, pageCounts, user] = await Promise.all([
+  const [processed, counts, taxCounts, pageCounts, user] = await Promise.all([
     account.markAt ? IntakeRecord.countDocuments({ ownerId, ...throughMark }) : 0,
     IntakeLookup.aggregate([
       { $match: { ownerId } },
       { $group: { _id: { state: '$state', failure: '$failure' }, count: { $sum: 1 },
         endedToday: { $sum: { $cond: [{ $gte: ['$finishedAt', today] }, 1, 0] } },
-        oldest: { $min: { $ifNull: ['$queuedAt', '$createdAt'] } },
-        numbersWaiting: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$shown.number', ''] }, ''] }, 1, 0] } } } }
+        oldest: { $min: { $ifNull: ['$queuedAt', '$createdAt'] } } } }
     ]),
+    IntakeLookup.aggregate([{ $match: { ownerId } }, { $project: { number: displayedNumber, taxPage: 1, taxRequested: 1 } },
+      { $match: { number: { $ne: '' } } }, { $group: { _id: {
+        state: { $cond: [{ $eq: ['$number', '$taxPage.number'] }, '$taxPage.state', 'waiting'] },
+        followUp: { $eq: ['$taxRequested', '$number'] }
+      }, count: { $sum: 1 } } }]),
     IntakeAuctionPage.aggregate([{ $match: { ownerId } }, { $group: {
       _id: { state: '$state', reason: '$reason' }, count: { $sum: 1 }
     } }]),
     User.findById(ownerId).select('name email').lean()
   ])
-  let waiting = 0, oldestWaitingAt: Date | null = null, endedToday = 0, numbersWaiting = 0
+  let waiting = 0, oldestWaitingAt: Date | null = null, endedToday = 0
   const failed = []
   for (const group of counts) {
     endedToday += group.endedToday
-    numbersWaiting += group.numbersWaiting
     if (group._id.state === 'queued') {
       waiting += group.count
       if (!oldestWaitingAt || group.oldest < oldestWaitingAt) oldestWaitingAt = group.oldest
     }
     if (group._id.state === 'failed') failed.push({ reason: group._id.failure, count: group.count })
   }
+  let numbersRead = 0, numbersWaiting = 0, readOnFollowUp = 0
+  const taxFailures: Record<string, number> = {}
+  for (const group of taxCounts) {
+    const { state, followUp } = group._id
+    if (state === 'waiting') numbersWaiting += group.count
+    else if (state === 'registered' || state === 'absent') {
+      numbersRead += group.count
+      if (followUp) readOnFollowUp += group.count
+    } else taxFailures[state] = (taxFailures[state] || 0) + group.count
+  }
   return { id: String(ownerId), name: user?.name || user?.email || String(ownerId), processed,
-    waiting, oldestWaitingAt, endedToday, failed, numbersWaiting,
+    waiting, oldestWaitingAt, endedToday, failed, numbersWaiting, numbersRead, readOnFollowUp, taxFailures,
     auctionPages: pageCounts.map(group => ({ state: group._id.state, reason: group._id.reason || '', count: group.count })) }
 }
 
@@ -279,13 +324,13 @@ export async function developerSites(query: Record<string, unknown>) {
   if (query.lookupId !== undefined) {
     if (!validId(query.lookupId)) throw missingLookup()
     const row: any = await IntakeLookup.findOne({ ...scope, _id: query.lookupId })
-      .select('report evidenceRevision evidenceSlot shown correction').lean()
+      .select('report evidenceRevision evidenceSlot shown correction taxPage').lean()
     if (!row) throw missingLookup()
     const evidence = typeof row.evidenceRevision === 'number' ? await IntakeLookupEvidence.findOne({
       lookupId: row._id, slot: row.evidenceSlot, revision: row.evidenceRevision
     }).select('sources').lean() : null
     return { detail: { id: String(row._id), report: row.report, shown: row.shown,
-      correction: row.correction, sources: evidence?.sources || [] } }
+      correction: row.correction, taxPage: row.taxPage, sources: evidence?.sources || [] } }
   }
   const pageSize = 20, page = Number(query.page ?? 1)
   if (!Number.isSafeInteger(page) || page < 1) throw createError({ statusCode: 400, statusMessage: 'Invalid page number' })
@@ -310,6 +355,14 @@ export async function repairSiteLookups(ownerId: unknown, reason: unknown) {
   if (typeof reason !== 'string' || !reason) throw createError({ statusCode: 400, statusMessage: 'Choose one failure reason' })
   const ids = await IntakeLookupAccount.distinct('ownerId', { key: /^account:/ })
   const scope = listedScope(ownerId, ids.map(String))
+  if (reason === 'tax_unread' || reason === 'tax_unrecognised') {
+    const updated = await IntakeLookup.updateMany({ ...scope, state: { $in: ['ready', 'failed'] },
+      'taxPage.state': reason.slice(4), $expr: { $eq: [displayedNumber, '$taxPage.number'] } }, [
+      { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: new Date(), taxJobNumber: '$taxPage.number',
+        taxRequested: '$taxPage.number', taxPage: null, revision: { $add: ['$revision', 1] } } }
+    ], { updatePipeline: true })
+    return { queued: updated.modifiedCount }
+  }
   const updated = await IntakeLookup.updateMany({ ...scope, state: 'failed', failure: reason },
     { $set: { state: 'queued', repeat: true, attempts: 0, workerFailedAt: null, failure: '', queuedAt: new Date() },
       $inc: { revision: 1 } })

@@ -117,11 +117,16 @@ export function sortLookupResult({ type, host, report, sources, day, website }) 
   const kindPages = type === 'website' ? pages.filter(own) : pages
   const kind = allowed.includes(finding?.value) && quotedPages(finding.citations, kindPages).length ? finding.value : ''
   const supplier = report.supplier
-  const names = supplier?.legalName ? quotedPages(supplier.citations, pages, supplier.legalName) : []
   const numbers = supplier?.invoiceNumber ? quotedPages(supplier.citations, pages, supplier.invoiceNumber) : []
   const number = numbers.length ? supplier.invoiceNumber : ''
-  const taxAddress = 'https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=' + number.slice(1)
-  const namePage = names.find(own) || names.find(p => p.url !== taxAddress) || names[0]
+  const names = supplier?.legalName ? quotedPages(supplier.citations, pages, supplier.legalName) : []
+  const outsideTaxOffice = p => websiteHost(p.url) !== taxHost
+  const registeredNamePage = names.find(p => {
+    if (!number || outsideTaxOffice(p)) return false
+    const page = capturedTaxPage(number, [p])
+    return page?.state === 'registered' && page.name === supplier.legalName
+  })
+  const namePage = names.find(p => own(p) && outsideTaxOffice(p)) || names.find(outsideTaxOffice) || registeredNamePage
   if (!namePage) {
     let state = 'no-company'
     if (type === 'seller' && kind === '個人') state = 'private'
@@ -132,7 +137,7 @@ export function sortLookupResult({ type, host, report, sources, day, website }) 
   const used = [...new Set([namePage, numberPage].filter(Boolean))]
   const external = [...new Set(used.filter(p => !own(p)).map(p => websiteHost(p.url)))]
   const notes = external.map(other => '販売ページとは別のサイト（' + other + '）の記載です')
-  if (number && names.every(p => p.url === taxAddress) && numberPage.url !== taxAddress) notes.push('会社名は国税庁公表サイトの登録名です')
+  if (namePage === registeredNamePage && outsideTaxOffice(numberPage)) notes.push('会社名は国税庁公表サイトの登録名です')
   if (type === 'seller' && website) {
     if (number && number === website.number) notes.push('サイト運営会社と同じ登録番号です')
     else if (normalizeMerchant(supplier.legalName) === normalizeMerchant(website.company)) notes.push('サイト運営会社と同じ会社名です')
@@ -147,7 +152,90 @@ const pending = '未調査'
 const dated = (text, day) => day ? text + '（' + day + '）' : text
 const privateAt = (basis, day) => '個人の出品（' + basis + (day ? '・' + day : '') + '）'
 
-function presented(row, role) {
+const taxHost = 'www.invoice-kohyo.nta.go.jp'
+const taxPath = '/regno-search/detail'
+export const taxPageAddress = number => 'https://' + taxHost + taxPath + '?selRegNo=' + number.slice(1)
+const taxLabels = ['登録番号', '氏名又は名称', '登録年月日', '取消年月日', '失効年月日', '最終更新年月日', '本店又は主たる事務所の所在地']
+const taxSource = '出典：国税庁適格請求書発行事業者公表サイト（国税庁）'
+
+function isDay(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(value)
+  return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value
+}
+
+function reiwaDay(value) {
+  const parts = /^令和(元|[1-9]\d*)年(\d{1,2})月(\d{1,2})日$/.exec(value)
+  if (!parts) return ''
+  const year = 2018 + (parts[1] === '元' ? 1 : Number(parts[1]))
+  const iso = [year, parts[2].padStart(2, '0'), parts[3].padStart(2, '0')].join('-')
+  return isDay(iso) && iso >= '2019-05-01' ? iso : ''
+}
+
+export function readTaxPage(text) {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (!lines.some(line => taxLabels.includes(line)) && lines.some(line => line.includes('検索対象の登録番号は存在しません'))) {
+    return { state: 'absent' }
+  }
+  const start = lines.indexOf('最新情報')
+  const history = lines.indexOf('履歴情報', start + 1)
+  const latest = start < 0 ? [] : lines.slice(start + 1, history < 0 ? undefined : history)
+  const value = label => {
+    const i = latest.indexOf(label)
+    return i >= 0 && i === latest.lastIndexOf(label) && !taxLabels.includes(latest[i + 1]) ? latest[i + 1] || '' : ''
+  }
+  const number = value('登録番号').replace(/\s/g, '')
+  const name = value('氏名又は名称'), registered = reiwaDay(value('登録年月日')), updated = reiwaDay(value('最終更新年月日'))
+  const unknown = /^T\d{13}$/.test(number) ? { state: 'unrecognised', number } : { state: 'unrecognised' }
+  if (!unknown.number || !name || !registered || !updated) return unknown
+  const result = { state: 'registered', number, name, registered, updated }
+  for (const [label, key] of [['取消年月日', 'cancelled'], ['失効年月日', 'expired']]) {
+    if (!latest.includes(label)) continue
+    const day = reiwaDay(value(label))
+    if (!day) return unknown
+    result[key] = day
+  }
+  return result
+}
+
+export function capturedTaxPage(number, sources) {
+  for (const source of sources) {
+    if (source.kind !== 'web') continue
+    const url = httpsAddress(source.url)
+    if (!url || url.host !== taxHost || url.pathname !== taxPath) continue
+    if (url.searchParams.getAll('selRegNo').length !== 1 || url.searchParams.get('selRegNo') !== number.slice(1)) continue
+    const page = readTaxPage(source.text)
+    if (page.number && page.number !== number) continue
+    const day = new Date(Date.parse(source.capturedAt) + 9 * 3600000).toISOString().slice(0, 10)
+    return { ...page, number, day, url: source.url }
+  }
+  return null
+}
+
+function taxLine(page, purchaseDate) {
+  if (!page) return '国税庁公表サイトを確認中'
+  if (page.state === 'unread') return '国税庁公表サイトを読めませんでした'
+  if (page.state === 'unrecognised') return '国税庁公表サイトのページを読み取れませんでした'
+  if (page.state === 'absent') return '国税庁公表サイトにこの番号はありません（閲覧日 ' + page.day + '）'
+  const purchase = isDay(purchaseDate) ? purchaseDate : ''
+  const usePurchase = purchase && purchase <= page.day
+  const at = usePurchase ? purchase : page.day
+  const when = usePurchase ? '購入日（' + purchase + '）' : '閲覧日（' + page.day + '）時点'
+  const end = [['取消日', page.cancelled], ['失効日', page.expired]].filter(([, day]) => day).sort((a, b) => a[1].localeCompare(b[1]))[0]
+  const dates = ['登録日 ' + page.registered]
+  if (usePurchase) dates.push('閲覧日 ' + page.day)
+  let status
+  if (at < page.registered) status = when + 'は登録日（' + page.registered + '）より前です' + (usePurchase ? '（閲覧日 ' + page.day + '）' : '')
+  else if (end && at >= end[1]) status = when + 'は' + end[0] + '（' + end[1] + '）以後です（' + dates.join('・') + '）'
+  else {
+    if (end) dates.push(end.join(' '))
+    status = when + (usePurchase ? 'に' : 'で') + '登録あり（' + dates.join('・') + '）'
+  }
+  if (purchase > page.day) status += '。購入日はそれより後です'
+  return '国税庁公表サイト: ' + status
+}
+
+function presented(row, role, purchaseDate) {
   if (!row) return { status: pending }
   const correction = row.correction
   if (correction?.private) return { status: privateAt('お客様の訂正') }
@@ -155,8 +243,14 @@ function presented(row, role) {
     ? { state: 'found', company: correction.company, number: correction.number, notes: [dated('お客様の訂正', correction.day)] }
     : row.shown
   if (shown?.state === 'found') {
+    const page = shown.number && row.taxPage?.number === shown.number ? row.taxPage : null
+    const notes = [...(shown.notes || [])]
+    if (page?.state === 'registered' && normalizeMerchant(page.name) !== normalizeMerchant(shown.company)) {
+      notes.push('国税庁の登録名は「' + page.name + '」です（ページの記載と一致しません）')
+    }
+    if (page?.day) notes.push(taxSource + '（閲覧日 ' + page.day + '）')
     return { company: shown.company, number: shown.number || '', shopName: shown.shopName || '', sources: shown.sources || [],
-      notes: shown.notes || [], registryLine: shown.number ? '国税庁公表サイトを確認中' : '登録番号の記載なし' }
+      notes, registryLine: shown.number ? taxLine(page, purchaseDate) : '登録番号の記載なし' }
   }
   if (shown?.state === 'private') return { status: privateAt('販売ページの調査結果', shown.day) }
   if (shown?.state === 'unidentified') return { status: dated('このページでは販売者を特定できません', shown.day) }
@@ -176,9 +270,9 @@ function block(fields) {
   return { ...fields, shortText, text }
 }
 
-export function websiteBlock(address, row) {
+export function websiteBlock(address, row, purchaseDate) {
   const host = websiteHost(address)
-  return block(host ? { host, ...presented(row, 'website') } : { status: noAddress })
+  return block(host ? { host, ...presented(row, 'website', purchaseDate) } : { status: noAddress })
 }
 
 const auctionReasons = { missing: 'ページがありません', no_flag: 'ページにストア表示がありません' }
@@ -200,10 +294,10 @@ export function sellerBlock(order, address, website, seller, auctionPage) {
   else if (kind === 'site-private') fields = { status: privateAt('サイトの調査結果') }
   else if (kind === 'waiting-site') fields = { status: 'サイトを調査中' }
   else if (kind === 'own') {
-    fields = presented(website, 'website')
+    fields = presented(website, 'website', order.values?.purchaseDate)
     fields.notes = [...(fields.notes || []), 'サイトの調査結果: 自社販売']
   } else if (kind === 'auction' && auctionPage?.state !== 'store') fields = auctionDisplay(auctionPage)
-  else fields = presented(seller, 'seller')
+  else fields = presented(seller, 'seller', order.values?.purchaseDate)
   const merchant = order.values?.merchant || ''
   const company = order.values?.supplierName || '', number = order.values?.invoiceNumber || ''
   const saved = company || number ? { company, number, text: ['この受付に保存された会社名・登録番号', company, number].filter(Boolean).join(' · ') } : undefined

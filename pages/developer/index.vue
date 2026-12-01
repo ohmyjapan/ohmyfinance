@@ -118,7 +118,17 @@
               <ul class="divide-y divide-gray-200 border-y border-gray-200 dark:divide-white/10 dark:border-white/10">
                 <li v-for="a in sites.accounts" :key="a.id" class="space-y-2 py-3">
                   <h3 class="break-words font-medium text-gray-900 dark:text-gray-100">{{ a.name }}</h3>
-                  <p class="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums"><span>処理済みの注文 {{ a.processed }} 件</span><span>調査待ち {{ a.waiting }} 件<span v-if="a.oldestWaitingAt">（{{ when(a.oldestWaitingAt) }} から）</span></span><span>本日終了 {{ a.endedToday }} 件</span><span>国税庁公表サイトの確認待ち {{ a.numbersWaiting }} 件</span></p>
+                  <p class="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums"><span>処理済みの注文 {{ a.processed }} 件</span><span>調査待ち {{ a.waiting }} 件<span v-if="a.oldestWaitingAt">（{{ when(a.oldestWaitingAt) }} から）</span></span><span>本日終了 {{ a.endedToday }} 件</span></p>
+                  <div class="space-y-1" :data-tax-counts="a.id">
+                    <h4 class="text-sm font-medium">国税庁公表サイト</h4>
+                    <ul class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular-nums">
+                      <li>確認済み {{ a.numbersRead }} 件<span v-if="a.readOnFollowUp">（うち再調査 {{ a.readOnFollowUp }} 件）</span></li>
+                      <li>確認待ち {{ a.numbersWaiting }} 件</li>
+                      <li v-for="(count, reason) in a.taxFailures" :key="reason">
+                        <button type="button" class="btn btn-secondary text-xs" :disabled="sitesBusy" @click="retrySites(a.id, 'tax_' + reason)">{{ reason === 'unread' ? 'ページを取得できず' : 'ページを読み取れず' }} · {{ count }} 件を再調査</button>
+                      </li>
+                    </ul>
+                  </div>
                   <div v-if="a.failed.length" class="flex flex-wrap gap-2">
                     <button v-for="f in a.failed" :key="f.reason" type="button" class="btn btn-secondary text-xs" :disabled="sitesBusy" @click="retrySites(a.id, f.reason)">{{ failureText(f.reason) }}（{{ f.reason }}）{{ f.count }} 件を再調査</button>
                   </div>
@@ -152,6 +162,7 @@
                     <p v-if="row.merchantUrl" class="break-all text-xs">{{ row.merchantUrl }}</p>
                     <p v-if="row.summary" class="whitespace-pre-wrap break-words">{{ row.summary }}</p>
                     <p v-if="detail.shown?.company">{{ detail.shown.company }} {{ detail.shown.number }}</p>
+                    <p v-if="detail.taxPage?.day" class="break-words text-xs"><span v-if="detail.taxPage.name">国税庁の登録名「{{ detail.taxPage.name }}」 · </span>出典：国税庁適格請求書発行事業者公表サイト（国税庁）（閲覧日 {{ detail.taxPage.day }}）</p>
                     <p v-if="detail.correction" class="break-words">お客様の訂正 · {{ detail.correction.company || detail.correction.kind }} {{ detail.correction.number }} {{ detail.correction.day }} {{ detail.correction.by }}</p>
                     <blockquote v-for="(c, i) in siteQuotes" :key="i" class="whitespace-pre-wrap break-words text-xs">{{ c.sourceId }} · {{ c.quote }}</blockquote>
                     <details v-for="source in detail.sources.filter((s: any) => s.kind === 'web')" :key="source.id" class="text-xs">

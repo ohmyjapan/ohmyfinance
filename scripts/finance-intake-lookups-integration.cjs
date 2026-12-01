@@ -74,6 +74,7 @@ function captured(url, text, id = 's1') {
   return { id, kind: 'web', title: 'Invented page', url, text, hash: hash(text), capturedAt: new Date().toISOString() }
 }
 const taxUrl = value => 'https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=' + value.slice(1)
+const taxSource = '出典：国税庁適格請求書発行事業者公表サイト（国税庁）'
 const taxText = ({ name = legalName, invoice = number, end = [], person = false } = {}) => [
   '登録番号で検索', name + 'の情報', '最新情報', '登録番号', [...invoice].join(' '),
   '氏名又は名称', name, '登録年月日', '令和5年10月1日', ...end,
@@ -276,7 +277,9 @@ async function main() {
     async function finishWebsite(user, host, options) {
       const r = await website(user, host)
       const job = await mustClaim(String(r._id))
-      assert.equal((await post(job, siteAnswer(job, options))).status, 200, 'deliver website result')
+      const answer = siteAnswer(job, options)
+      if (options?.taxPage) answer.sources.push(options.taxPage)
+      assert.equal((await post(job, answer)).status, 200, 'deliver website result')
     }
     const rawOrder = (user, key, host, stamp) => ({ _id: freshId(), ownerId: user._id, key,
       values: { merchantUrl: 'https://' + host + '/' + key }, history: [], extra: {}, archived: false,
@@ -459,7 +462,9 @@ async function main() {
       for (let i = 0; i < 2; i++) {
         const job = await claim()
         assert.ok(job)
-        assert.equal((await post(job, siteAnswer(job))).status, 200)
+        const answer = siteAnswer(job)
+        answer.sources.push(taxCapture())
+        assert.equal((await post(job, answer)).status, 200)
       }
       await importShop(west, hosts)
       const b = await website(west, hosts[0])
@@ -656,7 +661,7 @@ async function main() {
         // A different account's row delivers between this failure and the next.
         const otherId = await queue('delivered-' + code.replace('_', '-'), 'website', new Date(), west)
         const otherJob = await mustClaim(otherId)
-        assert.equal((await post(otherJob, siteAnswer(otherJob))).status, 200)
+        assert.equal((await post(otherJob, siteAnswer(otherJob, { invoice: '' }))).status, 200)
         await age(id)
         await readyAgain(id)
         await fail(id, code)
@@ -798,7 +803,9 @@ async function main() {
           // account. Distinguish that exact query while counting all other lookup reads.
           const releaseScan = r => r.command.filter?.type === 'website' && r.command.filter.finishedAt?.$type === 'date' &&
             JSON.stringify(r.command.filter.$expr || null).includes('sellersScannedAt') && r.command.projection?.finishedAt === 1
-          const lookupReads = accountReads.filter(r => !releaseScan(r))
+          const taxScan = r => r.command.projection?.evidenceRevision === 1 &&
+            r.command.filter?.$or?.some(part => part['shown.number']?.$gt === '')
+          const lookupReads = accountReads.filter(r => !releaseScan(r) && !taxScan(r))
           console.log('Volume profile: ' + accountReads.length + ' account reads, ' + (accountReads.length - lookupReads.length) +
             ' website completion scans, ' + lookupReads.length + ' list reads')
           assert.equal(lookupReads.length, 1, 'one lookup collection read for 5000 orders')
@@ -827,8 +834,8 @@ async function main() {
     })
 
     await check(17, async () => {
-      const rec = await create(listed, urlOf('searchable'))
-      await finishWebsite(listed, 'searchable.example.invalid')
+      const rec = await create(listed, urlOf('searchable'), { purchaseDate: '2024-01-15' })
+      await finishWebsite(listed, 'searchable.example.invalid', { taxPage: taxCapture() })
       const pending = await create(listed, urlOf('pending'))
       await website(listed, 'pending.example.invalid')
       await ok('finance-chat/worker/heartbeat', other.token, {})
@@ -940,7 +947,7 @@ async function main() {
         await page.goto(origin + '/intake/' + rec.id, { waitUntil: 'networkidle2' })
         const parties = await page.waitForSelector('[data-order-parties]', { visible: true })
         const display = await parties.evaluate(el => el.innerText)
-        for (const s of ['購入サイトと販売者', legalName, number, '国税庁公表サイトを確認中', 'サイトの調査結果: 自社販売']) assert.ok(display.includes(s), s)
+        for (const s of ['購入サイトと販売者', legalName, number, '購入日（2024-01-15）に登録あり', taxSource, 'サイトの調査結果: 自社販売']) assert.ok(display.includes(s), s)
         assert.ok(!display.includes(secretSummary))
         for (const width of [1365, 390]) {
           await page.setViewport({ width, height: 900 })
@@ -956,10 +963,13 @@ async function main() {
         await page.keyboard.press('Enter')
         await page.waitForSelector('[data-site-detail]', { visible: true })
         assert.match(await page.$eval('[data-site-detail]', el => el.innerText), new RegExp(secretSummary))
+        const taxCounts = '[data-tax-counts="' + listed._id + '"]'
+        assert.match(await page.$eval(taxCounts, el => el.innerText), /確認済み 1 件/)
         for (const width of [390, 1365]) {
           await page.setViewport({ width, height: 900 })
           await inspect('[data-developer-sites]', 'developer-sites', width)
           await inspect('[data-auction-counts]', 'developer-auction-counts', width)
+          await inspect(taxCounts, 'developer-tax-counts', width)
         }
         const reread = await page.waitForSelector('[data-reread="no_flag"]', { visible: true })
         assert.match(await reread.evaluate(el => el.innerText), /1 件のページをもう一度読む/)
@@ -1057,9 +1067,9 @@ async function main() {
     })
 
     await check(20, async () => {
-      const add = (id, merchant = 'DemoSeller') => create(east, auctionUrl(id), { merchant }, auctionExtra('STORE'))
+      const add = (id, merchant = 'DemoSeller') => create(east, auctionUrl(id), { merchant, purchaseDate: '2024-01-15' }, auctionExtra('STORE'))
       const first = await add('First')
-      await finishWebsite(east, 'auctions.yahoo.co.jp')
+      await finishWebsite(east, 'auctions.yahoo.co.jp', { taxPage: taxCapture() })
       const r = await awaitSeller(east, 'seller-id:DemoSeller')
       const id = String(r._id)
       const revisions = []
@@ -1072,11 +1082,13 @@ async function main() {
         assert.equal(job.context.merchantUrl, auctionUrl(label))
         if (label !== 'First') assert.match((await detail(east, first)).sellers[0].text, /ページを読めませんでした/, 'previous display while rerunning')
         const result = label === 'Third' ? siteAnswer(job, { kind: '事業者' }) : { sources: job.sources, report: blankReport() }
+        if (label === 'Third') result.sources.push(taxCapture())
         assert.equal((await post(job, result)).status, 200)
         revisions.push((await row(id)).evidenceRevision)
       }
       const retained = await evidence.find({ lookupId: r._id }).sort({ revision: 1 }).toArray()
       assert.deepEqual(retained.map(e => e.revision), revisions.slice(-2))
+      assert.match((await detail(east, first)).sellers[0].registryLine, /購入日（2024-01-15）に登録あり/)
       await add('Fourth')
       const otherOrder = await add('NoCompany', 'OtherSeller')
       const otherSeller = await awaitSeller(east, 'seller-id:OtherSeller')
@@ -1221,7 +1233,6 @@ async function main() {
       assert.equal((await post(job, result)).status, 200, label + ' delivered')
       return { address, rec, id: site._id }
     }
-    const taxSource = '出典：国税庁適格請求書発行事業者公表サイト（国税庁）'
     async function expectLine(rec, expected, label) {
       let last
       try {
@@ -1310,6 +1321,17 @@ async function main() {
         assert.equal(await claim(), null, 'page-only job repeated after its result')
       }
       assert.ok(requests.every(r => /^\/jp\/auction\/[a-z0-9]+$/i.test(r.url)), 'only auction pages requested by the server')
+      const accountRead = async () => (await ok('developer/sites?ownerId=' + east._id, developer.token)).accounts.find(a => a.id === String(east._id))
+      const account = await accountRead()
+      assert.deepEqual([account.numbersRead, account.readOnFollowUp, account.numbersWaiting, account.taxFailures],
+        [1, 1, 0, { unread: 1 }], 'account tax-page counts')
+      const repair = reason => ok('developer/sites/retry', developer.token, { ownerId: String(east._id), reason })
+      assert.equal((await repair('tax_unrecognised')).queued, 0)
+      assert.equal((await repair('tax_unread')).queued, 1, 'developer can retry just the missing page')
+      const retry = await claim()
+      assert.equal(retry.context.merchantUrl, taxUrl(number))
+      assert.equal((await post(retry, { sources: [...retry.sources, taxCapture()], report: blankReport() })).status, 200)
+      assert.equal((await accountRead()).numbersRead, 2)
     })
 
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {

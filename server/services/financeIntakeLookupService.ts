@@ -4,7 +4,7 @@ import { IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, initializeInta
 import { digest } from '../../shared/amex.mjs'
 import { emptyValues } from '../../shared/finance-draft.mjs'
 import { validateReport, validateSources } from '../../shared/finance-research.mjs'
-import { retryableWorkerFailure, sortLookupResult } from '../../shared/finance-intake-sellers.mjs'
+import { capturedTaxPage, retryableWorkerFailure, sortLookupResult, taxPageAddress } from '../../shared/finance-intake-sellers.mjs'
 
 const LEASE_MS = 10 * 60 * 1000
 const publicResearch = 'まずサイトの特定商取引法に基づく表記や会社概要を開いてください。会社名や番号が分からなければ店舗名・サイト名・会社名でウェブ検索し、見つけたページをページリーダーで開いてください。会社名と登録番号（Tと13桁）は取得した公開ページの原文だけを引用し、supplier に入れてください。番号があれば https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=<13桁の数字> をページリーダーで開いてください。'
@@ -61,13 +61,15 @@ export async function queueIntakeLookup(input: LookupInput) {
 
 function jobFor(row: any, day: string) {
   const website = row.type === 'website'
-  const merchantUrl = website ? 'https://' + row.host + '/' : row.merchantUrl
-  const merchant = website ? '' : row.merchant
+  const merchantUrl = row.taxJobNumber ? taxPageAddress(row.taxJobNumber) : website ? 'https://' + row.host + '/' : row.merchantUrl
+  const merchant = row.taxJobNumber || website ? '' : row.merchant
   const source = { kind: 'intake', purchaseDate: day, merchant, merchantUrl, description: '',
     orderId: '', externalOrderId: '', amount: '', currency: '', service: '', account: '' }
   const values = emptyValues({ purchaseDate: day, description: '' })
   const context = { kind: 'intake', merchantUrl, merchant, source, values, references: {}, documents: [], lessons: [] }
-  const instruction = instructions[row.type as LookupType] + publicResearch + findingInstruction
+  const instruction = row.taxJobNumber
+    ? '指定された国税庁公表サイトのページだけをページリーダーで開いてください。他のページを開いたり、検索したりしないでください。会社情報は返さず、supplier は null、findings は空の配列にしてください。'
+    : instructions[row.type as LookupType] + publicResearch + findingInstruction
   const text = JSON.stringify({ source, values, instruction })
   const firstSource = { id: 's0', kind: 'context', title: '公開ページの調査依頼', url: '', text,
     hash: digest(text), capturedAt: new Date().toISOString() }
@@ -90,8 +92,14 @@ export async function claimIntakeLookup(agent: any) {
   const scope = { ownerId: { $in: listed } }
   const now = new Date()
   const expiredFilter = { ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } }
-  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt').lean()
+  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt taxJobNumber').lean()
   for (const row of lost) {
+    if (row.taxJobNumber) {
+      await IntakeLookup.updateOne({ ...expiredFilter, _id: row._id, lease: row.lease },
+        { $set: { state: 'ready', failure: '', taxPage: { state: 'unread', number: row.taxJobNumber },
+          finishedAt: now }, $unset: { ...release, taxJobNumber: '' }, $inc: { revision: 1 } })
+      continue
+    }
     const retry = await workerFailureFields(row, now)
     await IntakeLookup.updateOne({ ...expiredFilter, _id: row._id, lease: row.lease },
       { $set: { state: 'failed', failure: 'worker_lost', shown: { state: 'failed', failure: 'worker_lost' }, kind: '', finishedAt: now, ...retry }, $unset: release,
@@ -179,7 +187,14 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
   const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt: new Date() }
   if (retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
   else Object.assign(fields, { workerFailedAt: null, retryStopped: false })
-  if (failure) {
+  if (row.taxJobNumber) {
+    // A follow-up supplies the registration only. Preserve the published identity and kind,
+    // even when the worker returns no page or sends a failed post.
+    const page = result && capturedTaxPage(row.taxJobNumber, result.sources)
+    fields.taxPage = page || { state: 'unread', number: row.taxJobNumber }
+    fields.failure = ''
+    fields.state = 'ready'
+  } else if (failure) {
     fields.shown = { state: 'failed', failure }
     fields.kind = ''
   } else if (result) {
@@ -188,13 +203,20 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     }).select('shown correction').lean() : null
     Object.assign(fields, sortLookupResult({ type: row.type, host: row.host, report: result.report, sources: result.sources,
       day: row.context.source.purchaseDate, website: website?.correction?.company ? website.correction : website?.shown }))
+    const number = fields.shown.number
+    if (number) {
+      const page = capturedTaxPage(number, result.sources)
+      if (page) fields.taxPage = page
+      else if (row.taxPage?.number !== number || row.taxPage?.state === 'unread') fields.taxPage = null
+      fields.taxRequested = ''
+    }
   }
   if (result) {
     fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
     fields.evidenceRevision = row.revision
     fields.lastDeliveredAt = fields.finishedAt
   }
-  const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: release, $inc: { revision: 1 } })
+  const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '' }, $inc: { revision: 1 } })
   if (!update.matchedCount) throw expired()
   if (refused) throw createError({ statusCode: 400, statusMessage: 'Lookup evidence refused' })
   return { success: true }

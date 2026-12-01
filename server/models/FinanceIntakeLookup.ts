@@ -29,7 +29,8 @@ const lookup = new Schema({
   report: mixed, finishedAt: Date, queuedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
   workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean,
   // A new run can be working while orders still display the last published result.
-  shown: mixed, kind: String, sellersScannedAt: Date
+  shown: mixed, kind: String, sellersScannedAt: Date,
+  taxPage: mixed, taxRequested: String, taxJobNumber: String
 }, { timestamps: true, minimize: false })
 lookup.index({ ownerId: 1, state: 1, repeat: 1, type: -1, newestOrderAt: -1 })
 lookup.index({ lastDeliveredAt: -1 }, { sparse: true })

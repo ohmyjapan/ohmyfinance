@@ -4,6 +4,9 @@ export type WebsiteKind = '自社販売' | '出店者が販売' | '個人が出�
 type SellerKind = '事業者' | '個人' | '特定できない'
 type Order = { values?: Partial<IntakeValues>, extra?: IntakeExtra }
 type Identity = { company?: string, number?: string }
+type TaxReading = { state: 'registered', number: string, name: string, registered: string, updated: string,
+  expired?: string, cancelled?: string } | { state: 'absent' | 'unrecognised', number?: string }
+type TaxPage = (TaxReading & { number: string, day: string, url: string }) | { state: 'unread', number: string }
 export interface LookupDisplay extends Identity {
   state: 'found' | 'no-company' | 'private' | 'unidentified' | 'failed'
   day?: string
@@ -13,6 +16,7 @@ export interface LookupDisplay extends Identity {
   notes?: string[]
 }
 export interface DisplayRow {
+  taxPage?: TaxPage
   state?: string
   failure?: string
   retryStopped?: boolean
@@ -40,6 +44,9 @@ interface Report {
 }
 export const websiteKinds: readonly WebsiteKind[]
 export function websiteHost(address: unknown): string
+export function readTaxPage(text: string): TaxReading
+export function taxPageAddress(number: string): string
+export function capturedTaxPage(number: string, sources: (Source & { capturedAt: string })[]): TaxPage | null
 export function auctionId(address: string): string
 export function auctionSellerIdentity(sellerId: string): string
 export function readAuctionPage(id: string, html: string):
@@ -53,6 +60,6 @@ export const workerFailures: readonly string[]
 export function failureText(code: string): string
 export function sortLookupResult(input: { type: 'website' | 'seller', host: string, report: Report, sources: Source[], day: string,
   website?: Identity | null }): { kind: WebsiteKind | SellerKind | '', shown: LookupDisplay }
-export function websiteBlock(address: string, row?: DisplayRow | null): OrderPartyBlock
+export function websiteBlock(address: string, row?: DisplayRow | null, purchaseDate?: string): OrderPartyBlock
 export function sellerBlock(order: Order, address: string, website?: DisplayRow | null, seller?: DisplayRow | null,
   auctionPage?: { state?: string, reason?: string, day?: string, retryable?: boolean } | null): OrderPartyBlock
