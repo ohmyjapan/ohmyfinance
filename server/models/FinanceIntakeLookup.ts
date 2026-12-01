@@ -6,7 +6,8 @@ const mixed = Schema.Types.Mixed
 // The singleton key "worker" and one "account:<user id>" membership per listed user.
 const membership = new Schema({
   key: { type: String, required: true, unique: true },
-  ownerId: { type: oid, required: true }
+  ownerId: { type: oid, required: true },
+  markAt: Date, cursorId: oid
 }, { timestamps: true })
 
 const lookup = new Schema({

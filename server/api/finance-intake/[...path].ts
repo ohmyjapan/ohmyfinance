@@ -16,6 +16,7 @@ export default defineEventHandler(async event => {
       if (parts.length === 1 && method === 'GET') return intake.listRecords(ownerId, { archived: q('archived') === '1' })
       if (parts.length === 1 && method === 'POST') return intake.createRecord(ownerId, await json())
       if (parts.length === 2 && method === 'GET') return intake.readRecord(ownerId, parts[1])
+      if (parts.length === 3 && parts[2] === 'seller' && method === 'GET') return intake.readRecordSellers(ownerId, parts[1])
       if (parts.length === 2 && method === 'PATCH') return intake.patchRecord(ownerId, parts[1], await json())
       if (parts.length === 3 && parts[2] === 'archive' && method === 'PUT') return intake.archiveRecord(ownerId, parts[1], await json())
       if (parts.length === 3 && parts[2] === 'documents' && method === 'POST') return intake.attachDocument(ownerId, parts[1], q('name'), q('kind'), await boundedBody(event, intake.MAX_BYTES), mime())

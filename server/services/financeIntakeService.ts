@@ -10,6 +10,7 @@ import * as XLSX from 'xlsx'
 import { fail, id, ready } from './financeService'
 import { digest } from '../../shared/amex.mjs'
 import { IntakeRecord, IntakeDocument, IntakeBatch, IntakeTemplate, initializeIntake } from '../models/FinanceIntake'
+import { orderSellerBlocks } from './financeIntakeSellerService'
 import { FIELDS, STATES, normalize, externalKey, manualKey, guessMapping, mappedRows, planImport, text, type IntakeValues, type IntakeMapping, type IntakeRecordShape, type IntakeExtra, type IntakeExtraColumn } from '../../shared/finance-intake.mjs'
 import { recogniseFile, applyFileType, kindRequestRefusal, kindService, kindDefaults, type IntakeFileType, type IntakeKindRefusal } from '../../shared/finance-intake-filetypes.mjs'
 
@@ -151,7 +152,15 @@ export async function listRecords(ownerId: string, options: { archived?: boolean
   const active = all.filter(r => !r.archived)
   const counts: Record<string, number> = { total: all.length, archived: all.length - active.length, review: active.filter(r => r.identityReview).length }
   for (const state of STATES) counts[state] = active.filter(r => r.values?.purchaseState === state).length
-  return { records: (options.archived ? all.filter(r => r.archived) : active).map(r => recordView(r)), counts }
+  const records = (options.archived ? all.filter(r => r.archived) : active).map(r => recordView(r))
+  const blocks = await orderSellerBlocks(ownerId, records)
+  return { records: blocks ? records.map((record, index) => ({ ...record, ...blocks[index] })) : records, counts }
+}
+export async function readRecordSellers(ownerId: string, recordId: string) {
+  await init()
+  const record = await ownedRecord(ownerId, recordId)
+  const blocks = await orderSellerBlocks(ownerId, [record])
+  return blocks?.[0] ?? { website: null, sellers: [] }
 }
 export async function readRecord(ownerId: string, recordId: string) {
   await init(); const record = await ownedRecord(ownerId, recordId)

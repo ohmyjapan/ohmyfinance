@@ -15,6 +15,7 @@ const recordSchema = new Schema({
   archived: { type: Boolean, default: false }, archivedAt: Date
 }, { timestamps: true, minimize: false })
 recordSchema.index({ ownerId: 1, key: 1 }, { unique: true })
+recordSchema.index({ ownerId: 1, updatedAt: 1 })
 const documentSchema = new Schema({
   ownerId: { type: oid, required: true, index: true }, recordId: oid,
   hash: { type: String, required: true }, name: { type: String, required: true }, mimeType: { type: String, required: true }, size: { type: Number, required: true },

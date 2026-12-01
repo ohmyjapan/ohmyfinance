@@ -443,7 +443,12 @@ async function main() {
       await pause(2 * passMs)
       for (const c of [rows, accounts, evidence]) assert.equal(await c.countDocuments(), 0, 'no listed account: ' + c.collectionName)
       const db = mongoose.connection.db
-      await db.command({ profile: 2, filter: { $or: [{ 'command.find': orders.collectionName }, { 'command.collection': orders.collectionName }] } })
+      // Keep the first two scans until the 1,200 upserts finish. The default capped
+      // profile can already have rolled over by the time the last batch is visible.
+      if (!await db.listCollections({ name: 'system.profile' }).hasNext()) {
+        await db.createCollection('system.profile', { capped: true, size: 64 * 1024 * 1024 })
+      }
+      await db.command({ profile: 1, filter: { $or: [{ 'command.find': orders.collectionName }, { 'command.collection': orders.collectionName }] } })
       try {
         const stamp = new Date(Date.now() - 3600000)
         const backlog = Array.from({ length: 1200 }, (_, i) => rawOrder(east, 'backlog-' + i, 'batch-' + i + '.example.invalid',
@@ -465,7 +470,7 @@ async function main() {
           assert.equal(q.command.projection?.history, undefined)
           assert.ok(Object.keys(q.command.projection || {}).some(k => k.includes('merchantUrl')), 'narrow order projection')
         }
-        assert.deepEqual(cumulative.slice(0, 3), [500, 500, 200], 'backfill advances in three passes')
+        assert.deepEqual(cumulative.slice(0, 3), [500, 500, 200], 'backfill advances in three passes; profiler returned ' + JSON.stringify(cumulative))
         const rec = await create(east, urlOf('typed'))
         const typed = await website(east, 'typed.example.invalid')
         await ok(recordPath(rec.id), east.token, { revision: rec.revision, values: { merchantUrl: urlOf('edited') } }, 'PATCH')
@@ -585,8 +590,12 @@ async function main() {
         await fail(id, code)
         await age(id)
         await readyAgain(id)
-        // A different row delivers a real result between this failure and its retry.
         await fail(id, code)
+        // Keep the four outage trials free of delivered results. Backdating a
+        // later trial's first failure would otherwise place an earlier trial's
+        // delivery inside its synthetic overnight interval.
+        if (code !== 'delivery_failed') continue
+        // A different account's row delivers between this failure and the next.
         const otherId = await queue('delivered-' + code.replace('_', '-'), 'website', new Date(), west)
         const otherJob = await mustClaim(otherId)
         assert.equal((await post(otherJob, siteAnswer(otherJob))).status, 200)
@@ -705,6 +714,9 @@ async function main() {
         } finally { await db.command({ profile: 0 }) }
         assert.equal(listed.records.length, Math.min(5000, count))
         assert.ok(listed.records.every(r => r.website && r.sellers.length))
+        console.log('Volume: ' + count + ' orders scanned, ' + listed.records.length + ' listed, oldest detail read; no captured pages queried')
+      }
+      for (const user of [east, west]) {
         const scope = 'developer/sites?ownerId=' + user._id + '&pageSize=20&page='
         const a = await ok(scope + '1', developer.token), b = await ok(scope + '2', developer.token)
         assert.deepEqual([a.rows.length, b.rows.length], [20, 20])
@@ -726,13 +738,13 @@ async function main() {
         return (await ok('finance-chat/worker/workspace-claim', other.token, {})).job
       }
       const job = await ask({ page: 'intake', recordId: rec.id })
-      assert.equal(job.tools.filter(t => t.name.includes('intake')).length, 14)
+      assert.equal(job.tools.filter(t => t.name.includes('intake')).length, 14, 'Navi intake tool count')
       const action = (job, name, args = {}) => call('finance-chat/worker/workspace/' + job.id + '/actions', other.token, { lease: job.lease, name, args, slot: 1 })
       const byId = await action(job, 'get_intake_record')
       const byName = await action(job, 'list_intake_records', { search: legalName })
       assert.equal(byId.status, 200)
       assert.equal(byName.status, 200)
-      assert.equal(byName.data.result.records.length, 1)
+      assert.equal(byName.data.result.records.length, 1, 'Navi list search by website company')
       for (const result of [job.context.facts.intakeRecord, byId.data.result, byName.data.result.records[0]]) {
         assert.match(result.website.text, new RegExp(legalName))
         assert.match(result.sellers[0].text, /サイトの調査結果: 自社販売/)
