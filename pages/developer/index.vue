@@ -163,7 +163,8 @@
                     <p v-if="row.summary" class="whitespace-pre-wrap break-words">{{ row.summary }}</p>
                     <p v-if="detail.shown?.company">{{ detail.shown.company }} {{ detail.shown.number }}</p>
                     <p v-if="detail.taxPage?.day" class="break-words text-xs"><span v-if="detail.taxPage.name">国税庁の登録名「{{ detail.taxPage.name }}」 · </span>出典：国税庁適格請求書発行事業者公表サイト（国税庁）（閲覧日 {{ detail.taxPage.day }}）</p>
-                    <p v-if="detail.correction" class="break-words">お客様の訂正 · {{ detail.correction.company || detail.correction.kind }} {{ detail.correction.number }} {{ detail.correction.day }} {{ detail.correction.by }}</p>
+                    <p v-if="detail.correction" class="break-words">お客様の訂正 · {{ detail.correction.company || (detail.correction.private ? '個人の出品' : detail.correction.business ? '事業者として調査' : '') }} {{ detail.correction.number }} {{ detail.correction.kind }} {{ detail.correction.day }} {{ detail.correction.by }}</p>
+                    <p v-if="detail.correction?.before?.text" class="break-words text-gray-600 dark:text-gray-300">訂正前 · {{ detail.correction.before.text }}</p>
                     <blockquote v-for="(c, i) in siteQuotes" :key="i" class="whitespace-pre-wrap break-words text-xs">{{ c.sourceId }} · {{ c.quote }}</blockquote>
                     <details v-for="source in detail.sources.filter((s: any) => s.kind === 'web')" :key="source.id" class="text-xs">
                       <summary class="cursor-pointer break-all py-1">{{ source.title }} · {{ source.url }}</summary>

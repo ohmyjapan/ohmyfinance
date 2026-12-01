@@ -801,7 +801,7 @@ async function main() {
           const accountReads = reads.filter(r => r.ns === namespaces[0])
           // The independent timer checks for newly finished websites even on an idle
           // account. Distinguish that exact query while counting all other lookup reads.
-          const releaseScan = r => r.command.filter?.type === 'website' && r.command.filter.finishedAt?.$type === 'date' &&
+          const releaseScan = r => r.command.filter?.type === 'website' &&
             JSON.stringify(r.command.filter.$expr || null).includes('sellersScannedAt') && r.command.projection?.finishedAt === 1
           const taxScan = r => r.command.projection?.evidenceRevision === 1 &&
             r.command.filter?.$or?.some(part => part['shown.number']?.$gt === '')
@@ -847,7 +847,7 @@ async function main() {
         return (await ok('finance-chat/worker/workspace-claim', other.token, {})).job
       }
       const job = await ask({ page: 'intake', recordId: rec.id })
-      assert.equal(job.tools.filter(t => t.name.includes('intake')).length, 14, 'Navi intake tool count')
+      assert.equal(job.tools.filter(t => t.name.includes('intake')).length, 15, 'Navi intake tool count')
       const action = (job, name, args = {}) => call('finance-chat/worker/workspace/' + job.id + '/actions', other.token, { lease: job.lease, name, args, slot: 1 })
       const byId = await action(job, 'get_intake_record')
       const byName = await action(job, 'list_intake_records', { search: legalName })

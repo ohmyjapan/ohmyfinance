@@ -22,7 +22,8 @@ export interface DisplayRow {
   retryStopped?: boolean
   shown?: LookupDisplay
   kind?: string
-  correction?: Identity & { day?: string, private?: boolean, kind?: string }
+  correction?: Identity & { day?: string, private?: boolean, business?: boolean, kind?: string }
+  taxJobNumber?: string
 }
 export interface OrderPartyBlock extends Identity {
   host?: string

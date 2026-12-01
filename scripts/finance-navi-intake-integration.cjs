@@ -35,7 +35,7 @@ async function main(){
   const done=(job,summary='저장된 근거를 확인했어요. 아직 저장 작업은 하지 않았어요.')=>worker('workspace/'+job.id+'/result',{lease:job.lease,proposal:{kind:'unclear',summary,patch:{},quotes:{}}});
   const job=await ask({page:'intake',recordId:record.id});
   assert.equal(job.context.facts.intakeRecord.id,record.id,'navi-intake:owned-context');assert.equal(job.target.recordId,record.id);
-  assert.equal(job.tools.filter(t=>/intake/.test(t.name)).length,14);
+  assert.equal(job.tools.filter(t=>/intake/.test(t.name)).length,15);
   assert.equal(job.tools.find(t=>t.name==='confirm_intake_research').inputSchema.required.includes('researchRevision'),true);
   let r=await act(job,'get_intake_record');assert.equal(r.status,200);assert.equal(r.data.result.id,record.id);assert.equal(r.data.effect,'read');
   // An unrelated context refresh must not change the record frozen on this turn.

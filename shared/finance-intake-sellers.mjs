@@ -288,14 +288,16 @@ export function sellerBlock(order, address, website, seller, auctionPage) {
   const { kind } = sellerTarget(order, address, website)
   let fields
   if (kind === 'no-address') fields = { status: noAddress }
+  else if (seller?.correction?.business && ['queued', 'working'].includes(seller.state) && !seller.taxJobNumber) fields = { status: '調査中' }
+  else if (seller?.correction) fields = presented(seller, 'seller', order.values?.purchaseDate)
   else if (!website) fields = { status: pending }
   else if (kind === 'file-private') fields = { status: privateAt('ファイルにSTORE表示なし') }
   else if (kind === 'private') fields = { status: '個人の出品' }
-  else if (kind === 'site-private') fields = { status: privateAt('サイトの調査結果') }
+  else if (kind === 'site-private') fields = { status: privateAt(website.correction?.kind ? 'お客様の訂正' : 'サイトの調査結果') }
   else if (kind === 'waiting-site') fields = { status: 'サイトを調査中' }
   else if (kind === 'own') {
     fields = presented(website, 'website', order.values?.purchaseDate)
-    fields.notes = [...(fields.notes || []), 'サイトの調査結果: 自社販売']
+    fields.notes = [...(fields.notes || []), website.correction?.kind ? 'お客様の訂正: 自社販売' : 'サイトの調査結果: 自社販売']
   } else if (kind === 'auction' && auctionPage?.state !== 'store') fields = auctionDisplay(auctionPage)
   else fields = presented(seller, 'seller', order.values?.purchaseDate)
   const merchant = order.values?.merchant || ''

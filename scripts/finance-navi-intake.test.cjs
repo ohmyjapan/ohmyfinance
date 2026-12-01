@@ -12,7 +12,7 @@ function load(){
  for(const name of ['IntakeRecord','IntakeBatch','IntakeTemplate','IntakeResearch'])models[name]=Object.fromEntries(['findOne','find'].map(method=>[method,query=>{calls.push({name,query});const chain={select:()=>chain,limit:()=>chain,lean:async()=>rows[name]??(method==='find'?[]:null)};return chain;}]));
  const module={exports:{}};
  const compiled=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- vm.runInNewContext(compiled,{module,exports:module.exports,require:id=>id==='./financeIntakeService'?intake:id==='../models/FinanceIntake'?models:id==='./financeIntakeResearchService'?{researchView:async(...args)=>{calls.push({name:'researchView',args});return{research:{state:'ready',verified:false}};}}:id==='./financeService'?{fail:(status,message)=>{throw Object.assign(Error(message),{statusCode:status});}}:(()=>{throw Error('Unexpected dependency '+id);})()},{timeout:1000});
+ vm.runInNewContext(compiled,{module,exports:module.exports,require:id=>id==='./financeIntakeService'?intake:id==='../models/FinanceIntake'?models:id==='./financeIntakeSellerService'?{correctIntakeParty:async()=>({}),correctionMarker:async()=>null}:id==='./financeIntakeResearchService'?{researchView:async(...args)=>{calls.push({name:'researchView',args});return{research:{state:'ready',verified:false}};}}:id==='./financeService'?{fail:(status,message)=>{throw Object.assign(Error(message),{statusCode:status});}}:(()=>{throw Error('Unexpected dependency '+id);})()},{timeout:1000});
  return{...module.exports,calls,intake,rows};
 }
 test('intake pages have their own context; legacy draft pages retain theirs',async()=>{
@@ -23,10 +23,10 @@ test('intake pages have their own context; legacy draft pages retain theirs',asy
  assert.equal(assistantPage('/mapping-draft/'+'b'.repeat(24)+'/2'),'draft');
  assert.equal(assistantPage('/reports'),'reports');
 });
-test('catalogue exposes fourteen named workspace actions with no generic proxy or owner input',t=>{
+test('catalogue exposes fifteen named workspace actions with no generic proxy or owner input',t=>{
  if(!fs.existsSync(file)){t.skip('New adapter module absent on baseline');return;}
  const {intakeActions}=load();
- assert.equal(intakeActions.length,14);assert.equal(intakeActions.filter(a=>a.effect==='read').length,7);
+ assert.equal(intakeActions.length,15);assert.equal(intakeActions.filter(a=>a.effect==='read').length,7);assert.equal(intakeActions.filter(a=>a.effect!=='read').length,8);
  for(const a of intakeActions){assert.deepEqual([...a.modes],['workspace']);assert.equal(a.targeted,false);assert.equal(a.inputSchema.additionalProperties,false);assert.equal(a.inputSchema.properties.ownerId,undefined);}
  assert.equal(intakeActions.some(a=>/http|shell|query|eval/.test(a.name)),false);
 });
