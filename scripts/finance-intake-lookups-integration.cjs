@@ -765,7 +765,7 @@ async function main() {
     await check(17, async () => {
       const rec = await create(listed, urlOf('searchable'))
       await finishWebsite(listed, 'searchable.example.invalid')
-      await create(listed, urlOf('pending'))
+      const pending = await create(listed, urlOf('pending'))
       await website(listed, 'pending.example.invalid')
       await ok('finance-chat/worker/heartbeat', other.token, {})
       const workspace = 'finance-chat/workspace'
@@ -803,13 +803,17 @@ async function main() {
       const browser = await require('puppeteer-core').launch({ executablePath, headless: true, pipe: true,
         userDataDir: path.join(directory, 'lookup-profile'), args: ['--no-first-run', '--no-default-browser-check', '--disable-extensions'] })
       try {
-        const page = await browser.newPage()
-        await page.setRequestInterception(true)
-        page.on('request', req => {
-          const url = new URL(req.url())
-          if (url.origin === origin || url.protocol === 'data:' || url.protocol === 'blob:') req.continue()
-          else req.abort()
-        })
+        async function localPage() {
+          const tab = await browser.newPage()
+          await tab.setRequestInterception(true)
+          tab.on('request', req => {
+            const url = new URL(req.url())
+            if (url.origin === origin || url.protocol === 'data:' || url.protocol === 'blob:') req.continue()
+            else req.abort()
+          })
+          return tab
+        }
+        const page = await localPage()
         async function signIn(user) {
           await page.goto(origin + '/login', { waitUntil: 'networkidle2' })
           await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
@@ -842,6 +846,33 @@ async function main() {
             return records.length === 1 && (records[0].dataset.record === id) === match
           }, { id: rec.id, match }))
         }
+        // Leave the list filtered by the pending state and the pending order open.
+        // Only the simulated worker acts after this point. Both tabs must refresh.
+        const pendingTab = await localPage()
+        await pendingTab.goto(origin + '/intake/' + pending.id, { waitUntil: 'networkidle2' })
+        const pendingSelector = '[data-record="' + pending.id + '"]'
+        const pendingBlock = await pendingTab.waitForSelector('[data-order-parties]', { visible: true })
+        assert.match(await pendingBlock.evaluate(el => el.innerText), /運営会社を調査中/)
+        assert.ok(await page.$(pendingSelector), 'pending order visible in the filtered list')
+        const newCompany = '架空の更新確認株式会社'
+        await finishWebsite(listed, 'pending.example.invalid', { company: newCompany })
+        // A background tab need not paint an animation frame after a DOM update.
+        // Observe changes to both documents, including the list in the background.
+        await Promise.all([
+          pendingTab.waitForFunction(company => document.querySelector('[data-order-parties]')?.textContent.includes(company),
+            { polling: 'mutation', timeout: 90000 }, newCompany),
+          page.waitForFunction(selector => !document.querySelector(selector),
+            { polling: 'mutation', timeout: 90000 }, pendingSelector)
+        ]).catch(async error => {
+          const listedRow = await page.evaluate(selector => document.querySelector(selector)?.textContent, pendingSelector)
+          const detailText = await pendingBlock.evaluate(el => el.textContent)
+          throw Error('Open-page refresh: list still pending=' + !!listedRow + ', order shows delivery=' +
+            detailText.includes(newCompany) + ' (' + error.message + ')')
+        })
+        assert.equal(pendingTab.url(), origin + '/intake/' + pending.id)
+        assert.equal(page.url(), origin + '/intake')
+        await pendingTab.close()
+        console.log('Open order showed the delivered company and the filtered list removed its pending row on their regular timers')
         await page.goto(origin + '/intake/' + rec.id, { waitUntil: 'networkidle2' })
         const parties = await page.waitForSelector('[data-order-parties]', { visible: true })
         const display = await parties.evaluate(el => el.innerText)
