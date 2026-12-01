@@ -180,6 +180,8 @@ async function recentJobs({db,call,request,token,other,pass,csv,row}){
 }
 async function main(){
  let mongo,child,client,directory,logs='',checks=0;const pass=name=>{checks++;console.log('PASS '+name);};
+ const slackSetup=process.env.OMF_TEST_HEALTH_SLACK_ONLY?require('../test/fixtures/health-slack-setup.cjs')():null;
+ let slackProxy;
  const setupTiming={},slowest={ms:0,request:null};
  try{
   const {HEADERS,parseAmex}=await import('../shared/amex.mjs');
@@ -187,8 +189,17 @@ async function main(){
   const row=(changes={})=>Object.assign(['2026/08/01','2026/08/03','Synthetic shop','Test user','12345','1234','',''],changes);
   directory=await fsp.mkdtemp(path.join(os.tmpdir(),'omf-finance-test-'));
   const binary=path.join(root,'node_modules/.cache/mongodb-memory-server/mongod-x64-win32-8.2.1.exe');
-  const mongoStarted=Date.now();mongo=await MongoMemoryServer.create({binary:fs.existsSync(binary)?{systemBinary:binary,version:'8.2.1'}:undefined,...(ASSISTANT_ONLY?{instance:{launchTimeout:SETUP_READY_MS}}:{})});setupTiming.mongoMs=Date.now()-mongoStarted;
-  const uri=mongo.getUri('finance_regression'),port=await availablePort(),origin=`http://127.0.0.1:${port}`;
+  const mongoStarted=Date.now();mongo=await MongoMemoryServer.create({binary:fs.existsSync(binary)?{systemBinary:binary,version:'8.2.1'}:undefined,...(ASSISTANT_ONLY||process.env.OMF_TEST_HEALTH_SLACK_ONLY?{instance:{launchTimeout:SETUP_READY_MS}}:{})});setupTiming.mongoMs=Date.now()-mongoStarted;
+  const uri=mongo.getUri('finance_regression'),port=await availablePort(),plainOrigin=`http://127.0.0.1:${port}`;
+  let origin=plainOrigin;
+  if(slackSetup){
+   slackProxy=await require('../test/fixtures/health-slack-https.cjs')(port);
+   origin=slackProxy.origin;
+   process.env.OMF_HEALTH_PUBLIC_ORIGIN=origin;
+   slackSetup.receipt.browserOrigin=origin;
+   slackSetup.receipt.manifest.oauth_config.redirect_urls=[origin+'/api/finance-health-slack/oauth'];
+   fs.writeFileSync(slackSetup.file,JSON.stringify(slackSetup.receipt));
+  }
   const preload=process.env.OMF_TEST_HEALTH_SLACK_ONLY?['--require',path.join(root,'test/fixtures/health-slack-web-api.cjs')]:[];
   child=spawn(process.execPath,[...preload,'.output/server/index.mjs'],{cwd:root,windowsHide:true,env:{...process.env,MONGO_URI:uri,NUXT_MONGO_URI:uri,OMF_DATA_DIR:directory,JWT_SECRET:crypto.randomBytes(32).toString('hex'),NODE_ENV:'production',HOST:'127.0.0.1',NITRO_HOST:'127.0.0.1',PORT:String(port),NITRO_PORT:String(port)},stdio:['ignore','pipe','pipe']});
   for(const stream of [child.stdout,child.stderr])stream.on('data',v=>{logs=(logs+v).slice(-15000);});
@@ -206,7 +217,13 @@ async function main(){
   const register=async email=>{const r=await call('/api/auth/register',{method:'POST',body:{email,password:'Synthetic-password-Only1!',name:'Finance test'}});assert.equal(r.status,200);return r.data;};
   const primary=await register('finance-a@example.invalid'),secondary=await register('finance-b@example.invalid');
   let token=primary.tokens.accessToken,other=secondary.tokens.accessToken;
-  if(process.env.OMF_TEST_HEALTH_SLACK_ONLY){await require('./finance-health-slack-ui.cjs')({db,uri,call,token,other,primary,origin,pass});return;}
+  if(process.env.OMF_TEST_HEALTH_SLACK_ONLY){
+   await require('./finance-health-slack-ui.cjs')({db,uri,call,token,other,primary,origin,plainOrigin,pass});
+   assert.ok(logs.includes('[Finance] Slack OAuth exchange failed: bad_client_secret'));
+   assert.ok(!logs.includes('code=fixture-authorization')&&!logs.includes('code=bad-operator-credentials'));
+   if(process.env.OMF_HEALTH_TEST_OUTPUT)fs.writeFileSync(path.join(process.env.OMF_HEALTH_TEST_OUTPUT,'slack-server-'+Date.now()+'.log'),logs);
+   return;
+  }
   if(process.env.OMF_TEST_ACCOUNT_HEALTH_ONLY){await require('./finance-account-health-integration.cjs')({db,call,token,other,primary,secondary,origin,uri,pass});return;}
   const unselectedToken=token;
   const masterCompany=new ObjectId(),masterOwner=(await db.collection('users').findOne({email:'finance-a@example.invalid'}))._id;
@@ -380,6 +397,7 @@ async function main(){
   console.log(`${checks} finance integration checks passed`);
  }catch(error){console.error(error);console.error(logs.slice(-3500));process.exitCode=1;}
  finally{
+  if(slackProxy)await slackProxy.close();
   if(!ASSISTANT_ONLY){if(child && child.exitCode===null){const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;}if(client)await client.close();if(mongo)await mongo.stop();if(directory){if(!path.resolve(directory).startsWith(path.resolve(os.tmpdir())+path.sep))throw Error('Unsafe test cleanup');await fsp.rm(directory,{recursive:true,force:true});}}
   else{
    // Assistant-only owned cleanup (as in finance-navi-status-integration.cjs): every step runs even when an earlier one fails, each
@@ -401,6 +419,7 @@ async function main(){
    for(const p of problems)console.error('CLEANUP '+p);
    if(problems.length){console.error('SETUP owned cleanup failed: '+problems.join(' | '));process.exitCode=1}
   }
+  if(slackSetup)slackSetup.close();
  }
 }
 main();

@@ -1,5 +1,12 @@
 {
   "healthSlack": {
+    "preparingShort": "준비 중",
+    "preparing": "Slack 알림 연결을 준비 중입니다. 준비가 완료되면 여기서 워크스페이스와 알림 채널을 선택할 수 있습니다.",
+    "authorizationFailed": "Slack 연결이 완료되지 않았습니다. Slack 연결 버튼에서 다시 시도해 주세요.",
+    "authorizationCancelled": "Slack 연결이 취소되었습니다.",
+    "authorizationDenied": "Slack에서 연결을 허용하지 않았습니다. 워크스페이스 관리자에게 OMF 앱 사용 권한을 확인해 주세요.",
+    "operatorSetup": "Slack 알림 설정을 확인 중입니다. OMF의 처리를 기다려 주세요.",
+    "chooseChannel": "워크스페이스를 선택하고 그 안의 채널을 알림 대상으로 지정해 주세요.",
     "checked": "알림 처리 마지막 확인　{time}",
     "late": "알림 처리가 15분 넘게 갱신되지 않았습니다.",
     "history": "최근 알림",
@@ -20,7 +27,6 @@
     "uncertain": "Slack에서 전송 여부를 확인하고 있습니다.",
     "worker": "알림 처리에 실패했습니다.",
     "confirmWho": "Slack 사용자 {user}님이 선택한 알림 채널",
-    "send": "알림을 받을 Slack 채널에 OMF 앱을 초대하고 10분 안에 다음 명령을 실행해 주세요.",
     "scope": "채널 멤버에게 이 OMF 로그인의 은행·카드 수집 상태가 표시됩니다. 새로 등록하는 계좌도 포함됩니다. 확인 답장은 채널을 연결한 Slack 사용자만 보낼 수 있습니다.",
     "names": "알림에 OMF 계좌 표시 이름 포함",
     "enable": "이 채널로 알림 받기",

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createHmac} from 'node:crypto'
+import {createHmac,createHash,randomBytes} from 'node:crypto'
 import mongoose from 'mongoose'
 import {MongoMemoryServer} from 'mongodb-memory-server'
 import {HealthNotice,HealthSubscription,HealthTracking,HealthCardFact} from '../server/models/FinanceHealthAlert'
@@ -10,6 +10,7 @@ import {accountHealth,replaceCardJob} from '../server/services/financeAccountHea
 import {changeSubscription,handleSlackEvent,pairSlackChannel,subscriptionStatus} from '../server/services/healthSlackSubscription'
 import {healthSlackSweep} from '../server/services/healthSlackWorker'
 import {HealthSlack,signedSlackRequest} from '../server/services/healthSlackTransport'
+import configureSlackSetup from './fixtures/health-slack-setup.cjs'
 
 const cfg = {team:'TFIXTURE',app:'AFIXTURE',token:'test',secret:'test',origin:'https://omf.invalid'}
 const hour = 3600000
@@ -48,6 +49,8 @@ test('Slack raw payload signature and five-minute clock window',() => {
 })
 
 test('paired owners, durable timeline, acknowledgement, delivery uncertainty and recovery', {timeout:240000}, async t => {
+  const setup = configureSlackSetup()
+  t.after(setup.close)
   const db = await MongoMemoryServer.create({instance:{ip:'127.0.0.1',launchTimeout:90000}})
   t.after(async () => {await mongoose.disconnect(); await db.stop()})
   await mongoose.connect(db.getUri('health_fixture'))
@@ -78,9 +81,12 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
     api_app_id:cfg.app,team_id:cfg.team,event:{type:'message',channel_type:channel.startsWith('G')?'group':'channel',channel,user,text,ts:'1800000000.990001',thread_ts:thread}
   })
   async function pair(id:mongoose.Types.ObjectId,channel:string,user:string) {
-    const start:any=await changeSubscription(String(id),'start')
+    // A valid pending command from the earlier pilot, before browser OAuth was deployed.
+    const code=randomBytes(18).toString('hex')
+    await HealthSubscription.updateOne({owner:id},{$set:{pendingHash:createHash('sha256').update(code).digest('hex'),
+      pendingTeam:cfg.team,pendingUntil:new Date(Date.now()+600000)}},{upsert:true})
     await assert.rejects(changeSubscription(String(id),'confirm'))
-    const fields={command:'/omf-connect',text:start.code.split(' ')[1],channel_id:channel,channel_name:'omf-fixture',user_id:user,team_id:cfg.team,api_app_id:cfg.app}
+    const fields={command:'/omf-connect',text:code,channel_id:channel,channel_name:'omf-fixture',user_id:user,team_id:cfg.team,api_app_id:cfg.app}
     for (const invalid of [{channel_id:'DDIRECT'},{team_id:'TOTHER'},{api_app_id:'AOTHER'}])
       assert.equal(await pairSlackChannel(new URLSearchParams({...fields,...invalid}),cfg),false)
     assert.equal(await pairSlackChannel(new URLSearchParams(fields),cfg),true)

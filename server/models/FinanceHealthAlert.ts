@@ -5,7 +5,8 @@ const mixed = Schema.Types.Mixed
 const subscription = new Schema({
   owner: { type: oid, unique: true, required: true }, enabled: { type: Boolean, default: false },
   generation: String, since: Date, shareNames: Boolean, team: String, recipient: String, channel: String,
-  channelName: String, pendingTeam: String,
+  channelName: String, pendingTeam: String, pendingInstallation: String,
+  sealedSlackToken: { type:Schema.Types.Mixed, select:false },
   pendingHash: { type: String, select: false }, pendingUntil: Date, pendingUser: String, pendingChannel: String, pendingChannelName: String,
   lastSweep: Date, lastSent: Date, issue: String, lease: String, leaseUntil: Date,
 }, { timestamps: true })

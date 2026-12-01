@@ -76,7 +76,8 @@ export default defineEventHandler(async (event) => {
         }
 
         // Log API request (in a real app, use a proper logger)
-        console.log(`[API] ${getMethod(event)} ${path}`)
+        const loggedPath = path.startsWith('/api/finance-health-slack/oauth') ? '/api/finance-health-slack/oauth' : path
+        console.log(`[API] ${getMethod(event)} ${loggedPath}`)
 
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : 'Unknown error'

@@ -1,5 +1,12 @@
 {
   "healthSlack": {
+    "preparingShort": "準備中",
+    "preparing": "Slack通知の接続準備中です。準備が整うと、ここからワークスペースと通知先チャンネルを選べます。",
+    "authorizationFailed": "Slackの接続が完了しませんでした。「Slackを接続」からもう一度お試しください。",
+    "authorizationCancelled": "Slackの接続がキャンセルされました。",
+    "authorizationDenied": "Slackが接続を許可しませんでした。ワークスペースの管理者にOMFアプリの利用権限をご確認ください。",
+    "operatorSetup": "Slack通知の設定を確認中です。OMF側の対応をお待ちください。",
+    "chooseChannel": "通知先には、ワークスペースを選び、その中のチャンネルを指定してください。",
     "checked": "通知処理の最終確認　{time}",
     "late": "通知処理の更新が15分以上ありません。",
     "history": "最近の通知",
@@ -20,7 +27,6 @@
     "uncertain": "Slackで配信結果を確認中です。",
     "worker": "通知の処理に失敗しました。",
     "confirmWho": "Slackユーザー {user} が選択した通知先",
-    "send": "通知先のSlackチャンネルにOMFアプリを招待し、10分以内に次のコマンドを実行してください。",
     "scope": "チャンネルのメンバーに、このOMFログインの銀行・カードの取得状況が表示されます。新しく登録した口座も対象です。確認済みの返信は、接続したSlackユーザーから受け付けます。",
     "names": "通知にOMFの口座表示名を含める",
     "enable": "このチャンネルで通知を受け取る",

@@ -4,60 +4,63 @@ import { HealthNotice, HealthSubscription, HealthTracking } from '../models/Fina
 import { HealthAck } from '../models/FinanceHealthAck'
 import { eventKey } from './healthAlertTimeline'
 import { healthSlackConfig, HealthSlack, SlackFailure, type SlackConfig } from './healthSlackTransport'
+import { pendingSlackConfig, slackSetupReady, subscriptionSlackConfig } from './healthSlackOAuth'
 
 const hash = (code: string) => createHash('sha256').update(code).digest('hex')
 const channelId = /^[CG][A-Z0-9]+$/
 const retrying = ['pending','delayed','reconnect']
 const awaitingReceipt = ['sending','uncertain',...retrying]
-const pendingFields = { pendingHash:1, pendingUntil:1, pendingTeam:1, pendingUser:1, pendingChannel:1, pendingChannelName:1 }
+const pendingFields = { pendingHash:1, pendingUntil:1, pendingTeam:1, pendingUser:1, pendingChannel:1, pendingChannelName:1, pendingInstallation:1 }
 export async function subscriptionStatus(owner: string) {
   const config = healthSlackConfig()
-  const sub: any = await HealthSubscription.findOne({owner}).lean()
-  const pending = sub?.pendingUntil > new Date() && sub.pendingTeam === config?.team
+  const sub: any = await HealthSubscription.findOne({owner}).select('+sealedSlackToken').lean()
+  const pending = sub?.pendingUntil > new Date() && (sub.pendingInstallation || sub.pendingTeam === config?.team)
+  let active = false
+  try { active = !!sub?.enabled && !!subscriptionSlackConfig(sub) } catch {}
   const scope = {owner,generation:sub?.generation}
   const [outstanding,latest] = sub?.enabled ? await Promise.all([
     HealthNotice.exists({...scope,status:{$in:['pending','delayed','sending']}}),
     HealthNotice.find({...scope,status:{$nin:['superseded','history']}}).sort({at:-1,_id:-1}).limit(5)
       .select('kind account event at status ackAt').lean(),
   ]) : [false,[]]
-  return { available:!!config, enabled:!!sub?.enabled, recipient:sub?.enabled ? sub.recipient : null,
+  const ready = slackSetupReady()
+  return { available:active || ready, ready, enabled:!!sub?.enabled, recipient:sub?.enabled ? sub.recipient : null,
     channel:sub?.enabled ? sub.channel : null, channelName:sub?.enabled ? sub.channelName : null,
     pendingChannel:pending && channelId.test(sub.pendingChannel || '') ? sub.pendingChannel : null,
     pendingChannelName:pending ? sub.pendingChannelName : null,
-    pendingUser:pending && channelId.test(sub.pendingChannel || '') ? sub.pendingUser : null, pending:!!pending, team:config?.team ?? null,
+    pendingTeam:pending ? sub.pendingTeam : null,
+    pendingUser:pending && channelId.test(sub.pendingChannel || '') ? sub.pendingUser : null, pending:!!pending, team:sub?.enabled ? sub.team : sub?.pendingTeam || config?.team || null,
     shareNames:!!sub?.shareNames, since:sub?.enabled ? sub.since : null, lastSent:sub?.lastSent ?? null, lastSweep:sub?.lastSweep ?? null,
     issue:sub?.issue || null, queued:!!outstanding,
     history:latest.map((n:any)=>({id:String(n._id),kind:n.kind,account:n.account,event:n.event,at:n.at,status:n.status,ackAt:n.ackAt ?? null})) }
 }
 export async function changeSubscription(owner:string, action:string, shareNames = false, destination?: { channel:string; user:string }, verifier?:HealthSlack) {
   if (action === 'disable') {
-    const old=await HealthSubscription.findOneAndUpdate({owner},{$set:{enabled:false},$unset:{...pendingFields, generation:1, issue:1, channel:1, channelName:1, recipient:1, lease:1, leaseUntil:1}})
+    const old=await HealthSubscription.findOneAndUpdate({owner},{$set:{enabled:false},$unset:{...pendingFields, sealedSlackToken:1, generation:1, issue:1, channel:1, channelName:1, recipient:1, lease:1, leaseUntil:1}})
     if (old?.generation) await HealthAck.deleteMany({owner,generation:old.generation})
     return subscriptionStatus(owner)
   }
-  const config = healthSlackConfig()
-  if (!config) throw createError({statusCode:503,statusMessage:'Slack alerts are not configured'})
+  let config = healthSlackConfig()
   const now = new Date()
-  if (action === 'start') {
-    const code = randomBytes(18).toString('hex')
-    await HealthSubscription.updateOne({owner},{$set:{pendingHash:hash(code),pendingTeam:config.team,pendingUntil:new Date(+now+10*60000)},$unset:{pendingUser:1,pendingChannel:1,pendingChannelName:1}},{upsert:true})
-    return { ...await subscriptionStatus(owner), code:'/omf-connect '+code }
-  }
   if (action !== 'confirm') throw createError({statusCode:400,statusMessage:'Unknown action'})
   if (typeof destination?.channel !== 'string' || !channelId.test(destination.channel) || typeof destination.user !== 'string' || !/^[UW][A-Z0-9]+$/.test(destination.user))
     throw createError({statusCode:409,statusMessage:'Confirm the channel shown in OMF'})
-  const match={owner,pendingTeam:config.team,pendingUser:destination.user,pendingChannel:destination.channel}
+  const match={owner,pendingUser:destination.user,pendingChannel:destination.channel}
   const pending:any = await HealthSubscription.findOne({...match,pendingUntil:{$gt:now}}).select('+pendingHash').lean()
   if (!pending) throw createError({statusCode:409,statusMessage:'Pairing confirmation has expired or is incomplete'})
+  const staged = pending.pendingInstallation ? await pendingSlackConfig(owner,pending) : null
+  config = staged?.config || config
+  if (!config || pending.pendingTeam !== config.team) throw createError({statusCode:503,statusMessage:'Slack alerts are not configured'})
   let name:string | undefined
   try {
     name=(await (verifier ?? new HealthSlack(config)).verify(destination.channel,destination.user)).name
   } catch (error) {
     throw createError({statusCode:error instanceof SlackFailure && error.kind==='reconnect' ? 422 : 503,statusMessage:'Unable to verify Slack channel access'})
   }
-  const sub = await HealthSubscription.findOneAndUpdate({...match,pendingHash:pending.pendingHash,pendingUntil:{$gt:new Date()}},[
+  const pendingIdentity = pending.pendingInstallation ? {pendingInstallation:pending.pendingInstallation} : {pendingHash:pending.pendingHash}
+  const sub = await HealthSubscription.findOneAndUpdate({...match,...pendingIdentity,pendingTeam:config.team,pendingUntil:{$gt:new Date()}},[
     {$set:{enabled:true,team:config.team,recipient:'$pendingUser',channel:'$pendingChannel',channelName:name ? {$literal:name} : '$pendingChannelName',since:now,
-      shareNames, generation:randomBytes(16).toString('hex')}},
+      shareNames, generation:randomBytes(16).toString('hex'),...(staged ? {sealedSlackToken:{$literal:staged.sealedToken}} : {})}},
     {$unset:[...Object.keys(pendingFields),'issue','lastSent','lastSweep','lease','leaseUntil']},
   ])
   if (!sub) throw createError({statusCode:409,statusMessage:'Pairing confirmation has expired or is incomplete'})
@@ -67,7 +70,7 @@ export async function changeSubscription(owner:string, action:string, shareNames
 
 // Slack supplies the selected conversation and actor in the authenticated slash command.
 // The owner confirms that exact conversation and actor in OMF before delivery is enabled.
-export async function pairSlackChannel(form:URLSearchParams, config:SlackConfig, now = new Date()) {
+export async function pairSlackChannel(form:URLSearchParams, config:Pick<SlackConfig,'team'|'app'>, now = new Date()) {
   const code = form.get('text')?.trim() || '', channel = form.get('channel_id') || '', user = form.get('user_id') || ''
   if (form.get('team_id') !== config.team || form.get('api_app_id') !== config.app || form.get('command') !== '/omf-connect' ||
       !channelId.test(channel) || !/^[UW][A-Z0-9]+$/.test(user) || !/^[a-f0-9]{36}$/.test(code)) return false
@@ -80,7 +83,7 @@ export async function pairSlackChannel(form:URLSearchParams, config:SlackConfig,
 
 // Called only after verification of Slack's signed envelope. Match the exact verified
 // conversation and current alert; unrelated private messages are never stored.
-export async function handleSlackEvent(payload:any, config: SlackConfig) {
+export async function handleSlackEvent(payload:any, config: Pick<SlackConfig,'team'|'app'>) {
   const e = payload?.event
   if (payload.team_id !== config.team || payload.api_app_id !== config.app || e?.type !== 'message' ||
       !(e.channel_type === 'im' ? /^D[A-Z0-9]+$/.test(e.channel || '') : ['channel','group'].includes(e.channel_type) && channelId.test(e.channel || '')) ||
@@ -108,7 +111,7 @@ export async function handleSlackEvent(payload:any, config: SlackConfig) {
 
 // A signed message from the verified bot is independent evidence of a Slack post,
 // even when the Web API response was lost or channel thread history is unavailable.
-async function acceptBotReceipt(e:any,config:SlackConfig) {
+async function acceptBotReceipt(e:any,config:Pick<SlackConfig,'team'|'app'>) {
   if (!Array.isArray(e.blocks) || (e.app_id && e.app_id!==config.app) || (e.bot_profile?.app_id && e.bot_profile.app_id!==config.app)) return
   const marker=e.blocks.find((b:any)=>b?.type==='section' && /^omf-health-[a-f0-9]{64}$/.test(b.block_id))?.block_id
   if (!marker || !/^B[A-Z0-9]+$/.test(e.bot_id)) return

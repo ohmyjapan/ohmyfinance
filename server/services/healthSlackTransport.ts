@@ -2,15 +2,19 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { AlertLane } from './healthAlertTimeline'
 
 export interface SlackConfig { team: string; app: string; origin: string; token: string; secret: string }
-export function healthSlackConfig(): SlackConfig | null {
-  const { OMF_HEALTH_SLACK_TEAM: team, OMF_HEALTH_SLACK_APP: app, OMF_HEALTH_PUBLIC_ORIGIN: origin,
-    OMF_HEALTH_SLACK_BOT_TOKEN: token, OMF_HEALTH_SLACK_SIGNING_SECRET: secret } = process.env
-  if (process.env.OMF_HEALTH_SLACK_ENABLED !== '1' || !team || !app || !token || !secret || !origin) return null
+export function healthSlackAppConfig() {
+  const { OMF_HEALTH_SLACK_APP: app, OMF_HEALTH_PUBLIC_ORIGIN: origin, OMF_HEALTH_SLACK_SIGNING_SECRET: secret } = process.env
+  if (process.env.OMF_HEALTH_SLACK_ENABLED !== '1' || !app || !secret || !origin) return null
   try {
     const url = new URL(origin)
     if (url.origin !== origin || url.protocol !== 'https:') return null
   } catch { return null }
-  return { team, app, origin, token, secret }
+  return { app, origin, secret }
+}
+export function healthSlackConfig(): SlackConfig | null {
+  const app = healthSlackAppConfig()
+  const {OMF_HEALTH_SLACK_TEAM:team,OMF_HEALTH_SLACK_BOT_TOKEN:token} = process.env
+  return app && team && token ? {...app,team,token} : null
 }
 
 export function signedSlackRequest(body: string, stamp: string, signature: string, secret: string, now = Date.now()) {

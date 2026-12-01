@@ -4,6 +4,7 @@ import { alertTimeline, eventKey, type LaneHistory, type Transition } from './he
 import { ownerHistories, drainHealthFacts } from './healthAlertSources'
 import { HealthSlack, SlackFailure, alertText, slackPostId } from './healthSlackTransport'
 import { flushHealthAcks, queueAcknowledgement, settleHealthAck } from './healthSlackSubscription'
+import { subscriptionSlackConfig } from './healthSlackOAuth'
 
 const retryable = ['pending','delayed','reconnect']
 const outstanding = [...retryable,'sending','uncertain']
@@ -148,15 +149,21 @@ async function dispatch(sub:any, row:Account, slack:HealthSlack, now:Date, lease
   }
 }
 
-export async function healthSlackSweep(slack:HealthSlack, now = new Date()) {
+export async function healthSlackSweep(transport?:HealthSlack, now = new Date()) {
   await drainHealthFacts()
-  subscriptions: for await (const candidate of HealthSubscription.find({enabled:true,team:slack.config.team}).select('_id').lean().cursor()) {
+  subscriptions: for await (const candidate of HealthSubscription.find({enabled:true,...(transport ? {team:transport.config.team} : {})}).select('_id').lean().cursor()) {
     const lease = randomUUID()
     const sub:any = await HealthSubscription.findOneAndUpdate({_id:candidate._id,enabled:true,
-      $or:[{leaseUntil:{$exists:false}},{leaseUntil:{$lt:new Date()}}]},{$set:{lease,leaseUntil:new Date(Date.now()+leaseMs)}},{new:true}).lean()
+      $or:[{leaseUntil:{$exists:false}},{leaseUntil:{$lt:new Date()}}]},{$set:{lease,leaseUntil:new Date(Date.now()+leaseMs)}},{new:true}).select('+sealedSlackToken').lean()
     if (!sub) continue
     const binding = {_id:sub._id,generation:sub.generation,enabled:true,lease}
     try {
+      const config = transport?.config || subscriptionSlackConfig(sub)
+      if (!config) {
+        await HealthSubscription.updateOne(binding,{$set:{issue:'reconnect'}})
+        continue
+      }
+      const slack = transport || new HealthSlack(config)
       const live = new Set<string>()
       for await (const row of ownerHistories(sub.owner,+sub.since,+now)) {
         if (!await renewLease(binding)) continue subscriptions

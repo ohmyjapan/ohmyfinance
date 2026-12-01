@@ -1,15 +1,14 @@
-import { healthSlackConfig, HealthSlack } from '../services/healthSlackTransport'
+import { healthSlackAppConfig } from '../services/healthSlackTransport'
 import { healthSlackSweep } from '../services/healthSlackWorker'
 
 export default defineNitroPlugin(nitro => {
-  const config = healthSlackConfig()
+  const config = healthSlackAppConfig()
   if (!config) return
-  const slack = new HealthSlack(config)
   let running = false
   async function tick() {
     if (running) return
     running = true
-    try { await healthSlackSweep(slack) }
+    try { await healthSlackSweep() }
     catch { console.error('[Finance] Slack health sweep failed') }
     finally { running = false }
   }
