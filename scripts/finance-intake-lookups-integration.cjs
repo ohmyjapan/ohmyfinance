@@ -73,6 +73,16 @@ async function until(message, read, timeout = 12000) {
 function captured(url, text, id = 's1') {
   return { id, kind: 'web', title: 'Invented page', url, text, hash: hash(text), capturedAt: new Date().toISOString() }
 }
+const taxUrl = value => 'https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=' + value.slice(1)
+const taxText = ({ name = legalName, invoice = number, end = [], person = false } = {}) => [
+  '登録番号で検索', name + 'の情報', '最新情報', '登録番号', [...invoice].join(' '),
+  '氏名又は名称', name, '登録年月日', '令和5年10月1日', ...end,
+  ...(person ? [] : ['本店又は主たる事務所の所在地', '架空市']),
+  '最終更新年月日', '令和6年1月1日', '履歴情報'
+].join('\n')
+function taxCapture(text = taxText(), url = taxUrl(number)) {
+  return { ...captured(url, text, 's2'), capturedAt: '2024-01-30T16:00:00Z' }
+}
 function siteAnswer(job, { kind = '自社販売', basisPage = 'own', shopName = '架空商店', pageName = '架空商店',
   company = legalName, invoice = number } = {}) {
   const page = captured(job.context.merchantUrl + 'company', [pageName, company, invoice, '直営の店です。'].join(' '))
@@ -1187,6 +1197,119 @@ async function main() {
         assert.ok(times.slice(1).every((at, i) => at - times[i] >= auctionPause - 2), 'auction pause was shortened')
         assert.equal(await pages.countDocuments({ ownerId: unlisted._id }), 0)
       } finally { release() }
+    })
+
+    await check(23, async () => {
+      const unit = await promisify(execFile)(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=lookups:23',
+        'scripts/finance-intake-sellers.test.mjs'], { cwd: root, env, windowsHide: true })
+        .catch(e => { throw Error((e.stdout.match(/error: [^\r\n]+/) || [e.message])[0]) })
+      assert.match(unit.stdout, /# pass 1\b/)
+      assert.match(unit.stdout, /# fail 0\b/)
+    })
+
+    async function deliverTaxCase(label, capture, { company = legalName, onlyTaxName = false } = {}) {
+      const address = urlOf(label), host = new URL(address).hostname
+      const rec = await create(east, address, { purchaseDate: '2024-01-15' })
+      const site = await website(east, host), job = await mustClaim(String(site._id))
+      const result = siteAnswer(job, { company })
+      if (onlyTaxName) {
+        const page = captured(address, number + ' 直営の店です。')
+        result.sources[1] = page
+        result.report.supplier.citations = [{ sourceId: page.id, quote: number }, { sourceId: capture.id, quote: company }]
+      }
+      if (capture) result.sources.push(capture)
+      assert.equal((await post(job, result)).status, 200, label + ' delivered')
+      return { address, rec, id: site._id }
+    }
+    const taxSource = '出典：国税庁適格請求書発行事業者公表サイト（国税庁）'
+    async function expectLine(rec, expected, label) {
+      let last
+      try {
+        return await until(label, async () => {
+          const block = (await detail(east, rec)).website
+          last = block.registryLine
+          return last?.includes(expected) && block
+        }, 6000)
+      } catch { assert.fail(label + ': expected ' + expected + ', got ' + last) }
+    }
+    await check(24, async () => {
+      const normal = await deliverTaxCase('registered', taxCapture())
+      const inside = '国税庁公表サイト: 購入日（2024-01-15）に登録あり（登録日 2023-10-01・閲覧日 2024-01-31）'
+      const first = await expectLine(normal.rec, inside, 'purchase day inside registration')
+      assert.ok(first.text.includes(taxSource) && first.text.includes('2024-01-31'), 'source attribution and capture day')
+      assert.equal((await detail(east, normal.rec)).sellers[0].registryLine, first.registryLine, 'own-site seller reads its tax line')
+      for (const [date, expected] of [
+        ['2023-09-30', '購入日（2023-09-30）は登録日（2023-10-01）より前です（閲覧日 2024-01-31）'],
+        ['2024-02-01', '閲覧日（2024-01-31）時点で登録あり（登録日 2023-10-01）。購入日はそれより後です'],
+        ['', '閲覧日（2024-01-31）時点で登録あり（登録日 2023-10-01）']
+      ]) {
+        const rec = await create(east, normal.address, { purchaseDate: date })
+        const block = await expectLine(rec, expected, 'per-order date ' + date)
+        assert.equal((await list(east)).records.find(r => r.id === rec.id).website.registryLine, block.registryLine)
+      }
+      for (const [label, endLabel] of [['expiry', '失効'], ['cancel', '取消']]) {
+        const end = [endLabel + '年月日', '令和6年1月20日']
+        const { rec, address } = await deliverTaxCase(label, taxCapture(taxText({ end })))
+        const future = await expectLine(rec, '購入日（2024-01-15）に登録あり', 'future end date')
+        assert.ok(future.text.includes(endLabel + '日 2024-01-20'), 'future end date shown')
+        for (const date of ['2024-01-20', '2024-01-21']) {
+          await expectLine(await create(east, address, { purchaseDate: date }),
+            '購入日（' + date + '）は' + endLabel + '日（2024-01-20）以後です', 'purchase on or after end')
+        }
+      }
+      for (const [label, name, company, person, differs] of [
+        ['different', '株式会社架空桜', legalName, false, true],
+        ['personal', '架空　アオ', '架空 アオ', true, false],
+        ['trade-name', '架空 アオ', '架空売店', true, true]
+      ]) {
+        const { rec } = await deliverTaxCase(label, taxCapture(taxText({ name, person })), { company })
+        const block = await expectLine(rec, inside, label)
+        assert.equal(block.text.includes('国税庁の登録名は「' + name + '」です（ページの記載と一致しません）'), differs, 'registered name comparison')
+      }
+      const taxNamed = await deliverTaxCase('tax-name', taxCapture(), { onlyTaxName: true })
+      const named = await expectLine(taxNamed.rec, inside, 'tax office name only')
+      assert.ok(named.text.includes('会社名は国税庁公表サイトの登録名です'))
+      const absent = await deliverTaxCase('absent', taxCapture('検索対象の登録番号は存在しません。'))
+      await expectLine(absent.rec, '国税庁公表サイトにこの番号はありません（閲覧日 2024-01-31）', 'absent number')
+      const changed = await deliverTaxCase('changed', taxCapture(taxText().replace('最終更新年月日', '変更日')))
+      await expectLine(changed.rec, '国税庁公表サイトのページを読み取れませんでした', 'unrecognised page')
+      // A pre-upgrade row still has its original evidence slot, but no extracted copy.
+      await rows.updateOne({ _id: normal.id }, { $unset: { taxPage: '', taxRequested: '' } })
+      await expectLine(normal.rec, inside, 'pre-upgrade captured page')
+      const other = 'T1234567800002'
+      for (const [label, page] of [
+        ['wrong-url-number', taxCapture(taxText(), taxUrl(other))],
+        ['wrong-host', taxCapture(taxText(), taxUrl(number).replace('www.invoice-kohyo.nta.go.jp', 'copy.example.invalid'))],
+        ['wrong-page-number', taxCapture(taxText({ invoice: other }))],
+        ['wrong-kind', { ...taxCapture(), kind: 'document' }]
+      ]) {
+        const { rec, id } = await deliverTaxCase(label, page)
+        await until(label + ': unrelated capture accepted as the tax page', async () => (await rows.findOne({ _id: id })).state === 'queued')
+        await expectLine(rec, '国税庁公表サイトを確認中', label)
+        const job = await mustClaim(String(id))
+        assert.equal(job.context.merchantUrl, taxUrl(number))
+        assert.equal((await post(job, { sources: job.sources, report: blankReport() })).status, 200)
+      }
+    })
+    await check(25, async () => {
+      for (const returnsPage of [true, false]) {
+        const { rec, id } = await deliverTaxCase('follow-' + returnsPage)
+        await until('missing page never queued', async () => (await rows.findOne({ _id: id })).state === 'queued')
+        const job = await mustClaim(String(id))
+        assert.equal(job.context.merchantUrl, taxUrl(number))
+        assert.equal(job.context.merchant, '')
+        assert.deepEqual(Object.entries(job.context.source).filter(([, v]) => v).map(([k]) => k).sort(), ['kind', 'merchantUrl', 'purchaseDate'])
+        assert.ok(!JSON.stringify(job).includes('follow-') && !JSON.stringify(job).includes(legalName))
+        for (const word of ['ページリーダー', '検索', '会社', 'findings']) assert.ok(job.instruction.includes(word), word)
+        const sources = returnsPage ? [...job.sources, taxCapture()] : job.sources
+        assert.equal((await post(job, { sources, report: blankReport() })).status, 200)
+        const block = await expectLine(rec, returnsPage ? '購入日（2024-01-15）に登録あり' : '国税庁公表サイトを読めませんでした', 'page-only result')
+        assert.deepEqual([block.company, block.number], [legalName, number])
+        assert.equal((await rows.findOne({ _id: id })).kind, '自社販売')
+        await pause(passMs * 2)
+        assert.equal(await claim(), null, 'page-only job repeated after its result')
+      }
+      assert.ok(requests.every(r => /^\/jp\/auction\/[a-z0-9]+$/i.test(r.url)), 'only auction pages requested by the server')
     })
 
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {

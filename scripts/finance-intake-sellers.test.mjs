@@ -12,6 +12,31 @@ const store = (name, mark = 'STORE') => record(name, { 'ファイルの種類': 
 const site = { state: 'ready', kind: '出店者が販売' }
 const day = '2020-01-02'
 
+test('lookups:23 read the current registration fields in captured tax-office text', async () => {
+  const { readTaxPage } = await rules()
+  const number = 'T1234567800001', name = '株式会社架空小径'
+  const heading = '登録番号で検索\n' + name + 'の情報\n最新情報\n'
+  const details = ['登録番号', [...number].join(' '), '法人番号は登録番号からＴを除いた番号です。',
+    '氏名又は名称', name, '登録年月日', '令和5年10月1日']
+  const footer = ['最終更新年月日', '令和6年2月29日', '履歴情報', '登録年月日', '令和3年1月1日']
+  const page = (...middle) => heading + [...details, ...middle, ...footer].join('\n')
+  const base = { state: 'registered', number, name, registered: '2023-10-01', updated: '2024-02-29' }
+  const address = ['本店又は主たる事務所の所在地', '架空市']
+  assert.deepEqual(readTaxPage(page(...address)), base)
+  for (const [label, key] of [['失効年月日', 'expired'], ['取消年月日', 'cancelled']]) {
+    assert.deepEqual(readTaxPage(page(label, '令和7年1月1日', ...address)), { ...base, [key]: '2025-01-01' })
+  }
+  const person = page().replaceAll(name, '架空 花子').replace('法人番号は登録番号からＴを除いた番号です。\n', '')
+  assert.deepEqual(readTaxPage(person), { ...base, name: '架空 花子' })
+  assert.deepEqual(readTaxPage('登録番号で検索\n検索対象の登録番号は存在しません。'), { state: 'absent' })
+  for (const invalid of [page().replace('氏名又は名称\n', ''), page().replace('登録年月日\n', ''),
+    page().replace('最終更新年月日', '変更日'), person.replace('架空 花子\n登録年月日', '登録年月日'),
+    page('取消年月日', '令和6年2月30日'), page().replace('令和5年10月1日', '令和5年13月1日'),
+    page().replace('最新情報', '旧情報'), page().replace('氏名又は名称', '検索対象の登録番号は存在しません。')]) {
+    assert.equal(readTaxPage(invalid).state, 'unrecognised')
+  }
+})
+
 test('lookups:21 canonical auction address and case-sensitive ID', async () => {
   const { auctionId } = await rules()
   for (const suffix of ['', '/', '?variant=2', '/?variant=2#detail', '#detail']) assert.equal(auctionId(auction + suffix), 'Test1')
