@@ -982,6 +982,7 @@ async function main() {
         const correctionText = await page.$eval('[data-site-detail]', el => el.innerText)
         assert.match(correctionText, /お客様の訂正 ·\s*自社販売/)
         assert.ok(correctionText.includes('訂正前 ·') && correctionText.includes(legalName), 'developer sees prior display')
+        assert.ok(correctionText.includes('listed-east') && correctionText.includes(corrected.data.receipt.operationId), 'developer sees the account and operation')
         const taxCounts = '[data-tax-counts="' + listed._id + '"]'
         assert.match(await page.$eval(taxCounts, el => el.innerText), /確認済み 1 件/)
         for (const width of [390, 1365]) {
@@ -1427,6 +1428,7 @@ async function main() {
       const foreignBefore = await detail(west, foreign)
       const company = '架空訂正会社', siteCompany = '架空訂正サイト', later = '架空再調査会社'
       const changed = await navi.write('seller', { change: 'company', company, number })
+      assert.deepEqual(await detail(west, foreign), foreignBefore, 'correction reached the other account')
       const developerRead = await ok('developer/sites?ownerId=' + east._id + '&lookupId=' + seller._id, developer.token)
       const recorded = developerRead.detail.correction
       assert.equal(recorded.by, String(east._id))
@@ -1479,6 +1481,17 @@ async function main() {
       await pause(2 * passMs)
       assert.equal(await claim(), null, 'later ordinary delivery repeated the customer tax lookup')
       assert.equal((await detail(east, pendingOrder)).website.company, company)
+      const auctionOrders = []
+      for (const id of ['FirstCorrectedStore', 'SecondCorrectedStore']) {
+        auctionOrders.push(await create(east, auctionUrl(id), { merchant: 'InventedStoreId' }, auctionExtra('STORE')))
+      }
+      await awaitSeller(east, 'seller-id:InventedStoreId')
+      const auctionParty = (await detail(east, auctionOrders[0])).sellers[0]
+      const setPrivate = await navi.act(correctionAction, { recordId: auctionOrders[0].id, block: 'seller',
+        lookupKey: auctionParty.lookupKey, revision: auctionParty.revision, change: 'private' })
+      assert.equal(setPrivate.data.receipt?.state, 'done')
+      assert.equal((await detail(east, auctionOrders[1])).sellers[0].status, '個人の出品（お客様の訂正）',
+        'correction shared across different auctions of the same Seller ID')
     })
     await check(27, async () => {
       const host = 'sorting.example.invalid', links = ['a', 'b'].map(id => 'https://' + host + '/' + id)
@@ -1510,6 +1523,23 @@ async function main() {
       assert.equal((await row(String(forced._id))).state, 'ready', 'existing seller was researched twice')
       await navi.write('website', { change: 'undo' })
       assert.ok((await detail(east, rec)).sellers.every(s => s.company === legalName))
+      // A private correction can create a seller row on an own-goods site before
+      // it has ever needed a lookup. Removing it must leave future sorting usable.
+      const thirdAddress = 'https://' + host + '/c'
+      const third = await create(east, thirdAddress)
+      const editThird = async change => {
+        const party = (await detail(east, third)).sellers[0]
+        const result = await navi.act(correctionAction, { recordId: third.id, block: 'seller',
+          lookupKey: party.lookupKey, revision: party.revision, change })
+        assert.equal(result.data.receipt?.state, 'done')
+      }
+      await editThird('private')
+      await editThird('undo')
+      assert.equal((await detail(east, third)).sellers[0].company, legalName)
+      await orders.updateOne({ _id: new mongoose.Types.ObjectId(third.id) }, { $set: { updatedAt: new Date(0) } })
+      await navi.write('website', { change: 'kind', kind: '出店者が販売' })
+      await until('new sorting left a never-researched seller without a lookup',
+        async () => (await sellerRow(east, thirdAddress))?.state === 'queued')
     })
     await check(28, async () => {
       const host = 'receipt.example.invalid', rec = await create(east, urlOf('receipt'))
@@ -1522,6 +1552,7 @@ async function main() {
       const first = await perform()
       assert.equal(first.status, 200)
       const receipt = first.data.receipt
+      assert.deepEqual(receipt.requestedFields, ['company'], 'receipt names the requested correction field once')
       assert.equal(receipt.acceptedRevision, args.revision + 1)
       const after = await lookup(east, host)
       assert.deepEqual((await perform()).data.receipt, receipt)

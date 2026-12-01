@@ -20,7 +20,10 @@ const researchRevision = { type: 'integer', minimum: 0, description: 'Current re
 const fileTypeArg = { type: 'string', enum: ['off'], description: "Only 'off': import a recognised file kind's sheet with this mapping as an ordinary file (its total rows become records)." }
 const importArgs = { ...sheetArgs, mapping: { type: 'object' }, defaults: { type: 'object' }, extras: { type: 'array', maxItems: 30, items: { type: 'object' } }, fileType: fileTypeArg }
 function requestedFields(name: string, args: any) {
-  if (name === 'correct_intake_party') return [args.block, args.change, ...['company', 'number', 'kind'].filter(key => args[key] !== undefined)]
+  if (name === 'correct_intake_party') {
+    if (args.change === 'company' && args.number) return ['company', 'number']
+    return [args.change]
+  }
   if (name === 'set_intake_archived') return ['archived']
   if (name === 'confirm_intake_research') return ['supplierName', 'invoiceNumber']
   return [...Object.keys(args.values || {}), ...Object.keys(args.extra || {}).map(k => 'extra:' + k)]

@@ -56,12 +56,21 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
     }
   }
   if (sellers.size) {
-    const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } }).select('key newestOrderAt').lean()
-    const seen = new Map(existing.map(row => [row.key, +row.newestOrderAt]))
+    const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } })
+      .select('key newestOrderAt state shown.state correction.operationId').lean()
+    const seen = new Map(existing.map(row => [row.key, row]))
     for (const [key, item] of sellers) {
-      if ((seen.get(key) ?? -Infinity) >= +item.newest) continue
-      try { await queueIntakeLookup({ ownerId, type: 'seller', host: item.host, identity: item.identity,
-        merchant: item.merchant, merchantUrl: item.merchantUrl, newestOrderAt: item.newest }) }
+      const prior = seen.get(key)
+      try {
+        // A correction can create this row before the site's rule requires any
+        // seller lookup. Once withdrawn, the first automatic lookup is still due.
+        if (prior?.state === 'ready' && !prior.shown && !prior.correction) {
+          await IntakeLookup.updateOne({ ownerId, key, state: 'ready', shown: null, correction: null },
+            { $set: { state: 'queued', attempts: 0, repeat: false, queuedAt: new Date() }, $inc: { revision: 1 } })
+        }
+        if (!prior || +prior.newestOrderAt < +item.newest) await queueIntakeLookup({ ownerId, type: 'seller',
+          host: item.host, identity: item.identity, merchant: item.merchant, merchantUrl: item.merchantUrl, newestOrderAt: item.newest })
+      }
       catch (error: any) { failed = Math.min(failed, item.first); console.error('[Finance] intake seller row failed', error?.name || 'Error') }
     }
   }
@@ -309,6 +318,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
   const previous = { text: target.text, kind: row?.correction?.kind || row?.kind || '' }
   const stamp = { by: ownerId, day, at: now, operationId: operation.operationId, before: previous }
   const fields: Record<string, any> = {}
+  const link = 'address' in target ? target.address : record.values.merchantUrl
   if (change === 'kind') {
     fields.correction = { ...row?.correction, ...stamp, kind: args.kind }
   } else if (change === 'undo') {
@@ -334,6 +344,14 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     if (row?.taxJobNumber) Object.assign(fields, { state: row.taxResumeLookup ? 'queued' : 'ready', attempts: 0,
       lease: null, leaseUntil: null, agentId: null, taxJobNumber: null, taxResumeLookup: false })
   }
+  if (change === 'undo' && !website && !row?.shown && (fields.state || row?.state) === 'ready') {
+    const site = await IntakeLookup.findOne({ ownerId, key: intakeLookupKey(ownerId, 'website', websiteHost(link)) })
+      .select('kind correction.kind state shown.state').lean()
+    const automatic = sellerTarget(record, link, site)
+    if ('identity' in automatic || (automatic.kind === 'auction' && 'identity' in target && target.identity?.startsWith('seller-id:'))) {
+      Object.assign(fields, { state: 'queued', queuedAt: now, attempts: 0, repeat: false })
+    }
+  }
   if (change === 'business' || change === 'reread') {
     Object.assign(fields, { state: 'queued', queuedAt: now, repeat: true, attempts: 0, failure: '', workerFailedAt: null,
       retryStopped: false, lease: null, leaseUntil: null, agentId: null, taxJobNumber: null })
@@ -345,11 +363,11 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
       { $set: fields, $inc: { revision: 1 }, $push: { correctionOperations: marker } })
     if (!result.matchedCount) throw correctionConflict()
   } else {
-    const link = website ? record.values.merchantUrl : ('address' in target ? target.address : '')
     const host = websiteHost(link)
+    const identity = 'identity' in target ? target.identity : ''
     try {
       await IntakeLookup.create({ key, ownerId, type: args.block, host,
-        identity: 'identity' in target ? target.identity : '', merchantUrl: website ? 'https://' + host + '/' : link,
+        identity, merchantUrl: website ? 'https://' + host + '/' : identity?.startsWith('seller-id:') ? link : identity,
         merchant: website ? '' : record.values.merchant || '', newestOrderAt: record.updatedAt, queuedAt: now,
         state: website ? 'queued' : 'ready', ...fields, revision, correctionOperations: [marker] })
     } catch (error: any) { if (error.code === 11000) throw correctionConflict(); throw error }
