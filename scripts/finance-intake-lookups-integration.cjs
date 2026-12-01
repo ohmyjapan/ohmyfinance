@@ -8,6 +8,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const fsp = require('node:fs/promises')
 const net = require('node:net')
+const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { once } = require('node:events')
@@ -45,6 +46,21 @@ function shopFile(hosts) {
     hosts.map((host, i) => tr([i + 1, '주문완료', 'https://' + host + '/items/' + i, 'Invented item ' + i, 'Invented shop',
       'Synthetic-' + i, '2020-01-02', 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, '2020-01-03', 'test', '', ''])).join('') + '</table>')
 }
+const auctionUrl = id => 'https://auctions.yahoo.co.jp/jp/auction/' + id
+const auctionExtra = mark => ({ 'ファイルの種類': 'オークション送金リスト', '出品者区分': mark })
+function orderSheet(links) {
+  const xlsx = require('xlsx')
+  const book = xlsx.utils.book_new()
+  const sheet = xlsx.utils.aoa_to_sheet([['伝票番号', '一次決済日', '送金日', '商品金額', '商品url', '国内送料', '処理担当者'],
+    ['InventedSheet1', '2020-01-01', '2020-01-02', 1, links.join('\n'), 0, '']])
+  xlsx.utils.book_append_sheet(book, sheet, 'Orders')
+  return xlsx.write(book, { type: 'buffer', bookType: 'xlsx' })
+}
+function auctionHtml(auctionId, isStore) {
+  return '<script id="__NEXT_DATA__" type="application/json">' + JSON.stringify({ props: { pageProps: {
+    initialState: { item: { detail: { item: { auctionId, seller: { isStore, aucUserId: 'DemoStore' } } } } }
+  } } }) + '</script>'
+}
 async function until(message, read, timeout = 12000) {
   const end = Date.now() + timeout
   do {
@@ -78,7 +94,7 @@ function siteAnswer(job, { kind = '自社販売', basisPage = 'own', shopName = 
 
 async function main() {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'omf-lookup-'))
-  let mongo, server, closed
+  let mongo, server, closed, auctionServer
   const failed = []
   try {
     const binary = [process.env.OMF_MONGOD_BINARY, ...[root, path.dirname(root)].map(dir =>
@@ -93,8 +109,20 @@ async function main() {
     const port = listener.address().port
     await new Promise(resolve => listener.close(resolve))
     const origin = 'http://127.0.0.1:' + port
+    const requests = [], responses = new Map()
+    const auctionPause = 140
+    auctionServer = http.createServer((req, res) => {
+      const id = req.url.split('/').at(-1)
+      requests.push({ url: req.url, method: req.method, cookie: req.headers.cookie, agent: req.headers['user-agent'], at: Date.now() })
+      const reply = responses.get(id)
+      if (reply) reply(res, id)
+      else res.writeHead(404).end()
+    })
+    auctionServer.listen(0, '127.0.0.1')
+    await once(auctionServer, 'listening')
     const env = { ...process.env, MONGO_URI: uri, NUXT_MONGO_URI: uri, MONGODB_URI: uri,
-      OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_INTAKE_AUCTION_ORIGIN: origin, OMF_INTAKE_AUCTION_PAUSE_MS: '30',
+      OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_INTAKE_AUCTION_ORIGIN: 'http://127.0.0.1:' + auctionServer.address().port,
+      OMF_INTAKE_AUCTION_PAUSE_MS: String(auctionPause),
       JWT_SECRET: secret, NODE_ENV: 'production', OMF_DATA_DIR: directory, OMF_SYNC_SCHEDULE_MS: '0',
       HOST: '127.0.0.1', NITRO_HOST: '127.0.0.1', PORT: String(port), NITRO_PORT: String(port), BASE_URL: origin }
     for (const key of ['SLACK_BOT_TOKEN', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'OMF_GMAIL_CLIENT_ID', 'OMF_GMAIL_CLIENT_SECRET']) env[key] = ''
@@ -187,14 +215,14 @@ async function main() {
       return record
     }
     async function check(number, fn) {
-      if (process.env.OMF_LOOKUPS_CHECK && String(number) !== process.env.OMF_LOOKUPS_CHECK) return
+      if (process.env.OMF_LOOKUPS_CHECK && !process.env.OMF_LOOKUPS_CHECK.split(',').includes(String(number))) return
       try {
         await rows.deleteMany({})
         await evidence.deleteMany({})
         await accounts.deleteMany({})
         // Later groups get fresh accounts. Their timer can keep running across groups
         // without an earlier group's orders becoming eligible again.
-        if ((typeof number === 'number' && number >= 8 && number < 17) || number === 'real-worker') {
+        if ((typeof number === 'number' && number >= 8 && number !== 17) || number === 'real-worker') {
           east = await person('east-' + number)
           west = await person('west-' + number)
         } else { east = listed; west = second }
@@ -210,6 +238,7 @@ async function main() {
     let east, west
     const membership = user => ({ key: 'account:' + user._id, ownerId: user._id })
     const orders = col('financeintakerecords')
+    const pages = col('financeintakeauctionpages')
     const urlOf = label => 'https://' + label + '.example.invalid/one'
     const recordPath = id => 'finance-intake/records/' + id
     const create = (user, address, values = {}, extra = {}) => ok('finance-intake/records', user.token,
@@ -218,17 +247,21 @@ async function main() {
     const list = user => ok('finance-intake/records', user.token)
     const lookup = (user, host) => rows.findOne({ ownerId: user._id, type: 'website', host })
     const website = (user, host) => until('pass wrote no website row for ' + host, () => lookup(user, host))
-    async function importShop(user, hosts) {
-      const file = await fetch(origin + '/api/finance-intake/files?name=invented-shop.xls', { method: 'POST',
-        headers: { authorization: 'Bearer ' + user.token, 'content-type': 'application/vnd.ms-excel' }, body: shopFile(hosts) })
-      assert.equal(file.status, 200, 'upload invented shop list')
+    async function importFile(user, name, bytes, kind) {
+      const file = await fetch(origin + '/api/finance-intake/files?name=' + name, { method: 'POST',
+        headers: { authorization: 'Bearer ' + user.token, 'content-type': 'application/octet-stream' }, body: bytes })
+      assert.equal(file.status, 200, 'upload ' + kind)
       const upload = await file.json()
-      assert.equal(upload.fileType?.kind, 'proxy-shop-order-list')
+      assert.equal(upload.fileType?.kind, kind)
       const fileRoute = 'finance-intake/files/' + upload.document.id
       const sheet = await ok(fileRoute + '/sheet', user.token)
       return ok(fileRoute + '/import', user.token, { sheet: sheet.sheet, headerRow: 1, mapping: sheet.mapping,
         extras: sheet.extras, defaults: { service: 'Invented service', account: '', currency: 'JPY' } })
     }
+    const importShop = (user, hosts) => importFile(user, 'invented-shop.xls', shopFile(hosts), 'proxy-shop-order-list')
+    const importSheet = (user, links) => importFile(user, 'invented-sheet.xlsx', orderSheet(links), 'proxy-order-sheet')
+    const sellerRow = (user, identity) => rows.findOne({ ownerId: user._id, type: 'seller', identity })
+    const awaitSeller = (user, identity) => until('pass wrote no seller row for ' + identity, () => sellerRow(user, identity))
     async function finishWebsite(user, host, options) {
       const r = await website(user, host)
       const job = await mustClaim(String(r._id))
@@ -898,6 +931,227 @@ async function main() {
       } finally { await browser.close() }
     })
 
+    await check(18, async () => {
+      for (const [index, kind] of ['出店者が販売', '出店者と個人', ''].entries()) {
+        const host = 'market' + index + '.example.invalid'
+        const links = ['a', 'b'].map(id => 'https://' + host + '/' + id)
+        await importShop(east, [host, host])
+        await importSheet(east, links)
+        const site = await website(east, host)
+        // These orders can be months behind the overlap when the worker eventually finishes.
+        const old = new Date(Date.now() - 86400000)
+        await orders.updateMany({ ownerId: east._id, 'values.merchantUrl': { $regex: host } }, { $set: { updatedAt: old } })
+        assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', host }), 0)
+        const job = await mustClaim(String(site._id))
+        assert.equal((await post(job, siteAnswer(job, { kind }))).status, 200)
+        for (const address of [...links, 'https://' + host + '/items/0', 'https://' + host + '/items/1']) {
+          assert.equal((await awaitSeller(east, address)).merchantUrl, address)
+        }
+        assert.equal(await rows.countDocuments({ ownerId: east._id, host, type: 'seller' }), 4)
+        // Each iteration is a distinct file import even though the sheet uses the same order number.
+        await orders.deleteMany({ ownerId: east._id })
+      }
+      for (const [id, merchant, mark] of [['StoreA', 'Store', 'STORE'], ['StoreB', 'store', 'STORE'],
+        ['StoreC', 'Ｓｔｏｒｅ', 'STORE'], ['PrivateA', 'Person', '']]) {
+        await create(east, auctionUrl(id), { merchant }, auctionExtra(mark))
+      }
+      await awaitSeller(east, 'seller-id:Store')
+      await awaitSeller(east, 'seller-id:store')
+      await pause(passMs * 2)
+      assert.equal(await sellerRow(east, 'seller-id:Person'), null, 'unmarked auction sent to worker')
+      assert.equal(await rows.countDocuments({ ownerId: east._id, host: 'auctions.yahoo.co.jp', type: 'seller' }), 2)
+    })
+
+    await check(19, async () => {
+      const host = 'sellers.example.invalid'
+      const address = n => 'https://' + host + '/offer/' + n
+      const first = await create(east, address(0), { merchant: legalName })
+      await finishWebsite(east, host, { kind: '出店者が販売' })
+      const external = 'source.example.invalid', privatePath = '/detail?invented=hidden'
+      const cases = [
+        ['own', 'サイト運営会社と同じ登録番号です'], ['name', 'サイト運営会社と同じ会社名です'],
+        ['external', '販売ページとは別のサイト（' + external + '）の記載です'], ['ordinary', '登録番号の記載なし'],
+        ['context', '会社情報は見つかりませんでした'], ['個人', '個人の出品（販売ページの調査結果'],
+        ['特定できない', 'このページでは販売者を特定できません'], ['no-company', '会社情報は見つかりませんでした'],
+        ['no-page', '調査できませんでした（ページを読めませんでした）'], ['unknown-failure', '調査できませんでした']
+      ]
+      for (const [i, [mode, expected]] of cases.entries()) {
+        const rec = i ? await create(east, address(i), { merchant: legalName }) : first
+        const seller = await awaitSeller(east, address(i))
+        const job = await mustClaim(String(seller._id))
+        const company = ['ordinary', 'external'].includes(mode) ? '架空販売株式会社' : legalName
+        const invoice = mode === 'own' ? number : ''
+        const page = captured(mode === 'external' ? 'https://' + external + privatePath : address(i), [company, invoice, '販売の説明'].join(' '))
+        const sources = ['no-page', 'context'].includes(mode) ? job.sources : [...job.sources, page]
+        const report = blankReport()
+        if (['own', 'name', 'external', 'ordinary', 'context'].includes(mode)) {
+          report.supplier = { shopName: '', legalName: company, invoiceNumber: invoice,
+            citations: [{ sourceId: mode === 'context' ? job.sources[0].id : page.id, quote: mode === 'context' ? company : page.text }] }
+        } else if (['個人', '特定できない'].includes(mode)) {
+          report.findings.push({ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify(mode), reason: '掲載内容',
+            citations: [{ sourceId: page.id, quote: '販売の説明' }] })
+        }
+        const inventedFailure = 'Worker private invented message'
+        assert.equal((await post(job, mode === 'unknown-failure' ?
+          { failed: true, error: inventedFailure, diagnostic: { code: 'unknown-test', message: inventedFailure } } : { sources, report })).status, 200)
+        const block = (await detail(east, rec)).sellers[0]
+        assert.ok(block.text.includes(expected), mode + ' missing ' + expected)
+        if (mode === 'context') assert.ok(!block.company, 'company from job context shown')
+        if (mode === 'ordinary') assert.equal(block.company, company)
+        if (mode === 'own') assert.deepEqual([block.number, block.company, block.sources], [number, legalName, [address(i)]])
+        if (mode === 'external') {
+          assert.deepEqual(block.sources, [external], 'another site exposed its full address')
+          assert.ok(!JSON.stringify(block).includes(privatePath))
+        }
+        if (mode === 'unknown-failure') {
+          assert.equal(block.status, expected)
+          assert.ok(!JSON.stringify(block).includes(inventedFailure), 'worker failure prose exposed')
+        }
+      }
+      const otherOrder = await create(west, address(0))
+      await finishWebsite(west, host, { kind: '出店者が販売' })
+      await awaitSeller(west, address(0))
+      assert.equal((await detail(west, otherOrder)).sellers[0].status, '調査中', 'another account read the delivered seller')
+      assert.equal((await list(west)).records[0].sellers[0].status, '調査中', 'list read another account seller')
+    })
+
+    await check(20, async () => {
+      const add = (id, merchant = 'DemoSeller') => create(east, auctionUrl(id), { merchant }, auctionExtra('STORE'))
+      const first = await add('First')
+      await finishWebsite(east, 'auctions.yahoo.co.jp')
+      const r = await awaitSeller(east, 'seller-id:DemoSeller')
+      const id = String(r._id)
+      const revisions = []
+      for (const label of ['First', 'Second', 'Third']) {
+        if (label !== 'First') {
+          await add(label)
+          await until('newer order did not requeue failed seller', async () => (await row(id)).state === 'queued')
+        }
+        const job = await mustClaim(id)
+        assert.equal(job.context.merchantUrl, auctionUrl(label))
+        if (label !== 'First') assert.match((await detail(east, first)).sellers[0].text, /ページを読めませんでした/, 'previous display while rerunning')
+        const result = label === 'Third' ? siteAnswer(job, { kind: '事業者' }) : { sources: job.sources, report: blankReport() }
+        assert.equal((await post(job, result)).status, 200)
+        revisions.push((await row(id)).evidenceRevision)
+      }
+      const retained = await evidence.find({ lookupId: r._id }).sort({ revision: 1 }).toArray()
+      assert.deepEqual(retained.map(e => e.revision), revisions.slice(-2))
+      await add('Fourth')
+      const otherOrder = await add('NoCompany', 'OtherSeller')
+      const otherSeller = await awaitSeller(east, 'seller-id:OtherSeller')
+      const job = await mustClaim(String(otherSeller._id))
+      await post(job, { sources: [...job.sources, sourceFor(job)], report: blankReport() })
+      assert.match((await detail(east, otherOrder)).sellers[0].text, /会社情報は見つかりませんでした/)
+      await add('AnotherItem', 'OtherSeller')
+      await until('newest seller address did not move', async () => (await row(String(otherSeller._id))).merchantUrl === auctionUrl('AnotherItem'))
+      assert.equal((await row(id)).merchantUrl, auctionUrl('Fourth'))
+      assert.equal(await claim(), null, 'completed sellers must not be claimed for a new address')
+    })
+
+    await check(21, async () => {
+      const unit = await promisify(execFile)(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=lookups:21',
+        'scripts/finance-intake-sellers.test.mjs'], { cwd: root, env, windowsHide: true })
+        .catch(e => { throw Error((e.stdout.match(/not ok [^\r\n]+/) || [e.message])[0]) })
+      assert.match(unit.stdout, /# pass 2\b/)
+      assert.match(unit.stdout, /# fail 0\b/)
+    })
+
+    await check(22, async () => {
+      const ids = ['StoreOne', 'StoreTwo', 'PrivateOne', 'Gone', 'Moved']
+      const history = id => requests.filter(r => r.url === '/jp/auction/' + id)
+      let released = false
+      const waiting = []
+      const respond = (id, send) => responses.set(id, res => {
+        if (released) send(res)
+        else waiting.push(() => send(res))
+      })
+      for (const id of ids) respond(id, res => {
+        res.setHeader('set-cookie', 'fixture=unused')
+        if (id === 'Moved') res.writeHead(302, { location: '/redirect-target' }).end()
+        else res.writeHead(id === 'Gone' ? 404 : 200).end(auctionHtml(id, id !== 'PrivateOne'))
+      })
+      const count = () => pages.countDocuments({ ownerId: east._id })
+      const page = id => pages.findOne({ ownerId: east._id, auctionId: id })
+      const release = () => { released = true; for (const send of waiting.splice(0)) send() }
+      const waitRead = id => until('auction outcome missing for ' + id, async () => (await page(id))?.day)
+      try {
+        await importSheet(unlisted, ids.map(auctionUrl))
+        await pause(2 * passMs)
+        assert.equal(requests.length, 0, 'unlisted account made an auction request')
+        assert.equal((await importSheet(east, ids.map(auctionUrl))).batch.counts.new, 1)
+        await until('import wrote no auction page rows', async () => await count() === 5)
+        const record = (await list(east)).records[0]
+        const pending = await detail(east, record)
+        assert.deepEqual(pending.sellers.map(b => b.status), ids.map(() => 'オークションページを確認中'))
+        assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller' }), 0, 'auction queued before reading its page')
+        release()
+        for (const id of ids) await waitRead(id)
+        const seller = await awaitSeller(east, 'seller-id:DemoStore')
+        assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller' }), 1, 'unread auction queued for lookup')
+        const blocks = (await detail(east, record)).sellers
+        assert.deepEqual(blocks.slice(0, 2).map(b => b.status), ['調査中', '調査中'])
+        assert.match(blocks[2].text, /個人の出品（オークションページで確認・\d{4}-\d\d-\d\d）/)
+        assert.match(blocks[3].text, /ページがありません/)
+        assert.match(blocks[4].text, /ページを読めませんでした/)
+        assert.ok(!requests.some(r => r.url === '/redirect-target'), 'reader followed a redirect')
+        assert.deepEqual(requests.map(r => r.url).sort(), ids.map(id => '/jp/auction/' + id).sort())
+        assert.ok(requests.every(r => r.method === 'GET' && !r.cookie && r.agent === 'OhMyFinance supplier research'))
+        for (const [id, html] of [['NoFlag', '<p>ended</p>'], ['WrongId', auctionHtml('Different', true)]]) {
+          responses.set(id, res => res.end(html))
+          const rec = await create(east, auctionUrl(id))
+          await waitRead(id)
+          assert.match((await detail(east, rec)).sellers[0].text, /ページにストア表示がありません/, 'reader accepted missing flag or different auction ID')
+        }
+        await create(east, auctionUrl('ListOnly'), { merchant: 'DemoStore' }, auctionExtra('STORE'))
+        await until('store row did not share auction and file seller ID', async () => (await row(String(seller._id))).merchantUrl === auctionUrl('ListOnly'))
+        assert.equal(history('ListOnly').length, 0)
+        // Add four dated orders in one write; the newest succeeds, then Yahoo refuses.
+        const group = ['Oldest', 'Older', 'Refused', 'Newest']
+        const marks = new Map()
+        const stamp = Date.now() - 250
+        for (const id of group) responses.set(id, async res => {
+          marks.set(id, +(await accounts.findOne(membership(east))).markAt)
+          if (id === 'Refused' && history(id).length === 1) res.writeHead(403).end()
+          else res.end(auctionHtml(id, false))
+        })
+        const rawAuction = (id, i) => {
+          const rec = rawOrder(east, id, 'unused.example.invalid', new Date(stamp + i))
+          rec.values.merchantUrl = auctionUrl(id)
+          return rec
+        }
+        await orders.insertMany(group.map(rawAuction))
+        for (const id of group) await waitRead(id)
+        assert.deepEqual(requests.filter(r => group.includes(r.url.split('/').at(-1))).map(r => r.url.split('/').at(-1)), [...group].reverse())
+        assert.ok(marks.get('Older') > marks.get('Refused'), 'continued the same pass after 403')
+        assert.match((await detail(east, { id: String((await orders.findOne({ ownerId: east._id, key: 'Refused' }))._id) })).sellers[0].text, /次回の定期処理でもう一度読みます/)
+        assert.equal(history('Refused').length, 1)
+        await pages.updateMany({ ownerId: east._id, auctionId: { $in: ['Gone', 'Refused'] } }, { $set: { day: '2000-01-01' } })
+        await until('refused page never read on next JST day', async () => (await page('Refused')).state === 'private')
+        assert.equal(history('Gone').length, 1)
+        const repair = 'developer/sites/pages/reread'
+        assert.equal((await call(repair, east.token, { reason: 'no_flag' })).status, 403)
+        assert.equal((await ok(repair, developer.token, { ownerId: String(east._id), reason: 'no_flag' })).queued, 2)
+        await until('repair did not reread both chosen pages', () => history('NoFlag').length === 2 && history('WrongId').length === 2)
+        assert.deepEqual(['Gone', 'Moved', 'StoreOne', 'PrivateOne'].map(id => history(id).length), [1, 1, 1, 1])
+        // More paused requests than a whole interval. A new order appears while the step runs.
+        const backlog = Array.from({ length: 14 }, (_, i) => 'Backlog' + i)
+        let added = false, newOrderSeen = false
+        for (const id of backlog) responses.set(id, async res => {
+          if (!added) {
+            added = true
+            await create(east, urlOf('during-pages'))
+          } else if (await lookup(east, 'during-pages.example.invalid')) newOrderSeen = true
+          res.end(auctionHtml(id, false))
+        })
+        await orders.insertMany(backlog.map(rawAuction))
+        for (const id of backlog) await waitRead(id)
+        assert.ok(newOrderSeen, 'page backlog delayed all new orders')
+        const times = requests.filter(r => backlog.includes(r.url.split('/').at(-1))).map(r => r.at)
+        assert.ok(times.slice(1).every((at, i) => at - times[i] >= auctionPause - 2), 'auction pause was shortened')
+        assert.equal(await pages.countDocuments({ ownerId: unlisted._id }), 0)
+      } finally { release() }
+    })
+
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {
       for (const key of ['OMF_TEST_RESEARCH_CLI', 'OMF_TEST_CLAUDE_CONFIG_DIR', 'OMF_TEST_RESEARCH_PAGE']) {
         if (!process.env[key]) throw Error('NOT RUN, ' + key + ' is unset')
@@ -924,6 +1178,7 @@ async function main() {
     if (failed.length) process.exitCode = 1
   } finally {
     if (server && server.exitCode === null) { server.kill(); await closed }
+    if (auctionServer) { auctionServer.closeAllConnections(); await new Promise(resolve => auctionServer.close(resolve)) }
     await mongoose.disconnect()
     if (mongo) await mongo.stop()
     await fsp.rm(directory, { recursive: true, force: true, maxRetries: 5 })

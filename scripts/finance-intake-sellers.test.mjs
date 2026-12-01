@@ -12,6 +12,36 @@ const store = (name, mark = 'STORE') => record(name, { 'ファイルの種類': 
 const site = { state: 'ready', kind: '出店者が販売' }
 const day = '2020-01-02'
 
+test('lookups:21 canonical auction address and case-sensitive ID', async () => {
+  const { auctionId } = await rules()
+  for (const suffix of ['', '/', '?variant=2', '/?variant=2#detail', '#detail']) assert.equal(auctionId(auction + suffix), 'Test1')
+  for (const invalid of [auction.replace('https:', 'http:'), auction.replace('.jp/', '.jp:443/'),
+    auction.replace('.jp/', '.jp:8443/'), auction.replace('.jp/', '.jp.example.invalid/'),
+    auction + '-2', auction + '/detail', auction.replace('Test1', ''), auction.replace('/Test1', '/other/../Test1')]) {
+    assert.equal(auctionId(invalid), '', invalid)
+  }
+})
+
+test('lookups:21 read only the matched auction in the single NEXT_DATA script', async () => {
+  const { readAuctionPage } = await rules()
+  const wrap = data => '<script type="application/json" id="__NEXT_DATA__">' + data + '</script>'
+  const script = (seller, auctionId = 'Test1') => wrap(JSON.stringify({
+    props: { pageProps: { initialState: { item: { detail: { item: { auctionId, seller } } } } } }
+  }))
+  const seller = { isStore: true, aucUserId: 'DemoShop' }
+  assert.deepEqual(readAuctionPage('Test1', script(seller)), { state: 'store', sellerId: 'DemoShop' })
+  assert.deepEqual(readAuctionPage('Test1', script({ isStore: false })), { state: 'private' })
+  const unreadable = { state: 'unreadable', reason: 'no_flag' }
+  assert.deepEqual(readAuctionPage('Test1', script({ ...seller, isStore: 'true' })), unreadable, 'text-flag')
+  assert.deepEqual(readAuctionPage('Test1', '<p>"isStore":true</p>' + script({ ...seller, isStore: false })),
+    { state: 'private' }, 'flag-elsewhere')
+  for (const html of ['', script(seller) + script(seller), wrap('bad json'), script(seller, 'test1'),
+    script({ isStore: true }), script({ aucUserId: 'Demo', isBestStore: true, isCertifiedStore: true, isStoreYpaymentUser: true }),
+    wrap(JSON.stringify({ seller })), '<script data-id="__NEXT_DATA__">' + script(seller).split('>')[1] + '></script>']) {
+    assert.deepEqual(readAuctionPage('Test1', html), unreadable)
+  }
+})
+
 test('lookups:15 website and the five address starts', async () => {
   const { websiteHost, sellerTarget } = await rules()
   assert.equal(websiteHost('https://SHOP.Example.Invalid/another?q=yes#part'), 'shop.example.invalid')
