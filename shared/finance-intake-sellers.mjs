@@ -52,7 +52,7 @@ export function sellerTarget(order, address, website) {
   return { kind: 'item', identity: url.origin + url.pathname + url.search }
 }
 
-const workerFailures = ['interpreter_failed', 'delivery_failed', 'timed_out', 'worker_lost']
+export const workerFailures = ['interpreter_failed', 'delivery_failed', 'timed_out', 'worker_lost']
 export const retryableWorkerFailure = code => workerFailures.includes(code)
 const validationFailures = ['result_refused', 'evidence_invalid', 'output_invalid', 'search_review_failed',
   'purpose_invalid', 'purpose_customer_conflict', 'search_scope_invalid', 'question_repeated']

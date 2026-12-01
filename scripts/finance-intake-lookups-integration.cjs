@@ -566,7 +566,16 @@ async function main() {
       const yesterday = new Date(jstStart - 1)
       const fail = async (id, code) => {
         const j = await mustClaim(id)
-        assert.equal((await post(j, { failed: true, diagnostic: { code } })).status, 200)
+        if (code === 'worker_lost') {
+          const expireLease = () => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) }, { $set: { leaseUntil: yesterday } })
+          await expireLease()
+          await mustClaim(id)
+          await expireLease()
+          assert.equal(await claim(), null)
+          assert.equal((await row(id)).failure, code)
+        } else {
+          assert.equal((await post(j, { failed: true, diagnostic: { code } })).status, 200)
+        }
       }
       const age = id => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) }, { $set: { finishedAt: yesterday } })
       const readyAgain = id => until('next JST day did not requeue ' + id, async () => (await row(id)).state === 'queued')

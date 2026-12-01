@@ -4,7 +4,7 @@ import { IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, initializeInta
 import { digest } from '../../shared/amex.mjs'
 import { emptyValues } from '../../shared/finance-draft.mjs'
 import { validateReport, validateSources } from '../../shared/finance-research.mjs'
-import { sortLookupResult } from '../../shared/finance-intake-sellers.mjs'
+import { retryableWorkerFailure, sortLookupResult } from '../../shared/finance-intake-sellers.mjs'
 
 const LEASE_MS = 10 * 60 * 1000
 const publicResearch = 'まずサイトの特定商取引法に基づく表記や会社概要を開いてください。会社名や番号が分からなければ店舗名・サイト名・会社名でウェブ検索し、見つけたページをページリーダーで開いてください。会社名と登録番号（Tと13桁）は取得した公開ページの原文だけを引用し、supplier に入れてください。番号があれば https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=<13桁の数字> をページリーダーで開いてください。'
@@ -36,7 +36,7 @@ export async function queueIntakeLookup(input: LookupInput) {
   try {
     row = await IntakeLookup.findOneAndUpdate({ key }, { $setOnInsert: {
       ownerId, type, host, identity, newestOrderAt, merchantUrl, merchant,
-      state: 'queued', events: [{ at: created, stage: 'queued' }], createdAt: created, updatedAt: created
+      state: 'queued', queuedAt: created, events: [{ at: created, stage: 'queued' }], createdAt: created, updatedAt: created
     } }, { new: true, upsert: true, timestamps: false }).select('_id newestOrderAt').lean()
   } catch (error: any) {
     if (error.code !== 11000) throw error
@@ -64,6 +64,14 @@ function jobFor(row: any, day: string) {
   return { context, instruction, firstSource }
 }
 
+// A delivered report remains evidence that the worker ran, even if that other
+// row is queued or fails later. A subsequent outage ends only this row's retries.
+async function workerFailureFields(row: any, at: Date) {
+  const previous = row.workerFailedAt || (retryableWorkerFailure(row.failure) && row.finishedAt)
+  const delivered = previous && await IntakeLookup.exists({ _id: { $ne: row._id }, lastDeliveredAt: { $gt: previous, $lte: at } })
+  return { workerFailedAt: at, retryStopped: !!delivered }
+}
+
 export async function claimIntakeLookup(agent: any) {
   await initializeIntakeLookups()
   const operator = await IntakeLookupAccount.exists({ key: 'worker', ownerId: agent.ownerId })
@@ -71,9 +79,14 @@ export async function claimIntakeLookup(agent: any) {
   const listed = await IntakeLookupAccount.distinct('ownerId', { key: /^account:/ })
   const scope = { ownerId: { $in: listed } }
   const now = new Date()
-  await IntakeLookup.updateMany({ ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } },
-    { $set: { state: 'failed', failure: 'worker_lost', shown: { state: 'failed', failure: 'worker_lost' }, kind: '', finishedAt: now }, $unset: release,
+  const expiredFilter = { ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } }
+  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt').lean()
+  for (const row of lost) {
+    const retry = await workerFailureFields(row, now)
+    await IntakeLookup.updateOne({ ...expiredFilter, _id: row._id, lease: row.lease },
+      { $set: { state: 'failed', failure: 'worker_lost', shown: { state: 'failed', failure: 'worker_lost' }, kind: '', finishedAt: now, ...retry }, $unset: release,
       $inc: { revision: 1 }, $push: { events: { at: now, stage: 'expired' } } })
+  }
   const lease = randomUUID()
   const row: any = await IntakeLookup.findOneAndUpdate({ ...scope, $or: [
     { state: 'queued' }, { state: 'working', leaseUntil: { $lte: now }, attempts: { $lt: 2 } }
@@ -154,6 +167,8 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     catch (error: any) { refused = true; failure = error.message === 'non_public_source' ? error.message : 'result_refused' }
   }
   const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt: new Date() }
+  if (retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
+  else Object.assign(fields, { workerFailedAt: null, retryStopped: false })
   if (failure) {
     fields.shown = { state: 'failed', failure }
     fields.kind = ''
@@ -167,6 +182,7 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
   if (result) {
     fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
     fields.evidenceRevision = row.revision
+    fields.lastDeliveredAt = fields.finishedAt
   }
   const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: release, $inc: { revision: 1 } })
   if (!update.matchedCount) throw expired()

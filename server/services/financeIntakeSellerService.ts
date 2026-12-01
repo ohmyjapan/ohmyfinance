@@ -2,7 +2,7 @@ import { ensureConnection } from '../config/database'
 import { IntakeRecord, initializeIntake } from '../models/FinanceIntake'
 import { IntakeLookup, IntakeLookupAccount, initializeIntakeLookups } from '../models/FinanceIntakeLookup'
 import { intakeLookupKey, queueIntakeLookup } from './financeIntakeLookupService'
-import { orderAddresses, sellerBlock, websiteBlock, websiteHost } from '../../shared/finance-intake-sellers.mjs'
+import { orderAddresses, sellerBlock, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
@@ -61,6 +61,15 @@ async function scanAccount(account: any, started: Date) {
 let lastPassAt: Date | null = null
 export const intakeSellerLastPass = () => lastPassAt
 
+const startOfJstDay = (date: Date) => new Date(Math.floor((+date + 9 * 3600000) / 86400000) * 86400000 - 9 * 3600000)
+
+async function retryWorkerFailures(ownerIds: any[], now: Date) {
+  await IntakeLookup.updateMany({
+    ownerId: { $in: ownerIds }, state: 'failed', failure: { $in: workerFailures },
+    retryStopped: { $ne: true }, finishedAt: { $lt: startOfJstDay(now) }
+  }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: { revision: 1 } })
+}
+
 export async function runIntakeSellerPass() {
   await ensureConnection()
   await initializeIntakeLookups()
@@ -72,6 +81,8 @@ export async function runIntakeSellerPass() {
       try { await scanAccount(account, started) }
       catch (error: any) { console.error('[Finance] intake order scan failed', error?.name || 'Error') }
     }
+    try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
+    catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
   }
   lastPassAt = started
 }

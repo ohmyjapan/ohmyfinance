@@ -26,11 +26,13 @@ const lookup = new Schema({
   instruction: String, context: mixed, firstSource: mixed,
   events: { type: [mixed], default: [] },
   failure: { type: String, default: '' },
-  report: mixed, finishedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
+  report: mixed, finishedAt: Date, queuedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
+  workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean,
   // A new run can be working while orders still display the last published result.
   shown: mixed, kind: String
 }, { timestamps: true, minimize: false })
 lookup.index({ ownerId: 1, state: 1, repeat: 1, type: -1, newestOrderAt: -1 })
+lookup.index({ lastDeliveredAt: -1 }, { sparse: true })
 
 // Two alternating slots keep page text out of order-list reads. A revision identifies
 // the claim that supplied a slot, even if two workers finish around a lease expiry.
