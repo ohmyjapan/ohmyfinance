@@ -1371,6 +1371,154 @@ async function main() {
       }
     })
 
+    const correctionAction = 'correct_intake_party'
+    async function customerConversation(user, record) {
+      const agent = await pair(user, '33882')
+      await ok('finance-chat/worker/heartbeat', agent.token, {})
+      const workspace = 'finance-chat/workspace'
+      const view = await ok(workspace, user.token)
+      await ok(workspace, user.token, { requestId: crypto.randomUUID(), chatRevision: view.conversation?.revision || 0,
+        text: 'この受付の購入サイトと販売者を指示どおり訂正してください。', context: { page: 'intake', recordId: record.id } })
+      const { job } = await ok('finance-chat/worker/workspace-claim', agent.token, {})
+      assert.ok(job.tools.some(t => t.name === correctionAction), 'Navi has no correction action')
+      let nextSlot = 1
+      const act = (name, args, slot = nextSlot++) => call('finance-chat/worker/workspace/' + job.id + '/actions',
+        agent.token, { lease: job.lease, name, args, slot })
+      const input = async (block, changes, index = 0) => {
+        const read = await act('get_intake_record', {})
+        assert.equal(read.status, 200)
+        const party = block === 'website' ? read.data.result.website : read.data.result.sellers[index]
+        assert.ok(Number.isInteger(party.revision) && party.lookupKey, 'fresh correction target and revision')
+        return { block, lookupKey: party.lookupKey, revision: party.revision, ...changes }
+      }
+      const write = async (block, changes, index) => {
+        const result = await act(correctionAction, await input(block, changes, index))
+        assert.equal(result.status, 200, 'correction ' + changes.change + ' HTTP ' + result.status)
+        assert.equal(result.data.receipt.state, 'done', 'durable correction receipt')
+        assert.equal(result.data.receipt.nativeResourceIds.recordId, record.id)
+        return result.data.receipt
+      }
+      return { job, act, input, write }
+    }
+    await check(26, async () => {
+      const host = 'corrections.example.invalid', address = 'https://' + host + '/items/0'
+      const rec = await create(east, address, { purchaseDate: '2024-01-15' })
+      const navi = await customerConversation(east, rec)
+      await finishWebsite(east, host, { kind: '出店者が販売', invoice: '' })
+      const seller = await awaitSeller(east, address)
+      const running = await mustClaim(String(seller._id))
+      const foreign = await create(west, address)
+      await finishWebsite(west, host, { kind: '出店者が販売', invoice: '' })
+      const otherSeller = await awaitSeller(west, address)
+      const otherJob = await mustClaim(String(otherSeller._id))
+      assert.equal((await post(otherJob, siteAnswer(otherJob, { kind: '事業者', invoice: '' }))).status, 200)
+      const foreignBefore = await detail(west, foreign)
+      const company = '架空訂正会社', siteCompany = '架空訂正サイト', later = '架空再調査会社'
+      const changed = await navi.write('seller', { change: 'company', company, number })
+      const developerRead = await ok('developer/sites?ownerId=' + east._id + '&lookupId=' + seller._id, developer.token)
+      const recorded = developerRead.detail.correction
+      assert.equal(recorded.by, String(east._id))
+      assert.equal(recorded.operationId, changed.operationId)
+      assert.match(recorded.day, /^\d{4}-\d\d-\d\d$/)
+      assert.match(recorded.before.text, /調査中/)
+      assert.equal((await post(running, siteAnswer(running, { kind: '事業者', company: later, invoice: '' }))).status, 200)
+      assert.equal((await detail(east, rec)).sellers[0].company, company, 'later lookup replaced seller correction')
+      await until('customer number did not queue a page-only lookup', async () => (await row(String(seller._id))).taxJobNumber === number)
+      const tax = await mustClaim(String(seller._id))
+      assert.equal(tax.context.merchantUrl, taxUrl(number))
+      assert.ok(!JSON.stringify(tax).includes(company))
+      assert.equal((await post(tax, { sources: [...tax.sources, taxCapture()], report: blankReport() })).status, 200)
+      await navi.write('website', { change: 'company', company: siteCompany })
+      await importShop(east, [host])
+      const both = (await list(east)).records
+      assert.equal(both.length, 2)
+      for (const order of both) {
+        assert.equal(order.website.company, siteCompany)
+        assert.equal(order.sellers[0].company, company)
+        assert.match(order.sellers[0].text, /お客様の訂正（\d{4}-\d{2}-\d{2}）/)
+        assert.match(order.sellers[0].text, new RegExp('登録名は「' + legalName + '」'))
+      }
+      assert.deepEqual(await detail(west, foreign), foreignBefore, 'correction reached the other account')
+      await navi.write('seller', { change: 'private' })
+      assert.equal((await detail(east, rec)).sellers[0].status, '個人の出品（お客様の訂正）')
+      await navi.write('seller', { change: 'undo' })
+      assert.equal((await detail(east, rec)).sellers[0].company, later)
+      await navi.write('website', { change: 'undo' })
+      await navi.write('website', { change: 'reread' })
+      const reread = await mustClaim(String((await lookup(east, host))._id))
+      assert.equal((await detail(east, rec)).website.company, legalName, 'keeps previous result while rereading')
+      assert.equal((await post(reread, siteAnswer(reread, { kind: '出店者が販売', company: later, invoice: '' }))).status, 200)
+      assert.equal((await detail(east, rec)).website.company, later)
+    })
+    await check(27, async () => {
+      const host = 'sorting.example.invalid', links = ['a', 'b'].map(id => 'https://' + host + '/' + id)
+      await importSheet(east, links)
+      const [rec] = (await list(east)).records
+      const navi = await customerConversation(east, rec)
+      await finishWebsite(east, host, { kind: '自社販売', invoice: '' })
+      await orders.updateOne({ _id: new mongoose.Types.ObjectId(rec.id) }, { $set: { updatedAt: new Date(0) } })
+      const count = () => rows.countDocuments({ ownerId: east._id, type: 'seller' })
+      assert.equal(await count(), 0)
+      await navi.write('seller', { change: 'business' }, 1)
+      const forced = await awaitSeller(east, links[1])
+      assert.equal((await detail(east, rec)).sellers[1].status, '調査中')
+      const job = await mustClaim(String(forced._id))
+      const company = '架空の販売会社'
+      assert.equal((await post(job, siteAnswer(job, { company, kind: '事業者', invoice: '' }))).status, 200)
+      assert.deepEqual((await detail(east, rec)).sellers.map(s => s.company), [legalName, company])
+      await navi.write('seller', { change: 'undo' }, 1)
+      await navi.write('website', { change: 'kind', kind: '出店者が販売' })
+      await awaitSeller(east, links[0])
+      assert.equal(await count(), 2, 'old multi-link order sorted on next pass')
+      assert.equal((await detail(east, rec)).sellers[1].company, company)
+      await navi.write('website', { change: 'kind', kind: '個人が出品' })
+      assert.ok((await detail(east, rec)).sellers.every(s => s.status.includes('個人の出品')))
+      await navi.write('website', { change: 'kind', kind: '自社販売' })
+      assert.ok((await detail(east, rec)).sellers.every(s => s.company === legalName))
+      await navi.write('website', { change: 'kind', kind: '出店者が販売' })
+      assert.equal((await detail(east, rec)).sellers[1].company, company)
+      assert.equal((await row(String(forced._id))).state, 'ready', 'existing seller was researched twice')
+      await navi.write('website', { change: 'undo' })
+      assert.ok((await detail(east, rec)).sellers.every(s => s.company === legalName))
+    })
+    await check(28, async () => {
+      const host = 'receipt.example.invalid', rec = await create(east, urlOf('receipt'))
+      const navi = await customerConversation(east, rec)
+      assert.equal(navi.job.tools.filter(t => t.name.includes('intake')).length, 15)
+      await finishWebsite(east, host, { invoice: '' })
+      const foreign = await create(west, urlOf('receipt'))
+      const args = await navi.input('website', { change: 'company', company: '架空の控え会社' })
+      const perform = () => navi.act(correctionAction, args, 95)
+      const first = await perform()
+      assert.equal(first.status, 200)
+      const receipt = first.data.receipt
+      assert.equal(receipt.acceptedRevision, args.revision + 1)
+      const after = await lookup(east, host)
+      assert.deepEqual((await perform()).data.receipt, receipt)
+      assert.deepEqual(await lookup(east, host), after, 'action done twice for one marker')
+      assert.equal((await navi.act(correctionAction, args)).status, 409, 'new instruction with stale revision')
+      await navi.write('website', { change: 'undo' })
+      await col('financeactionoperations').updateOne({ operationId: receipt.operationId }, { $set: {
+        state: 'claimed', lease: 'lost-acknowledgement', leaseUntil: new Date(0) }, $unset: { receipt: '', completedAt: '' } })
+      const beforeRecovery = await lookup(east, host)
+      const recovered = (await perform()).data.receipt
+      assert.equal(recovered.state, 'done', 'recover earlier marker after undo')
+      assert.deepEqual(recovered.nativeResourceIds, receipt.nativeResourceIds)
+      assert.equal(recovered.acceptedRevision, receipt.acceptedRevision)
+      assert.deepEqual(await lookup(east, host), beforeRecovery, 'recovery repeated a correction')
+      assert.equal((await navi.act(correctionAction, { ...args, recordId: foreign.id })).status, 404)
+      await accounts.deleteOne(membership(east))
+      const refused = await navi.act(correctionAction, { ...args, revision: beforeRecovery.revision })
+      assert.equal(refused.status, 403, 'unlisted account cannot correct')
+      assert.deepEqual(await lookup(east, host), beforeRecovery)
+      await ok('finance-chat/worker/heartbeat', worker.token, {})
+      const offline = await call('finance-chat/workspace', west.token, { requestId: crypto.randomUUID(), chatRevision: 0,
+        text: 'この会社を訂正してください。', context: { page: 'intake', recordId: foreign.id } })
+      assert.equal(offline.status, 409)
+      assert.match(JSON.stringify(offline.data), /AIに接続できません/)
+      assert.equal((await ok('finance-chat/worker/workspace-claim', worker.token, {})).job, null)
+    })
+
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {
       for (const key of ['OMF_TEST_RESEARCH_CLI', 'OMF_TEST_CLAUDE_CONFIG_DIR', 'OMF_TEST_RESEARCH_PAGE']) {
         if (!process.env[key]) throw Error('NOT RUN, ' + key + ' is unset')
