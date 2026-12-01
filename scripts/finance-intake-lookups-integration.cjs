@@ -661,7 +661,7 @@ async function main() {
     })
 
     await check(15, async () => {
-      const unit = await promisify(execFile)(process.execPath, ['--test', 'scripts/finance-intake-sellers.test.mjs'],
+      const unit = await promisify(execFile)(process.execPath, ['--test', '--test-reporter=tap', 'scripts/finance-intake-sellers.test.mjs'],
         { cwd: root, env, windowsHide: true }).catch(error => {
           throw Error('seller rules unit failed: ' + (error.stdout.match(/(?:ERR_MODULE_NOT_FOUND|not ok [^\r\n]+)/) || [error.message])[0])
         })

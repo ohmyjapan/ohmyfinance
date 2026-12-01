@@ -4,6 +4,7 @@ import { IntakeLookup, IntakeLookupAccount, IntakeLookupEvidence, initializeInta
 import { digest } from '../../shared/amex.mjs'
 import { emptyValues } from '../../shared/finance-draft.mjs'
 import { validateReport, validateSources } from '../../shared/finance-research.mjs'
+import { sortLookupResult } from '../../shared/finance-intake-sellers.mjs'
 
 const LEASE_MS = 10 * 60 * 1000
 const publicResearch = 'まずサイトの特定商取引法に基づく表記や会社概要を開いてください。会社名や番号が分からなければ店舗名・サイト名・会社名でウェブ検索し、見つけたページをページリーダーで開いてください。会社名と登録番号（Tと13桁）は取得した公開ページの原文だけを引用し、supplier に入れてください。番号があれば https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=<13桁の数字> をページリーダーで開いてください。'
@@ -71,7 +72,7 @@ export async function claimIntakeLookup(agent: any) {
   const scope = { ownerId: { $in: listed } }
   const now = new Date()
   await IntakeLookup.updateMany({ ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } },
-    { $set: { state: 'failed', failure: 'worker_lost', finishedAt: now }, $unset: release,
+    { $set: { state: 'failed', failure: 'worker_lost', shown: { state: 'failed', failure: 'worker_lost' }, kind: '', finishedAt: now }, $unset: release,
       $inc: { revision: 1 }, $push: { events: { at: now, stage: 'expired' } } })
   const lease = randomUUID()
   const row: any = await IntakeLookup.findOneAndUpdate({ ...scope, $or: [
@@ -153,6 +154,16 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     catch (error: any) { refused = true; failure = error.message === 'non_public_source' ? error.message : 'result_refused' }
   }
   const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt: new Date() }
+  if (failure) {
+    fields.shown = { state: 'failed', failure }
+    fields.kind = ''
+  } else if (result) {
+    const website: any = row.type === 'seller' ? await IntakeLookup.findOne({
+      key: intakeLookupKey(row.ownerId, 'website', row.host)
+    }).select('shown correction').lean() : null
+    Object.assign(fields, sortLookupResult({ type: row.type, host: row.host, report: result.report, sources: result.sources,
+      day: row.context.source.purchaseDate, website: website?.correction?.company ? website.correction : website?.shown }))
+  }
   if (result) {
     fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
     fields.evidenceRevision = row.revision

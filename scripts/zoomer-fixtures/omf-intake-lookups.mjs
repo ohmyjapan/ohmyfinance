@@ -1,14 +1,16 @@
 // Run through the hub: node scripts/zoomer-verify.mjs --run-fixture omf-intake-lookups.mjs --cwd <worktree>
 // On a copy of the built app: numbered HTTP checks against an owned MongoDB, followed by
-// five compiled defects. The real-worker leg runs once in the control. When its variables
-// are missing the fixture reports that separately and still tests every compiled defect.
+// compiled defects and the two identity defects in the pure unit suite. The real-worker
+// leg runs once in the control. A missing CLI login still allows the mutation checks.
 import { execFile } from 'node:child_process'
-import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const script = 'scripts/finance-intake-lookups-integration.cjs'
+const unitScript = 'scripts/finance-intake-sellers.test.mjs'
+const ruleModule = 'shared/finance-intake-sellers.mjs'
 export const timeoutMs = 3600000
 const defects = [
   { name: 'any worker claims', check: 1, anchor: /!operator \|\| agent\.researchEnabled !== true/g, replacement: 'agent.researchEnabled !== true' },
@@ -28,18 +30,54 @@ async function builtModules(directory) {
   return files
 }
 
-async function integration(app, mutant) {
+async function integration(app, check) {
   const env = { ...process.env, MONGO_URI: '', MONGODB_URI: '', NUXT_MONGO_URI: '', OMF_LOOKUPS_APP_ROOT: app }
-  if (mutant) env.OMF_LOOKUPS_MUTANT = '1'
-  else delete env.OMF_LOOKUPS_MUTANT
+  if (check) {
+    env.OMF_LOOKUPS_MUTANT = '1'
+    env.OMF_LOOKUPS_CHECK = String(check)
+  } else {
+    delete env.OMF_LOOKUPS_MUTANT
+    delete env.OMF_LOOKUPS_CHECK
+  }
   return new Promise(resolve => execFile(process.execPath, [script], {
     cwd: root, env, windowsHide: true, timeout: 1200000, maxBuffer: 8 * 1024 * 1024
   }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
 }
 
+// These two rules run under node --test against the pure module, as on the app.
+// Give the test its own modules beside the packaged app before introducing a defect.
+async function identityDefects(app) {
+  await mkdir(path.join(app, 'scripts'), { recursive: true })
+  await mkdir(path.join(app, 'shared'), { recursive: true })
+  for (const relative of [unitScript, ruleModule, 'shared/finance-intake-filetypes.mjs', 'shared/finance-intake.mjs', 'shared/finance-draft.mjs']) {
+    await cp(path.join(root, relative), path.join(app, relative))
+  }
+  const unit = () => new Promise(resolve => execFile(process.execPath, ['--test', '--test-reporter=tap', unitScript], {
+    cwd: app, windowsHide: true, timeout: 60000
+  }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
+  const control = await unit()
+  if (control.code !== 0 || !/# pass [1-9]/.test(control.text) || !/# skipped 0/.test(control.text)) throw Error('seller unit control failed: ' + control.text.slice(-1600))
+  const notes = ['seller unit control: ' + control.text.match(/# pass \d+/)[0]]
+  const file = path.join(app, ruleModule)
+  const original = await readFile(file, 'utf8')
+  for (const [name, anchor, replacement] of [
+    ['seller-id-case', "'seller-id:' + id", "'seller-id:' + id.toLowerCase()"],
+    ['shop-item-address', 'identity: url.origin + url.pathname + url.search', 'identity: order.values.merchant']
+  ]) {
+    if (original.split(anchor).length !== 2) throw Error(name + ': unit anchor must occur once')
+    try {
+      await writeFile(file, original.replace(anchor, replacement))
+      const result = await unit()
+      if (result.code !== 1 || !result.text.includes(name)) throw Error(name + ': unit defect did not flip its assertion')
+      notes.push('lookups:15 red on ' + name)
+    } finally { await writeFile(file, original) }
+  }
+  return notes
+}
+
 export default {
   name: 'omf-intake-lookups',
-  covers: [script, 'scripts/manage-lookups.ts', 'server/api/finance-research/[...path].ts',
+  covers: [script, unitScript, ruleModule, 'scripts/manage-lookups.ts', 'server/api/finance-research/[...path].ts',
     'server/models/FinanceIntakeLookup.ts', 'server/services/financeIntakeLookupService.ts', 'docs/intake.md'],
   async run() {
     const app = await mkdtemp(path.join(root, '.zoomer-intake-lookups-'))
@@ -49,6 +87,7 @@ export default {
     try {
       const output = path.join(app, '.output')
       await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })
+      notes.push(...await identityDefects(app))
       const control = await integration(app, false)
       const lines = control.text.split(/\r?\n/)
       notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
@@ -68,7 +107,7 @@ export default {
         if (hits !== 1) { notes.push(defect.name + ': anchor matches ' + hits); pass = false; continue }
         try {
           await writeFile(target, original.replace(defect.anchor, defect.replacement))
-          const run = await integration(app, true)
+          const run = await integration(app, defect.check)
           const failure = run.text.split(/\r?\n/).find(l => l.startsWith('FAIL lookups:' + defect.check + ' '))
           const flipped = run.code === 1 && !!failure
           if (!flipped) pass = false
