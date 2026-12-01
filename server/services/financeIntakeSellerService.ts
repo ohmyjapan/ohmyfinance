@@ -114,6 +114,12 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{24}$/i.test(value)
 const missingLookup = () => createError({ statusCode: 404, statusMessage: 'Listed account or lookup not found' })
 
+function listedScope(ownerId: unknown, ids: string[]) {
+  if (ownerId === undefined) return { ownerId: { $in: ids } }
+  if (!validId(ownerId) || !ids.includes(ownerId)) throw missingLookup()
+  return { ownerId }
+}
+
 export async function recordSiteRequest(actorId: string, method: string, path: string, ownerId: unknown, reason: unknown) {
   await ensureConnection()
   await IntakeLookupRequest.create({ actorId, method, path, at: new Date(),
@@ -153,9 +159,7 @@ async function accountStats(account: any, today: Date) {
 
 export async function developerSites(query: Record<string, unknown>) {
   const memberships = await IntakeLookupAccount.find({ key: /^account:/ }).sort({ key: 1 }).lean()
-  const ids = memberships.map(m => String(m.ownerId))
-  if (query.ownerId !== undefined && (!validId(query.ownerId) || !ids.includes(query.ownerId))) throw missingLookup()
-  const scope = { ownerId: query.ownerId || { $in: ids } }
+  const scope = listedScope(query.ownerId, memberships.map(m => String(m.ownerId)))
   if (query.lookupId !== undefined) {
     if (!validId(query.lookupId)) throw missingLookup()
     const row: any = await IntakeLookup.findOne({ ...scope, _id: query.lookupId })
@@ -187,10 +191,11 @@ export async function developerSites(query: Record<string, unknown>) {
 }
 
 export async function repairSiteLookups(ownerId: unknown, reason: unknown) {
-  if (!validId(ownerId) || !await IntakeLookupAccount.exists({ key: 'account:' + ownerId, ownerId })) throw missingLookup()
   if (typeof reason !== 'string' || !reason) throw createError({ statusCode: 400, statusMessage: 'Choose one failure reason' })
-  const updated = await IntakeLookup.updateMany({ ownerId, state: 'failed', failure: reason },
-    { $set: { state: 'queued', repeat: true, attempts: 0, workerFailedAt: null, retryStopped: false, failure: '', queuedAt: new Date() },
+  const ids = await IntakeLookupAccount.distinct('ownerId', { key: /^account:/ })
+  const scope = listedScope(ownerId, ids.map(String))
+  const updated = await IntakeLookup.updateMany({ ...scope, state: 'failed', failure: reason },
+    { $set: { state: 'queued', repeat: true, attempts: 0, workerFailedAt: null, failure: '', queuedAt: new Date() },
       $inc: { revision: 1 } })
   return { queued: updated.modifiedCount }
 }

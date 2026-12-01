@@ -88,7 +88,7 @@ Their sessions keep working; their password, 2FA, PIN, trusted devices, session 
 
 The third section on the developer page reads scheduled website and seller lookups for listed accounts. It uses the same developer sign-in and two-factor check as the rest of the page. It shows the last pass, the designated worker's connection and intake support, and each account's order checkpoint, waiting and finished lookups, and failures by reason.
 
-`GET /api/developer/sites` returns 20 lookup rows per page. Select an account with `ownerId` and a page with `page`. Opening a row requests `lookupId` and returns its report, quotes and captured sources. A repair posts one account and one stored failure reason to `/api/developer/sites/retry`. Matching failed rows return to the worker's repeat queue.
+`GET /api/developer/sites` returns 20 lookup rows per page. Select an account with `ownerId` and a page with `page`. Opening a row requests `lookupId` and returns its report, quotes and captured sources. A repair posts one stored failure reason to `/api/developer/sites/retry`. With an `ownerId` it repairs that listed account. With the reason alone it repairs matching failed rows across the listed accounts. The repair buttons beside an account send its ID.
 
 Signed-in site requests record the actor, method, path, account if supplied, repair reason and time in `financeintakelookuprequests` before the read or repair. Inside an entry the existing entry log records the refusal. The entry can read its customer's `GET /api/finance-intake/records/:id/seller`.
 
