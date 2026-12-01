@@ -17,7 +17,8 @@ fact.index({ owner: 1, account: 1, job: 1 }, { unique: true })
 const notice = new Schema({
   _id: String, owner: { type: oid, required: true }, generation: String, account: String, kind: String,
   at: Number, event: String, root: String, lanes: mixed, status: String, ts: String, retryAt: Date,
-  claimedAt: Date, ackAt: Date, ackActor: String, ackTs: String, error: String,
+  claimedAt: Date, claimId: String, deliveryBot: String, deliveryBotId: String, deliveryThread: String, emptySince: Date,
+  ackAt: Date, ackActor: String, ackTs: String, error: String,
 }, { timestamps: true })
 notice.index({ owner: 1, generation: 1, account: 1, at: -1 })
 notice.index({ owner: 1, generation: 1, status: 1, retryAt: 1 })

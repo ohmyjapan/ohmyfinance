@@ -65,7 +65,8 @@ test('paired owners, durable timeline, acknowledgement, delivery uncertainty and
     if (method === 'auth.test') return revoked ? Response.json({ok:false,error:'token_revoked'}) : json({team_id:cfg.team,user_id:'UBOT'})
     if (method === 'conversations.info') return json({channel:{id:args.channel,is_channel:true,is_private:args.channel==='GOTHER',is_member:true}})
     if (method === 'conversations.history' || method === 'conversations.replies')
-      return json({messages:hideMessages ? [] : sent.filter(m=>m.channel===args.channel && (args.ts ? m.thread_ts===args.ts : !m.thread_ts))})
+      return json({messages:hideMessages ? [] : sent.filter(m=>m.channel===args.channel && (args.ts ? (m.ts===args.ts || m.thread_ts===args.ts) : !m.thread_ts)),
+        has_more:false,response_metadata:{next_cursor:''},is_limited:hideMessages})
     assert.equal(method,'chat.postMessage')
     if (rateLimit) {rateLimit=false;return new Response('',{status:429,headers:{'retry-after':'600'}})}
     const ts='1800000000.'+String(++stamp).padStart(6,'0')

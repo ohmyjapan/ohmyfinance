@@ -1,11 +1,14 @@
 import { randomBytes, createHash } from 'node:crypto'
 import { createError } from 'h3'
 import { HealthNotice, HealthSubscription, HealthTracking } from '../models/FinanceHealthAlert'
+import { HealthAck } from '../models/FinanceHealthAck'
 import { eventKey } from './healthAlertTimeline'
 import { healthSlackConfig, HealthSlack, SlackFailure, type SlackConfig } from './healthSlackTransport'
 
 const hash = (code: string) => createHash('sha256').update(code).digest('hex')
 const channelId = /^[CG][A-Z0-9]+$/
+const retrying = ['pending','delayed','reconnect']
+const awaitingReceipt = ['sending','uncertain',...retrying]
 const pendingFields = { pendingHash:1, pendingUntil:1, pendingTeam:1, pendingUser:1, pendingChannel:1, pendingChannelName:1 }
 export async function subscriptionStatus(owner: string) {
   const config = healthSlackConfig()
@@ -28,7 +31,8 @@ export async function subscriptionStatus(owner: string) {
 }
 export async function changeSubscription(owner:string, action:string, shareNames = false, destination?: { channel:string; user:string }, verifier?:HealthSlack) {
   if (action === 'disable') {
-    await HealthSubscription.updateOne({owner},{$set:{enabled:false},$unset:{...pendingFields, generation:1, issue:1, channel:1, channelName:1, recipient:1, lease:1, leaseUntil:1}})
+    const old=await HealthSubscription.findOneAndUpdate({owner},{$set:{enabled:false},$unset:{...pendingFields, generation:1, issue:1, channel:1, channelName:1, recipient:1, lease:1, leaseUntil:1}})
+    if (old?.generation) await HealthAck.deleteMany({owner,generation:old.generation})
     return subscriptionStatus(owner)
   }
   const config = healthSlackConfig()
@@ -57,6 +61,7 @@ export async function changeSubscription(owner:string, action:string, shareNames
     {$unset:[...Object.keys(pendingFields),'issue','lastSent','lastSweep','lease','leaseUntil']},
   ])
   if (!sub) throw createError({statusCode:409,statusMessage:'Pairing confirmation has expired or is incomplete'})
+  if (sub.generation) await HealthAck.deleteMany({owner,generation:sub.generation})
   return subscriptionStatus(owner)
 }
 
@@ -79,21 +84,66 @@ export async function handleSlackEvent(payload:any, config: SlackConfig) {
   const e = payload?.event
   if (payload.team_id !== config.team || payload.api_app_id !== config.app || e?.type !== 'message' ||
       !(e.channel_type === 'im' ? /^D[A-Z0-9]+$/.test(e.channel || '') : ['channel','group'].includes(e.channel_type) && channelId.test(e.channel || '')) ||
-      !/^[UW][A-Z0-9]+$/.test(e.user || '') ||
-      !/^\d{10,}\.\d{6}$/.test(e.ts || '') || e.subtype || e.bot_id || typeof e.text !== 'string') return
-  if (e.text.trim() !== '確認済み' || !e.thread_ts) return
+      !/^\d{10,}\.\d{6}$/.test(e.ts || '')) return
+  if (e.bot_id) {
+    if (!e.subtype || e.subtype==='bot_message') await acceptBotReceipt(e,config)
+    return
+  }
+  if (!/^[UW][A-Z0-9]+$/.test(e.user || '') || (e.subtype && e.subtype!=='thread_broadcast') ||
+      typeof e.text!=='string' || e.text.trim()!=='確認済み' || !/^\d{10,}\.\d{6}$/.test(e.thread_ts || '') || e.thread_ts===e.ts) return
   const subs = HealthSubscription.find({enabled:true,team:config.team,recipient:e.user,channel:e.channel}).lean().cursor()
   for await (const sub of subs as any) {
     const scope = {owner:sub.owner,generation:sub.generation}
-    const notice:any = await HealthNotice.findOne({...scope,status:'sent',ts:e.thread_ts,event:{$in:['yellow','red']}}).lean()
-    if (!notice) continue
-    if (!await HealthTracking.exists({...scope,account:notice.account,kind:notice.kind,root:notice._id})) continue
-    // The first accepted reply atomically identifies the acknowledgement, even across a crash
-    // before its receipt is enqueued. Retried Slack events repair that gap idempotently.
-    const ack:any = await HealthNotice.findOneAndUpdate({_id:notice._id,...scope,$or:[{ackTs:{$exists:false}},{ackTs:e.ts}]},
-      {$set:{ackTs:e.ts,ackActor:e.user,ackAt:new Date(Number(e.ts)*1000)}},{new:true}).lean()
-    if (ack) await queueAcknowledgement(ack)
-    return
+    const active=await HealthTracking.distinct('root',scope)
+    const roots=await HealthNotice.distinct('_id',{...scope,_id:{$in:active},event:{$in:['yellow','red']},
+      $or:[{status:'sent',ts:e.thread_ts},{status:{$in:['sending','uncertain']}},
+        {status:{$in:retrying},deliveryBot:{$type:'string',$ne:''}}]})
+    if (!roots.length) continue
+    const key=eventKey(String(sub.owner),sub.generation,e.channel,e.thread_ts)
+    await HealthAck.updateOne({_id:key},{$setOnInsert:{...scope,thread:e.thread_ts,reply:e.ts,actor:e.user,roots}},{upsert:true})
+    const match:any=await HealthNotice.findOne({...scope,_id:{$in:roots},ts:e.thread_ts,status:'sent'}).select('_id').lean()
+    if (match) await settleHealthAck(sub,match._id,e.thread_ts)
+  }
+}
+
+// A signed message from the verified bot is independent evidence of a Slack post,
+// even when the Web API response was lost or channel thread history is unavailable.
+async function acceptBotReceipt(e:any,config:SlackConfig) {
+  if (!Array.isArray(e.blocks) || (e.app_id && e.app_id!==config.app) || (e.bot_profile?.app_id && e.bot_profile.app_id!==config.app)) return
+  const marker=e.blocks.find((b:any)=>b?.type==='section' && /^omf-health-[a-f0-9]{64}$/.test(b.block_id))?.block_id
+  if (!marker || !/^B[A-Z0-9]+$/.test(e.bot_id)) return
+  const filter={_id:marker.slice('omf-health-'.length),status:{$in:awaitingReceipt},
+    deliveryThread:e.thread_ts && e.thread_ts!==e.ts ? e.thread_ts : '',
+    ...(e.user ? {deliveryBot:e.user,$or:[{deliveryBotId:e.bot_id},{deliveryBotId:{$in:[null,'']}}]} : {deliveryBotId:e.bot_id})}
+  const notice:any=await HealthNotice.findOne(filter).select('owner generation root event').lean()
+  if (!notice) return
+  const binding={owner:notice.owner,generation:notice.generation,enabled:true,team:config.team,channel:e.channel}
+  const sub:any=await HealthSubscription.findOne(binding).lean()
+  if (!sub) return
+  const receipt=await HealthNotice.updateOne({...filter,owner:sub.owner,generation:sub.generation},{$set:{status:'sent',ts:e.ts},$unset:{error:1,retryAt:1,emptySince:1}})
+  if (!receipt.modifiedCount) return
+  await HealthSubscription.updateOne(binding,{$max:{lastSent:new Date(Number(e.ts)*1000)}})
+  if (notice.root===notice._id) await settleHealthAck(sub,notice._id,e.ts)
+}
+
+export async function settleHealthAck(sub:any,root:string,thread:string) {
+  const scope={owner:sub.owner,generation:sub.generation}
+  const reply:any=await HealthAck.findOne({...scope,thread,roots:root,actor:sub.recipient}).lean()
+  if (!reply) return
+  const accepted:any=await HealthNotice.findOneAndUpdate({...scope,_id:root,root,ts:thread,status:'sent',event:{$in:['red','yellow']},
+    $or:[{ackTs:{$exists:false}},{ackTs:reply.reply}]},
+    {$set:{ackTs:reply.reply,ackActor:reply.actor,ackAt:new Date(Number(reply.reply)*1000)}},{new:true}).lean()
+  if (accepted) await queueAcknowledgement(accepted)
+  await HealthAck.deleteOne({_id:reply._id})
+}
+
+export async function flushHealthAcks(sub:any) {
+  const scope={owner:sub.owner,generation:sub.generation}
+  for await (const reply of HealthAck.find(scope).lean().cursor() as any) {
+    const notices:any[]=await HealthNotice.find({...scope,_id:{$in:reply.roots}}).select('status ts').lean()
+    const matched=notices.find(n=>n.status==='sent' && n.ts===reply.thread)
+    if (matched) await settleHealthAck(sub,matched._id,reply.thread)
+    else if (!notices.some(n=>awaitingReceipt.includes(n.status))) await HealthAck.deleteOne({_id:reply._id})
   }
 }
 export async function queueAcknowledgement(n:any) {

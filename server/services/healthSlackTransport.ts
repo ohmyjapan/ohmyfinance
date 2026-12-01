@@ -22,6 +22,17 @@ export function signedSlackRequest(body: string, stamp: string, signature: strin
 export class SlackFailure extends Error {
   constructor(public kind: 'delayed' | 'reconnect' | 'uncertain', public seconds = 60) { super(kind) }
 }
+const accessErrors = new Set(['invalid_auth','account_inactive','token_revoked','token_expired','not_authed','missing_scope',
+  'channel_not_found','not_in_channel','is_archived','no_permission','access_denied','not_allowed_token_type'])
+const refusedPosts = new Set(['posting_to_channel_denied','ekm_access_denied','rate_limited','ratelimited','message_limit_exceeded',
+  'invalid_arguments','invalid_blocks','invalid_blocks_format','no_text','msg_blocks_too_long','thread_not_found','cannot_reply_to_message'])
+const slackTs = /^\d{10,}\.\d{6}$/
+
+// Notice IDs are already SHA-256 digests. Reuse their first 122 bits as a stable
+// UUID for every post attempt, in addition to the block marker used by older notices.
+export function slackPostId(id: string) {
+  return [id.slice(0,8),id.slice(8,12),'8'+id.slice(13,16),((parseInt(id[16],16)&3)|8).toString(16)+id.slice(17,20),id.slice(20,32)].join('-')
+}
 export class HealthSlack {
   private limitedUntil = new Map<string,number>()
   constructor(readonly config: SlackConfig, private request: typeof fetch = fetch, private clock = Date.now) {}
@@ -37,10 +48,13 @@ export class HealthSlack {
       this.limitedUntil.set(method,this.clock()+seconds*1000)
       throw new SlackFailure('delayed',seconds)
     }
-    if (!response.ok) throw new SlackFailure('uncertain')
+    if (response.status >= 500) throw new SlackFailure('uncertain')
     const result = await response.json() as any
-    if (!result.ok) {
-      if (['invalid_auth','account_inactive','token_revoked','missing_scope','channel_not_found','not_in_channel','is_archived','invalid_arguments'].includes(result.error)) throw new SlackFailure('reconnect')
+    if (!response.ok || result?.ok !== true) {
+      if (result?.ok === false && accessErrors.has(result.error)) throw new SlackFailure('reconnect')
+      if (result?.ok === false && method === 'chat.postMessage' &&
+          (refusedPosts.has(result.error) || /^restricted_action(?:_|$)/.test(result.error))) throw new SlackFailure('delayed')
+      // Slack documents that internal_error and fatal_error may follow partial success.
       throw new SlackFailure('uncertain')
     }
     return result
@@ -50,7 +64,8 @@ export class HealthSlack {
     const info = await this.call('conversations.info', {channel}, true)
     const target = info.channel
     if (auth.team_id !== this.config.team || !auth.user_id || target?.id !== channel) throw new SlackFailure('reconnect')
-    const verified = {bot:auth.user_id as string,name:typeof target.name === 'string' ? target.name : undefined}
+    const verified = {bot:auth.user_id as string,botId:typeof auth.bot_id === 'string' ? auth.bot_id : undefined,
+      name:typeof target.name === 'string' ? target.name : undefined}
     if (channel.startsWith('D')) {
       if (!target.is_im || target.user !== user) throw new SlackFailure('reconnect')
     } else {
@@ -68,16 +83,35 @@ export class HealthSlack {
     }
     return verified
   }
-  async reconcile(channel: string, bot: string, id: string, rootTs: string, after: Date) {
+  async reconcile(channel: string, bot: string, id: string, rootTs: string, after: Date, botId?: string) {
     let cursor = ''
+    const cursors = new Set<string>()
+    const replies = new Set<string>()
+    let parentSeen = false, replyCount = 0, limited = false
     do {
       const result = await this.call(rootTs ? 'conversations.replies' : 'conversations.history', {
-        channel, oldest:String(Math.max(0,+after/1000-60)), limit:'100', ...(rootTs ? {ts:rootTs} : {}), ...(cursor ? {cursor} : {}),
+        channel, limit:'100', ...(rootTs ? {ts:rootTs} : {oldest:String(Math.max(0,+after/1000-60))}), ...(cursor ? {cursor} : {}),
       },true)
-      const found = result.messages?.find((m:any) => m.user === bot && m.blocks?.some((b:any) => b.block_id === 'omf-health-'+id))
-      if (found) return found.ts as string
-      cursor = result.response_metadata?.next_cursor || ''
+      if (!Array.isArray(result.messages)) throw new SlackFailure('uncertain')
+      for (const m of result.messages) {
+        if (!slackTs.test(m?.ts)) throw new SlackFailure('uncertain')
+        if (rootTs && m.ts === rootTs) {
+          parentSeen = true
+          replyCount = Math.max(replyCount,m.reply_count ?? 0)
+        } else if (rootTs && m.thread_ts === rootTs) replies.add(m.ts)
+        else if (rootTs) throw new SlackFailure('uncertain')
+        const sameThread = rootTs ? m.thread_ts === rootTs && m.ts !== rootTs : !m.thread_ts || m.thread_ts === m.ts
+        if (sameThread && (m.client_msg_id === slackPostId(id) || m.blocks?.some((b:any) => b.block_id === 'omf-health-'+id))) {
+          if (m.user === bot || (!m.user && botId && m.bot_id === botId)) return m.ts as string
+          if (!m.user && !botId) throw new SlackFailure('uncertain')
+        }
+      }
+      limited ||= !!result.is_limited
+      cursor = result.response_metadata?.next_cursor ?? ''
+      if (typeof cursor !== 'string' || (result.has_more && !cursor) || cursors.has(cursor)) throw new SlackFailure('uncertain')
+      cursors.add(cursor)
     } while (cursor)
+    if (limited || (rootTs && (!parentSeen || replies.size < replyCount))) throw new SlackFailure('uncertain')
     return null
   }
 }
