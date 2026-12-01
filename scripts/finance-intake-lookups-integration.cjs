@@ -33,6 +33,49 @@ function companyReport(source) {
     citations: [{ sourceId: source.id, quote: legalName }] } }
 }
 
+const passMs = 1000
+const number = 'T1234567800001'
+const secretSummary = 'Developer-only invented observation'
+const shopHeaders = ['번호(NO)', '현재상태(現在ステタス)', '사이트(サイト)', '물품정보(商品情報)', '스토어(ストア)', '주문번호(注文番号)',
+  '결제일(決済日)', '상품가(商品価)', '수량(数量)', '국내송료(国内送料)', '국내송금료(国内送金料)', '소비세(消費税)', '추가금(追加金)',
+  '차감금(差し引き金)', '포인트(point)', '지불액(支払金)', '현지주문총액', '주문일(注文日)', '주문자(注文者)', '결제방식(決済方法)', '송료지불(送料支払)']
+function shopFile(hosts) {
+  const tr = cells => '<tr>' + cells.map(v => '<td>' + v + '</td>').join('') + '</tr>'
+  return Buffer.from('\ufeff<table>' + tr(['구매 주문 리스트']) + '</table><table>' + tr(shopHeaders) +
+    hosts.map((host, i) => tr([i + 1, '주문완료', 'https://' + host + '/items/' + i, 'Invented item ' + i, 'Invented shop',
+      'Synthetic-' + i, '2020-01-02', 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, '2020-01-03', 'test', '', ''])).join('') + '</table>')
+}
+async function until(message, read, timeout = 12000) {
+  const end = Date.now() + timeout
+  do {
+    const result = await read()
+    if (result) return result
+    await pause(75)
+  } while (Date.now() < end)
+  assert.fail(message)
+}
+function captured(url, text, id = 's1') {
+  return { id, kind: 'web', title: 'Invented page', url, text, hash: hash(text), capturedAt: new Date().toISOString() }
+}
+function siteAnswer(job, { kind = '自社販売', basisPage = 'own', shopName = '架空商店', pageName = '架空商店',
+  company = legalName, invoice = number } = {}) {
+  const page = captured(job.context.merchantUrl + 'company', [pageName, company, invoice, '直営の店です。'].join(' '))
+  const pages = [...job.sources, page]
+  const report = { ...blankReport(), summary: secretSummary, supplier: { shopName, legalName: company, invoiceNumber: invoice,
+    citations: [{ sourceId: page.id, quote: page.text }] } }
+  if (kind) {
+    let source = page, quote = '直営の店です。'
+    if (basisPage === 'context') { source = job.sources[0]; quote = '特定商取引法' }
+    if (basisPage === 'elsewhere') {
+      source = captured('https://elsewhere.example.invalid/', quote, 's2')
+      pages.push(source)
+    }
+    report.findings.push({ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify(kind),
+      reason: '掲載されている説明', citations: [{ sourceId: source.id, quote }] })
+  }
+  return { sources: pages, report }
+}
+
 async function main() {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'omf-lookup-'))
   let mongo, server, closed
@@ -51,6 +94,7 @@ async function main() {
     await new Promise(resolve => listener.close(resolve))
     const origin = 'http://127.0.0.1:' + port
     const env = { ...process.env, MONGO_URI: uri, NUXT_MONGO_URI: uri, MONGODB_URI: uri,
+      OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_INTAKE_AUCTION_ORIGIN: origin, OMF_INTAKE_AUCTION_PAUSE_MS: '30',
       JWT_SECRET: secret, NODE_ENV: 'production', OMF_DATA_DIR: directory, OMF_SYNC_SCHEDULE_MS: '0',
       HOST: '127.0.0.1', NITRO_HOST: '127.0.0.1', PORT: String(port), NITRO_PORT: String(port), BASE_URL: origin }
     for (const key of ['SLACK_BOT_TOKEN', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'OMF_GMAIL_CLIENT_ID', 'OMF_GMAIL_CLIENT_SECRET']) env[key] = ''
@@ -69,6 +113,10 @@ async function main() {
     const col = name => mongoose.connection.db.collection(name)
     const rows = col('financeintakelookups'), accounts = col('financeintakelookupaccounts')
     const evidence = col('financeintakelookupevidence')
+    await pause(2 * passMs)
+    const initialCollections = await mongoose.connection.db.listCollections({ name: /^financeintake(lookup|auction)/ }).toArray()
+    const initialCounts = {}
+    for (const { name } of initialCollections) initialCounts[name] = await col(name).countDocuments()
     const cli = path.join(__dirname, 'manage-lookups.ts')
     const manage = (...args) => promisify(execFile)(process.execPath, ['--import', 'tsx', cli, ...args],
       { cwd: root, env, windowsHide: true, timeout: 120000 })
@@ -81,8 +129,8 @@ async function main() {
     await col('platformdevelopers').insertOne({ userId: developer._id, addedAt: new Date() })
     const owner = await person('lookup-worker'), listed = await person('listed-east')
     const second = await person('listed-west'), unlisted = await person('ordinary')
-    const call = async (route, token, body) => {
-      const r = await fetch(origin + '/api/' + route, { method: body === undefined ? 'GET' : 'POST',
+    const call = async (route, token, body, method = body === undefined ? 'GET' : 'POST') => {
+      const r = await fetch(origin + '/api/' + route, { method,
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
         body: JSON.stringify(body), signal: AbortSignal.timeout(30000) })
       return { status: r.status, data: await r.json() }
@@ -139,11 +187,18 @@ async function main() {
       return record
     }
     async function check(number, fn) {
+      if (process.env.OMF_LOOKUPS_CHECK && String(number) !== process.env.OMF_LOOKUPS_CHECK) return
       try {
         await rows.deleteMany({})
         await evidence.deleteMany({})
         await accounts.deleteMany({})
-        await accounts.insertMany([operator, ...memberships].map(doc => ({ ...doc })))
+        // Later groups get fresh accounts. Their timer can keep running across groups
+        // without an earlier group's orders becoming eligible again.
+        if ((typeof number === 'number' && number >= 8 && number < 17) || number === 'real-worker') {
+          east = await person('east-' + number)
+          west = await person('west-' + number)
+        } else { east = listed; west = second }
+        if (number !== 9) await accounts.insertMany([operator, membership(east), membership(west)].map(doc => ({ ...doc })))
         await fn()
         console.log('PASS lookups:' + number)
       } catch (error) {
@@ -151,6 +206,37 @@ async function main() {
         console.log('FAIL lookups:' + number + ' ' + error.message.split('\n')[0])
       }
     }
+
+    let east, west
+    const membership = user => ({ key: 'account:' + user._id, ownerId: user._id })
+    const orders = col('financeintakerecords')
+    const urlOf = label => 'https://' + label + '.example.invalid/one'
+    const recordPath = id => 'finance-intake/records/' + id
+    const create = (user, address, values = {}, extra = {}) => ok('finance-intake/records', user.token,
+      { values: { description: 'Invented order', merchantUrl: address, ...values }, extra })
+    const detail = (user, record) => ok(recordPath(record.id) + '/seller', user.token)
+    const list = user => ok('finance-intake/records', user.token)
+    const lookup = (user, host) => rows.findOne({ ownerId: user._id, type: 'website', host })
+    const website = (user, host) => until('pass wrote no website row for ' + host, () => lookup(user, host))
+    async function importShop(user, hosts) {
+      const file = await fetch(origin + '/api/finance-intake/files?name=invented-shop.xls', { method: 'POST',
+        headers: { authorization: 'Bearer ' + user.token, 'content-type': 'application/vnd.ms-excel' }, body: shopFile(hosts) })
+      assert.equal(file.status, 200, 'upload invented shop list')
+      const upload = await file.json()
+      assert.equal(upload.fileType?.kind, 'proxy-shop-order-list')
+      const fileRoute = 'finance-intake/files/' + upload.document.id
+      const sheet = await ok(fileRoute + '/sheet', user.token)
+      return ok(fileRoute + '/import', user.token, { sheet: sheet.sheet, headerRow: 1, mapping: sheet.mapping,
+        extras: sheet.extras, defaults: { service: 'Invented service', account: '', currency: 'JPY' } })
+    }
+    async function finishWebsite(user, host, options) {
+      const r = await website(user, host)
+      const job = await mustClaim(String(r._id))
+      assert.equal((await post(job, siteAnswer(job, options))).status, 200, 'deliver website result')
+    }
+    const rawOrder = (user, key, host, stamp) => ({ _id: freshId(), ownerId: user._id, key,
+      values: { merchantUrl: 'https://' + host + '/' + key }, history: [], extra: {}, archived: false,
+      revision: 1, createdAt: stamp, updatedAt: stamp })
 
     await check(1, async () => {
       const newest = await queue('recent', 'website', new Date(2000))
@@ -317,13 +403,373 @@ async function main() {
       await assert.rejects(manage('accounts', 'add', 'missing@example.invalid', '--apply'), /No user/i)
       assert.equal(await accounts.countDocuments(), 1)
     })
+    await check(8, async () => {
+      const hosts = ['alpha.example.invalid', 'alpha.example.invalid', 'beta.example.invalid']
+      assert.equal((await importShop(east, hosts)).batch.counts.new, hosts.length)
+      assert.equal((await importShop(east, hosts)).batch.counts.unchanged, hosts.length)
+      await importShop(unlisted, hosts)
+      const a = await website(east, hosts[0])
+      await website(east, hosts[2])
+      assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'website' }), 2)
+      // Resolve the first account completely before listing the same host in the second.
+      for (let i = 0; i < 2; i++) {
+        const job = await claim()
+        assert.ok(job)
+        assert.equal((await post(job, siteAnswer(job))).status, 200)
+      }
+      await importShop(west, hosts)
+      const b = await website(west, hosts[0])
+      await website(west, hosts[2])
+      assert.notEqual(String(a._id), String(b._id))
+      assert.equal(b.state, 'queued')
+      const record = (await list(west)).records[0]
+      const blocks = await detail(west, record)
+      assert.match(JSON.stringify(blocks), /運営会社を調査中/)
+      assert.doesNotMatch(JSON.stringify([blocks, record]), new RegExp(legalName + '|' + secretSummary))
+      const ownRecord = (await list(east)).records[0]
+      assert.match(JSON.stringify(await detail(east, ownRecord)), new RegExp(legalName))
+      assert.equal(await rows.countDocuments({ ownerId: unlisted._id }), 0)
+      const ordinary = (await list(unlisted)).records[0]
+      assert.equal(ordinary.website, undefined)
+      assert.equal(ordinary.sellers, undefined)
+      assert.equal((await detail(unlisted, ordinary)).website ?? null, null)
+      await accounts.deleteOne({ key: membership(west).key })
+      assert.equal((await list(west)).records[0].website, undefined)
+      assert.equal(await claim(), null)
+    })
+
+    await check(9, async () => {
+      assert.ok(Object.values(initialCounts).every(n => n === 0), 'before the first account was listed, a pass stored a document')
+      await pause(2 * passMs)
+      for (const c of [rows, accounts, evidence]) assert.equal(await c.countDocuments(), 0, 'no listed account: ' + c.collectionName)
+      const db = mongoose.connection.db
+      await db.command({ profile: 2, filter: { $or: [{ 'command.find': orders.collectionName }, { 'command.collection': orders.collectionName }] } })
+      try {
+        const stamp = new Date(Date.now() - 3600000)
+        const backlog = Array.from({ length: 1200 }, (_, i) => rawOrder(east, 'backlog-' + i, 'batch-' + i + '.example.invalid',
+          new Date(+stamp + (i < 600 ? 0 : i))))
+        await orders.insertMany(backlog)
+        await accounts.insertMany([operator, membership(east)])
+        await website(east, 'batch-0.example.invalid')
+        await until('all 1200 orders, including the 600 with one stamp', async () =>
+          await rows.countDocuments({ ownerId: east._id }) === 1200, 90000)
+        const profile = col('system.profile')
+        const scanned = await profile.find({ 'command.find': orders.collectionName, 'command.filter.ownerId': east._id,
+          'command.sort.updatedAt': 1 }).sort({ ts: 1 }).toArray()
+        const cumulative = []
+        for (const q of scanned) {
+          const count = (q.nreturned || 0) + (q.cursorid ? (await profile.find({ 'command.getMore': q.cursorid }).toArray())
+            .reduce((n, more) => n + more.nreturned, 0) : 0)
+          if (count) cumulative.push(count)
+          assert.match(q.planSummary, /IXSCAN.*ownerId: 1, updatedAt: 1/, 'actual pass uses account and stamp index')
+          assert.equal(q.command.projection?.history, undefined)
+          assert.ok(Object.keys(q.command.projection || {}).some(k => k.includes('merchantUrl')), 'narrow order projection')
+        }
+        assert.deepEqual(cumulative.slice(0, 3), [500, 500, 200], 'backfill advances in three passes')
+        const rec = await create(east, urlOf('typed'))
+        const typed = await website(east, 'typed.example.invalid')
+        await ok(recordPath(rec.id), east.token, { revision: rec.revision, values: { merchantUrl: urlOf('edited') } }, 'PATCH')
+        await website(east, 'edited.example.invalid')
+        const watermark = () => accounts.findOne({ key: membership(east).key })
+        const before = await until('account pass has a mark', async () => (await watermark()).markAt)
+        const late = rawOrder(east, 'landed-late', 'late.example.invalid', new Date(+before - 90000))
+        await orders.insertOne(late)
+        await website(east, 'late.example.invalid')
+        const newer = await create(east, urlOf('typed'))
+        await until('later order advances row', async () => +(await lookup(east, 'typed.example.invalid')).newestOrderAt === +new Date(newer.updatedAt))
+        const unchanged = await lookup(east, 'typed.example.invalid')
+        assert.ok(+unchanged.newestOrderAt > +typed.newestOrderAt)
+        await pause(2 * passMs)
+        assert.deepEqual(await lookup(east, unchanged.host), unchanged, 'idle pass preserves row byte for byte')
+
+        // Delay a single upsert with a MongoDB collection validator while an ordinary
+        // import lands. Other hosts must progress during the failure, before the repair.
+        const badHost = 'unwritable.example.invalid'
+        await db.command({ collMod: rows.collectionName, validator: { host: { $ne: badHost } } })
+        try {
+          const bad = await create(east, 'https://' + badHost)
+          const imported = Array.from({ length: 40 }, (_, i) => 'arriving-' + i + '.example.invalid')
+          await importShop(east, imported)
+          await until('concurrent import leaves no website behind', async () =>
+            await rows.countDocuments({ ownerId: east._id, host: { $in: imported } }) === imported.length, 30000)
+          const importedList = (await list(east)).records.filter(r => imported.includes(new URL(r.values.merchantUrl).hostname))
+          assert.equal(importedList.length, imported.length)
+          assert.ok(importedList.every(r => r.website?.text.includes('運営会社を調査中')))
+          assert.equal(await lookup(east, badHost), null)
+          assert.ok(+(await watermark()).markAt <= +new Date(bad.updatedAt), 'mark passed an unwritten order')
+        } finally { await db.command({ collMod: rows.collectionName, validator: {} }) }
+        await website(east, badHost)
+      } finally { await db.command({ profile: 0 }) }
+    })
+
+    await check(10, async () => {
+      const empty = await create(east, '')
+      assert.match((await detail(east, empty)).website.text, /アドレスがありません/)
+      for (const [label, options, expected, sellerText] of [
+        ['own', {}, '自社販売', 'サイトの調査結果: 自社販売'],
+        ['private', { kind: '個人が出品' }, '個人が出品', '個人の出品（サイトの調査結果）'],
+        ['market', { kind: '出店者が販売' }, '出店者が販売', '未調査'],
+        ['mixed', { kind: '出店者と個人' }, '出店者と個人', '未調査'],
+        ['wrong-kind', { kind: '知らない種別' }, '', '未調査'],
+        ['context', { basisPage: 'context' }, '', '未調査'],
+        ['another', { basisPage: 'elsewhere', shopName: '架空の未掲載名' }, '', '未調査']
+      ]) {
+        const address = urlOf(label), host = new URL(address).hostname
+        const rec = await create(east, address)
+        await website(east, host)
+        assert.match((await detail(east, rec)).website.text, /運営会社を調査中/)
+        const job = await claim()
+        assert.equal(new URL(job.context.merchantUrl).hostname, host)
+        assert.match((await detail(east, rec)).website.text, /運営会社を調査中/)
+        assert.equal((await post(job, siteAnswer(job, options))).status, 200)
+        const blocks = await detail(east, rec)
+        assert.equal((await lookup(east, host)).kind || '', expected, 'kind from ' + label)
+        for (const s of [host, legalName, number, '国税庁公表サイトを確認中']) assert.ok(blocks.website.text.includes(s), s)
+        if (label === 'another') assert.doesNotMatch(JSON.stringify(blocks), /架空の未掲載名/)
+        else assert.match(blocks.website.text, /架空商店/)
+        assert.ok(blocks.sellers[0].text.includes(sellerText), label + ' seller state')
+        if (label === 'own') assert.ok(blocks.sellers[0].text.includes(legalName))
+      }
+      for (const [label, hasPage, state] of [['empty', true, '運営会社は見つかりませんでした'], ['failed', false, 'ページを読めませんでした']]) {
+        const rec = await create(east, urlOf(label))
+        await website(east, new URL(rec.values.merchantUrl).hostname)
+        const job = await claim(), sources = hasPage ? [...job.sources, sourceFor(job)] : job.sources
+        assert.equal((await post(job, { sources, report: blankReport() })).status, 200)
+        assert.ok((await detail(east, rec)).website.text.includes(state))
+      }
+    })
+
+    await check(11, async () => {
+      const auction = 'https://auctions.yahoo.co.jp/jp/auction/TestA'
+      for (const [address, expected, extra] of [
+        [auction, '未調査', { 'ファイルの種類': 'オークション送金リスト', '出品者区分': 'STORE' }],
+        [auction, '個人の出品（ファイルにSTORE表示なし）', { 'ファイルの種類': 'オークション送金リスト' }],
+        ['https://jp.mercari.com/shops/product/Invented', '未調査'],
+        ['https://jp.mercari.com/item/Invented', '個人の出品'],
+        ['https://paypayfleamarket.yahoo.co.jp/item/Invented', '個人の出品'],
+        ['https://item.fril.jp/Invented', '個人の出品']
+      ]) {
+        const rec = await create(east, address, { merchant: 'TestSeller' }, extra)
+        await website(east, new URL(address).hostname)
+        assert.ok((await detail(east, rec)).sellers[0].text.includes(expected), address + ' ruling')
+        if (expected === '個人の出品') assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', merchantUrl: address }), 0)
+      }
+    })
+
+    await check(12, async () => {
+      const jstStart = Math.floor((Date.now() + 9 * 3600000) / 86400000) * 86400000 - 9 * 3600000
+      const yesterday = new Date(jstStart - 1)
+      const fail = async (id, code) => {
+        const j = await mustClaim(id)
+        assert.equal((await post(j, { failed: true, diagnostic: { code } })).status, 200)
+      }
+      const age = id => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) }, { $set: { finishedAt: yesterday } })
+      const readyAgain = id => until('next JST day did not requeue ' + id, async () => (await row(id)).state === 'queued')
+      const permanent = []
+      for (const why of ['page_unreadable', 'result_refused']) {
+        const id = await queue(why.replace('_', '-'), 'website', new Date(), east)
+        const j = await mustClaim(id)
+        const result = await post(j, { sources: j.sources, report: why === 'result_refused' ? {} : blankReport() })
+        assert.equal(result.status, why === 'result_refused' ? 400 : 200)
+        assert.equal((await row(id)).failure, why)
+        await age(id)
+        permanent.push(id)
+      }
+      for (const code of ['interpreter_failed', 'timed_out', 'worker_lost', 'delivery_failed']) {
+        const id = await queue('retry-' + code.replace('_', '-'), 'website', new Date(), east)
+        await fail(id, code)
+        await pause(2 * passMs)
+        assert.equal((await row(id)).state, 'failed', 'no same-day retry')
+        await age(id)
+        await readyAgain(id)
+        await fail(id, code)
+        await age(id)
+        await readyAgain(id)
+        // A different row delivers a real result between this failure and its retry.
+        await fail(id, code)
+        const otherId = await queue('delivered-' + code.replace('_', '-'), 'website', new Date(), west)
+        const otherJob = await mustClaim(otherId)
+        assert.equal((await post(otherJob, siteAnswer(otherJob))).status, 200)
+        await age(id)
+        await readyAgain(id)
+        await fail(id, code)
+        await age(id)
+        await pause(2 * passMs)
+        assert.equal((await row(id)).state, 'failed', 'another delivered result stops repeated failure')
+      }
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'page and refusal do not retry')
+    })
+
+    await check(13, async () => {
+      const rec = await create(east, urlOf('saved'), { supplierName: '保存した架空会社', invoiceNumber: 'T1234567800002' })
+      const route = recordPath(rec.id), filter = { _id: new mongoose.Types.ObjectId(rec.id) }
+      const stored = await orders.findOne(filter), before = await ok(route, east.token)
+      // The ordinary endpoint, including all history and attachments, stays byte-identical.
+      assert.deepEqual(before, rec)
+      const sellerBefore = await detail(east, rec)
+      assert.match(JSON.stringify(sellerBefore), /保存した架空会社/)
+      await finishWebsite(east, 'saved.example.invalid')
+      const blocks = await detail(east, rec)
+      for (const s of ['この受付に保存された会社名・登録番号', '保存した架空会社', 'T1234567800002', legalName]) {
+        assert.ok(JSON.stringify(blocks.sellers).includes(s), s)
+      }
+      assert.deepEqual(await orders.findOne(filter), stored)
+      assert.deepEqual(await ok(route, east.token), before)
+      const saved = await ok(route, east.token, { revision: rec.revision, values: { notes: '変更' } }, 'PATCH')
+      const archived = await ok(route + '/archive', east.token, { revision: saved.revision, archived: true }, 'PUT')
+      for (const view of [saved, archived]) {
+        assert.deepEqual(Object.keys(view).sort(), Object.keys(before).sort())
+        assert.equal(view.values.supplierName, '保存した架空会社')
+        assert.equal(view.values.invoiceNumber, 'T1234567800002')
+      }
+      assert.equal(saved.revision, 2)
+      assert.equal(archived.archived, true)
+      assert.deepEqual(await ok(route, east.token), archived)
+    })
+
+    await check(14, async () => {
+      const rec = await create(east, urlOf('visible'))
+      await finishWebsite(east, 'visible.example.invalid')
+      const route = recordPath(rec.id) + '/seller'
+      const own = await ok(route, east.token)
+      assert.equal((await call(route, west.token)).status, 404)
+      assert.doesNotMatch(JSON.stringify([own, await list(east)]), new RegExp(secretSummary))
+      const entry = await ok('developer/entries', developer.token, { userId: String(east._id), reason: 'Invented acceptance check' })
+      assert.deepEqual(await ok(route, entry.token), own)
+      const audit = col('financeintakelookuprequests'), entryAudit = col('developerentryrequests')
+      const auditCount = () => audit.countDocuments()
+      const query = 'developer/sites?ownerId=' + east._id
+      for (const [path, body] of [[query, undefined], ['developer/sites/retry', { ownerId: String(east._id), reason: 'page_unreadable' }]]) {
+        const beforeEntry = await entryAudit.countDocuments()
+        assert.equal((await call(path, entry.token, body)).status, 403)
+        assert.equal(await entryAudit.countDocuments(), beforeEntry + 1)
+        assert.equal((await call(path, east.token, body)).status, 403)
+        const n = await auditCount()
+        const developerAnswer = await ok(path, developer.token, body)
+        assert.equal(await auditCount(), n + 1, 'one audit line per developer request')
+        if (body === undefined) assert.match(JSON.stringify(developerAnswer), new RegExp(secretSummary))
+      }
+      const failed = []
+      for (const reason of ['page_unreadable', 'output_invalid']) {
+        const id = await queue('repair-' + reason.replace('_', '-'), 'website', new Date(), east)
+        assert.equal((await post(await mustClaim(id), { failed: true, diagnostic: { code: reason } })).status, 200)
+        failed.push(id)
+      }
+      await ok('developer/sites/retry', developer.token, { ownerId: String(east._id), reason: 'page_unreadable' })
+      assert.equal((await row(failed[0])).state, 'queued')
+      assert.equal((await row(failed[1])).state, 'failed')
+    })
+
+    await check(15, async () => {
+      const unit = await promisify(execFile)(process.execPath, ['--test', 'scripts/finance-intake-sellers.test.mjs'],
+        { cwd: root, env, windowsHide: true }).catch(error => {
+          throw Error('seller rules unit failed: ' + (error.stdout.match(/(?:ERR_MODULE_NOT_FOUND|not ok [^\r\n]+)/) || [error.message])[0])
+        })
+      assert.match(unit.stdout, /# fail 0\b/)
+      assert.match(unit.stdout, /# skipped 0\b/)
+      assert.match(unit.stdout, /# pass [1-9]/)
+    })
+
+    await check(16, async () => {
+      const db = mongoose.connection.db
+      // Confirm the detail endpoint before the large setup so a missing route is reported directly.
+      await detail(east, await create(east, ''))
+      await accounts.deleteMany({ key: { $in: [membership(east).key, membership(west).key] } })
+      for (const [user, count] of [[east, 5000], [west, 20000]]) {
+        await orders.deleteMany({ ownerId: user._id })
+        const stamp = Date.now() - 86400000
+        let oldest
+        for (let offset = 0; offset < count; offset += 500) {
+          const chunk = Array.from({ length: 500 }, (_, j) => {
+            const i = offset + j, host = 'volume-' + (i === count - 1 ? 'last' : i % 101) + '.example.invalid'
+            return rawOrder(user, 'order-' + i, host, new Date(stamp + i))
+          })
+          oldest ??= chunk[0]
+          await orders.insertMany(chunk)
+        }
+        await accounts.insertOne(membership(user))
+        await until('pass reaches order ' + count, () => lookup(user, 'volume-last.example.invalid'), 240000)
+        assert.equal(await rows.countDocuments({ ownerId: user._id, type: 'website' }), 102)
+        assert.match((await detail(user, { id: String(oldest._id) })).website.text, /運営会社を調査中/)
+        await db.command({ profile: 2, filter: { 'command.find': { $in: [rows.collectionName, evidence.collectionName] } } })
+        let listed
+        try {
+          const since = new Date()
+          listed = await list(user)
+          const reads = await col('system.profile').find({ ts: { $gte: since }, 'command.find': { $in: [rows.collectionName, evidence.collectionName] } }).toArray()
+          assert.equal(reads.filter(r => r.command.find === evidence.collectionName).length, 0, 'list read captured pages')
+          const lookupReads = reads.filter(r => r.command.find === rows.collectionName && JSON.stringify(r.command.filter).includes(String(user._id)))
+          assert.equal(lookupReads.length, 1, 'one lookup collection read for 5000 orders')
+          assert.ok(lookupReads[0].command.projection?.shown, 'list selects display fields')
+          assert.ok(!lookupReads[0].command.projection.report, 'list excludes raw reports')
+        } finally { await db.command({ profile: 0 }) }
+        assert.equal(listed.records.length, Math.min(5000, count))
+        assert.ok(listed.records.every(r => r.website && r.sellers.length))
+        const scope = 'developer/sites?ownerId=' + user._id + '&pageSize=20&page='
+        const a = await ok(scope + '1', developer.token), b = await ok(scope + '2', developer.token)
+        assert.deepEqual([a.rows.length, b.rows.length], [20, 20])
+        assert.equal(new Set([...a.rows, ...b.rows].map(r => r.id)).size, 40)
+      }
+    })
+
+    await check(17, async () => {
+      const rec = await create(listed, urlOf('searchable'))
+      await finishWebsite(listed, 'searchable.example.invalid')
+      await create(listed, urlOf('pending'))
+      await website(listed, 'pending.example.invalid')
+      await ok('finance-chat/worker/heartbeat', other.token, {})
+      const workspace = 'finance-chat/workspace'
+      const ask = async context => {
+        const view = await ok(workspace, listed.token)
+        await ok(workspace, listed.token, { requestId: crypto.randomUUID(), chatRevision: view.conversation?.revision || 0,
+          text: '購入先を確認してください', context })
+        return (await ok('finance-chat/worker/workspace-claim', other.token, {})).job
+      }
+      const job = await ask({ page: 'intake', recordId: rec.id })
+      assert.equal(job.tools.filter(t => t.name.includes('intake')).length, 14)
+      const action = (job, name, args = {}) => call('finance-chat/worker/workspace/' + job.id + '/actions', other.token, { lease: job.lease, name, args, slot: 1 })
+      const byId = await action(job, 'get_intake_record')
+      const byName = await action(job, 'list_intake_records', { search: legalName })
+      assert.equal(byId.status, 200)
+      assert.equal(byName.status, 200)
+      assert.equal(byName.data.result.records.length, 1)
+      for (const result of [job.context.facts.intakeRecord, byId.data.result, byName.data.result.records[0]]) {
+        assert.match(result.website.text, new RegExp(legalName))
+        assert.match(result.sellers[0].text, /サイトの調査結果: 自社販売/)
+        assert.doesNotMatch(JSON.stringify(result), new RegExp(secretSummary))
+      }
+      await ok('finance-chat/worker/workspace/' + job.id + '/result', other.token, { lease: job.lease,
+        proposal: { kind: 'unclear', summary: '受付を読みました。', patch: {}, quotes: {} } })
+      const noOrder = await ask({ page: 'intake' })
+      assert.equal((await action(noOrder, 'get_intake_record')).status, 400)
+
+      const { browserFor } = await import('../collector/browser.mjs')
+      const browser = await browserFor(path.join(directory, 'lookup-profile'), { headless: true })
+      try {
+        const page = await browser.newPage()
+        await page.goto(origin + '/login', { waitUntil: 'domcontentloaded' })
+        await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
+          sessionId: 'test-' + crypto.randomUUID(), tokens: { accessToken: listed.token }, user: { _id: String(listed._id), email: listed.email }, organizations: []
+        })
+        await page.goto(origin + '/intake', { waitUntil: 'networkidle2' })
+        await page.waitForSelector('[data-record]')
+        for (const [term, match] of [[legalName, true], ['運営会社を調査中', false]]) {
+          await page.$eval('input[type=search]', (input, term) => { input.value = term; input.dispatchEvent(new Event('input', { bubbles: true })) }, term)
+          await until('list search for ' + term, () => page.evaluate(({ id, match }) => {
+            const records = [...document.querySelectorAll('[data-record]')]
+            return records.length === 1 && (records[0].dataset.record === id) === match
+          }, { id: rec.id, match }))
+        }
+      } finally { await browser.close() }
+    })
+
     if (!process.env.OMF_LOOKUPS_MUTANT) await check('real-worker', async () => {
       for (const key of ['OMF_TEST_RESEARCH_CLI', 'OMF_TEST_CLAUDE_CONFIG_DIR', 'OMF_TEST_RESEARCH_PAGE']) {
         if (!process.env[key]) throw Error('NOT RUN, ' + key + ' is unset')
       }
       const url = new URL(process.env.OMF_TEST_RESEARCH_PAGE)
       assert.equal(url.protocol, 'https:')
-      const id = await service.queueIntakeLookup({ ownerId: String(listed._id), type: 'website', host: url.hostname,
+      const id = await service.queueIntakeLookup({ ownerId: String(east._id), type: 'website', host: url.hostname,
         identity: '', merchantUrl: url.origin + '/', merchant: '', newestOrderAt: new Date() })
       const config = { enabled: true, baseUrl: origin, token: worker.token, inferenceDirectory: directory,
         cliPath: process.env.OMF_TEST_RESEARCH_CLI, claudeConfigDirectory: process.env.OMF_TEST_CLAUDE_CONFIG_DIR }
