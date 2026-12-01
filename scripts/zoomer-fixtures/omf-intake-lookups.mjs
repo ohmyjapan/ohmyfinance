@@ -122,7 +122,22 @@ const defects = [
     anchor: 'const fields = page ? { taxPage: page } : {', replacement: 'if (!page) continue; $&' },
   { name: 'page-only lookup queued again after no page', check: 25, failure: 'page-only job repeated after its result',
     anchor: 'if (refused) throw ',
-    replacement: 'if (row.taxJobNumber && fields.taxPage?.state === "unread") await IntakeLookup.updateOne({ _id: row._id }, { $set: { state: "queued", attempts: 0, taxJobNumber: row.taxJobNumber } });\n$&' }
+    replacement: 'if (row.taxJobNumber && fields.taxPage?.state === "unread") await IntakeLookup.updateOne({ _id: row._id }, { $set: { state: "queued", attempts: 0, taxJobNumber: row.taxJobNumber } });\n$&' },
+  { name: 'correction written across accounts', check: 26, failure: 'correction reached the other account',
+    anchor: 'if (!result.matchedCount) throw correctionConflict();',
+    replacement: `$&
+      await IntakeLookup.updateMany({ ownerId: { $ne: ownerId }, host: websiteHost(record.values.merchantUrl),
+        type: args.block, ...(website ? {} : { identity: target.identity }) }, { $set: fields });` },
+  { name: 'lookup replaces customer correction', check: 26, failure: 'later lookup replaced seller correction',
+    anchor: 'fields.taxScanPending = !!fields.shown.number;', replacement: '$&\nfields.correction = null;' },
+  { name: 'same correction marker applied twice', check: 28, failure: 'action done twice for one marker',
+    anchor: 'if (op.state !== "claimed") return respond(definition, op);',
+    replacement: `if (op.state === "done" && definition.name === "correct_intake_party") {
+        await FinanceActionOperation.db.collection("financeintakelookups").updateOne(
+          { ownerId: scope.agent.ownerId, key: args.lookupKey },
+          { $set: { "correction.company": args.company }, $push: { correctionOperations: { operationId, name: definition.name } }, $inc: { revision: 1 } });
+      }
+      $&` }
 ]
 
 async function builtModules(directory) {
@@ -189,7 +204,8 @@ export default {
     'server/plugins/intakeSellerPass.ts', 'server/services/financeIntakeAuctionPageService.ts', 'server/models/FinanceIntake.ts', 'server/services/financeIntakeService.ts',
     'server/api/finance-intake/[...path].ts', 'server/api/developer/[...path].ts', 'server/services/financeIntakeActionService.ts',
     'server/services/financeAssistantService.ts', 'pages/intake/index.vue', 'pages/intake/[id].vue', 'pages/developer/index.vue',
-    'docs/intake.md', 'docs/developer-entry.md'],
+    'shared/finance-navi-features.mjs', 'components/finance/AssistantConversation.vue',
+    'docs/intake.md', 'docs/developer-entry.md', 'docs/navi-intake.md'],
   async run() {
     const app = await mkdtemp(path.join(root, '.zoomer-intake-lookups-'))
     const notes = []
@@ -202,7 +218,7 @@ export default {
       const control = await integration(app, false)
       const lines = control.text.split(/\r?\n/)
       notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
-      for (let number = 1; number <= 25; number++) {
+      for (let number = 1; number <= 28; number++) {
         if (!lines.includes('PASS lookups:' + number)) throw Error('control missing green lookups:' + number)
       }
       executed = true
