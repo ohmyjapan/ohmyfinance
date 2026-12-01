@@ -17,7 +17,52 @@ const defects = [
   { name: 'oldest order first', check: 1, anchor: /sort: \{ repeat: 1, type: -1, newestOrderAt: -1,/g, replacement: 'sort: { repeat: 1, type: -1, newestOrderAt: 1,' },
   { name: 'unused private source kept', check: 4, anchor: /\[row\.firstSource, \.\.\.all\.filter\(\(s\) => s\.kind === "web"\)\]/g, replacement: 'all' },
   { name: 'unread page accepted as no company', check: 4, anchor: /!report\.supplier && !ownPage \? "page_unreadable" : ""/g, replacement: '""' },
-  { name: 'worker ends a refused result', check: 4, anchor: /refused = true;/g, replacement: 'throw createError({ statusCode: 400, statusMessage: "Lookup evidence refused" });' }
+  { name: 'worker ends a refused result', check: 4, anchor: /refused = true;/g, replacement: 'throw createError({ statusCode: 400, statusMessage: "Lookup evidence refused" });' },
+  { name: 'unlisted account scanned', check: 8, failure: 'unlisted account acquired a lookup',
+    anchor: 'const accounts = await IntakeLookupAccount.find({ key: /^account:/ }).select("ownerId markAt cursorId").lean();',
+    replacement: '$&\nfor (const ownerId of await IntakeRecord.distinct("ownerId", { ownerId: { $nin: accounts.map(a => a.ownerId) } })) accounts.push({ _id: null, ownerId });' },
+  { name: 'website shared across accounts', check: 8, failure: 'second account reads its own waiting website',
+    anchor: 'const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })',
+    replacement: 'const rows = keys.length ? await IntakeLookup.find({ type: "website", host: { $in: [...hosts] } }).sort({ newestOrderAt: -1, _id: -1 })' },
+  { name: 'mark advances past an unwritten order', check: 9, failure: 'mark passed an unwritten order',
+    anchor: 'firstFailure = Math.min(firstFailure, first);', replacement: 'firstFailure = orders.length;' },
+  { name: 'unreadable page retried daily', check: 12, failure: 'page and refusal do not retry',
+    anchor: 'failure: { $in: workerFailures },', replacement: 'failure: { $in: [...workerFailures, "page_unreadable"] },' },
+  { name: 'private address queued', check: 11, failure: 'private address queued for lookup',
+    anchor: 'let firstFailure = orders.length;',
+    replacement: `$&
+      for (const order of orders) {
+        for (const address of orderAddresses(order)) {
+          if (sellerTarget(order, address).kind === "private") {
+            await queueIntakeLookup({ ownerId, type: "seller", host: websiteHost(address), identity: address,
+              merchant: order.values.merchant, merchantUrl: address, newestOrderAt: order.updatedAt });
+          }
+        }
+      }` },
+  { name: 'unknown website kind accepted', check: 10, failure: 'kind from wrong-kind',
+    anchor: 'allowed.includes(finding?.value) && quotedPages(finding.citations, kindPages)',
+    replacement: 'finding && quotedPages(finding.citations, kindPages)' },
+  { name: 'kind taken from job text', check: 10, failure: 'kind from context',
+    anchor: "const kindPages = type === 'website' ? pages.filter(own) : pages;",
+    replacement: "const kindPages = type === 'website' ? [...pages.filter(own), ...sources.filter(s => s.kind === 'context')] : pages;" },
+  { name: 'scan starts at its mark', check: 9, failure: 'pass wrote no website row for late.example.invalid',
+    anchor: 'new Date(+account.markAt - overlapMs)', replacement: 'account.markAt' },
+  { name: 'list loads captured pages', check: 16, failure: 'list read captured pages',
+    anchor: 'const websites = new Map(rows.map((row) => [row.host, row]));',
+    replacement: 'await IntakeLookupEvidence.find({ lookupId: { $in: rows.map(row => row._id) } }).lean();\n$&' },
+  { name: 'unverified site name shown', check: 10, failure: 'unverified site name reached the order',
+    anchor: 'supplier.shopName && pages.some(p => own(p) && p.text.includes(supplier.shopName))',
+    replacement: 'supplier.shopName' },
+  { name: 'kind taken from another host', check: 10, failure: 'kind from another',
+    anchor: "const kindPages = type === 'website' ? pages.filter(own) : pages;", replacement: 'const kindPages = pages;' },
+  { name: 'worker outage never retried', check: 12, failure: 'next JST day did not requeue',
+    anchor: 'finishedAt: { $lt: startOfJstDay(now) }', replacement: 'finishedAt: { $lt: new Date(0) }' },
+  { name: 'repeated outage retried despite a delivery', check: 12, failure: 'another delivered result stops repeated failure',
+    anchor: 'retryStopped: { $ne: true },', replacement: 'retryStopped: { $in: [true, false, null] },' },
+  { name: 'developer summary on customer order', check: 14, failure: 'customer received developer summary',
+    anchor: 'return await ownedRecordParties(ownerId, record) ?? { website: null, sellers: [] };',
+    replacement: `const row = await IntakeLookup.findOne({ ownerId, host: websiteHost(record.values.merchantUrl), type: "website" }).select("report.summary").lean();
+      return { ...await ownedRecordParties(ownerId, record), summary: row?.report?.summary };` }
 ]
 
 async function builtModules(directory) {
@@ -78,7 +123,11 @@ async function identityDefects(app) {
 export default {
   name: 'omf-intake-lookups',
   covers: [script, unitScript, ruleModule, 'scripts/manage-lookups.ts', 'server/api/finance-research/[...path].ts',
-    'server/models/FinanceIntakeLookup.ts', 'server/services/financeIntakeLookupService.ts', 'docs/intake.md'],
+    'server/models/FinanceIntakeLookup.ts', 'server/services/financeIntakeLookupService.ts', 'server/services/financeIntakeSellerService.ts',
+    'server/plugins/intakeSellerPass.ts', 'server/models/FinanceIntake.ts', 'server/services/financeIntakeService.ts',
+    'server/api/finance-intake/[...path].ts', 'server/api/developer/[...path].ts', 'server/services/financeIntakeActionService.ts',
+    'server/services/financeAssistantService.ts', 'pages/intake/index.vue', 'pages/intake/[id].vue', 'pages/developer/index.vue',
+    'docs/intake.md', 'docs/developer-entry.md'],
   async run() {
     const app = await mkdtemp(path.join(root, '.zoomer-intake-lookups-'))
     const notes = []
@@ -91,7 +140,7 @@ export default {
       const control = await integration(app, false)
       const lines = control.text.split(/\r?\n/)
       notes.push('control: ' + lines.filter(l => /^(PASS|FAIL|SETUP)/.test(l)).join(' / '))
-      for (let number = 1; number <= 7; number++) {
+      for (let number = 1; number <= 17; number++) {
         if (!lines.includes('PASS lookups:' + number)) throw Error('control missing green lookups:' + number)
       }
       executed = true
@@ -101,17 +150,17 @@ export default {
         let original, target, hits = 0
         for (const file of files) {
           const text = await readFile(file, 'utf8')
-          const matches = text.match(defect.anchor)
-          if (matches) { hits += matches.length; original = text; target = file }
+          const count = typeof defect.anchor === 'string' ? text.split(defect.anchor).length - 1 : (text.match(defect.anchor) || []).length
+          if (count) { hits += count; original = text; target = file }
         }
         if (hits !== 1) { notes.push(defect.name + ': anchor matches ' + hits); pass = false; continue }
         try {
           await writeFile(target, original.replace(defect.anchor, defect.replacement))
           const run = await integration(app, defect.check)
           const failure = run.text.split(/\r?\n/).find(l => l.startsWith('FAIL lookups:' + defect.check + ' '))
-          const flipped = run.code === 1 && !!failure
+          const flipped = run.code === 1 && !!failure && (!defect.failure || failure.includes(defect.failure))
           if (!flipped) pass = false
-          notes.push(defect.name + ': ' + (flipped ? failure : 'NOT DETECTED, exit ' + run.code))
+          notes.push(defect.name + ': ' + (flipped ? failure : 'NOT DETECTED, exit ' + run.code + (failure ? ' (' + failure + ')' : '')))
         } finally {
           await writeFile(target, original)
         }

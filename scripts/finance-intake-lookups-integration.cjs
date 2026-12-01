@@ -779,10 +779,23 @@ async function main() {
       const noOrder = await ask({ page: 'intake' })
       assert.equal((await action(noOrder, 'get_intake_record')).status, 400)
 
-      const { browserFor } = await import('../collector/browser.mjs')
-      const browser = await browserFor(path.join(directory, 'lookup-profile'), { headless: true })
+      // Launch a new headless browser with this test's own new profile, as the
+      // developer integration does. A collector profile and its process probe
+      // are unnecessary for the owned loopback app.
+      const executablePath = [process.env.PUPPETEER_EXECUTABLE_PATH, process.env.ProgramFiles,
+        process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean)
+        .map(p => p.endsWith('.exe') ? p : path.join(p, 'Google/Chrome/Application/chrome.exe')).find(p => fs.existsSync(p))
+      assert.ok(executablePath, 'installed headless Chrome')
+      const browser = await require('puppeteer-core').launch({ executablePath, headless: true, pipe: true,
+        userDataDir: path.join(directory, 'lookup-profile'), args: ['--no-first-run', '--no-default-browser-check', '--disable-extensions'] })
       try {
         const page = await browser.newPage()
+        await page.setRequestInterception(true)
+        page.on('request', req => {
+          const url = new URL(req.url())
+          if (url.origin === origin || url.protocol === 'data:' || url.protocol === 'blob:') req.continue()
+          else req.abort()
+        })
         async function signIn(user) {
           await page.goto(origin + '/login', { waitUntil: 'networkidle2' })
           await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
