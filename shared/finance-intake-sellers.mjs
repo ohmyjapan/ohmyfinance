@@ -134,7 +134,7 @@ export function sortLookupResult({ type, host, report, sources, day, website }) 
     return { kind, shown: { state, day } }
   }
   const numberPage = numbers.find(own) || numbers[0]
-  const used = [...new Set([namePage, numberPage].filter(Boolean))]
+  const used = [...new Set([namePage, numberPage].filter(p => p && outsideTaxOffice(p)))]
   const external = [...new Set(used.filter(p => !own(p)).map(p => websiteHost(p.url)))]
   const notes = external.map(other => '販売ページとは別のサイト（' + other + '）の記載です')
   if (namePage === registeredNamePage && outsideTaxOffice(numberPage)) notes.push('会社名は国税庁公表サイトの登録名です')

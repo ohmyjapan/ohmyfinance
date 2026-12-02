@@ -13,7 +13,7 @@ const site = { state: 'ready', kind: '出店者が販売' }
 const day = '2020-01-02'
 
 test('lookups:23 read the current registration fields in captured tax-office text', async () => {
-  const { readTaxPage, websiteBlock } = await rules()
+  const { readTaxPage, websiteBlock, sortLookupResult, taxPageAddress } = await rules()
   const number = 'T1234567800001', name = '株式会社架空小径'
   const heading = '登録番号で検索\n' + name + 'の情報\n最新情報\n'
   const details = ['登録番号', [...number].join(' '), '法人番号は登録番号からＴを除いた番号です。',
@@ -23,6 +23,14 @@ test('lookups:23 read the current registration fields in captured tax-office tex
   const base = { state: 'registered', number, name, registered: '2023-10-01', updated: '2024-02-29' }
   const address = ['本店又は主たる事務所の所在地', '架空市']
   assert.deepEqual(readTaxPage(page(...address)), base)
+  const sources = [
+    { id: 'shop', kind: 'web', url, text: number },
+    { id: 'registry', kind: 'web', url: taxPageAddress(number), text: page(...address), capturedAt: '2024-12-15T00:00:00Z' }
+  ]
+  const supplier = { legalName: name, invoiceNumber: number, citations: [{ sourceId: 'shop', quote: number }, { sourceId: 'registry', quote: name }] }
+  const { shown } = sortLookupResult({ type: 'website', host: new URL(url).host, sources, report: { supplier }, day })
+  assert.deepEqual(shown.notes, ['会社名は国税庁公表サイトの登録名です'], 'tax-office name has its dedicated attribution')
+  assert.deepEqual(shown.sources, [url], 'tax office is credited separately from seller sources')
   for (const [label, key] of [['失効年月日', 'expired'], ['取消年月日', 'cancelled']]) {
     assert.deepEqual(readTaxPage(page(label, '令和7年1月1日', ...address)), { ...base, [key]: '2025-01-01' })
     const capture = { ...base, [key]: '2025-01-01', day: '2024-12-15' }
