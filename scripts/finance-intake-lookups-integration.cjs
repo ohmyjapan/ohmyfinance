@@ -1114,6 +1114,11 @@ async function main() {
         if (label === 'Third') result.sources.push(taxCapture())
         assert.equal((await post(job, result)).status, 200)
         revisions.push((await row(id)).evidenceRevision)
+        if (label === 'First') {
+          const archived = await ok(recordPath(first.id) + '/archive', east.token, { revision: first.revision, archived: true }, 'PUT')
+          await until('archived order was scanned', async () => (await accounts.findOne(membership(east))).markAt > new Date(archived.updatedAt))
+          assert.equal((await row(id)).state, 'failed', 'archiving an existing order requeued its failed seller')
+        }
       }
       const retained = await evidence.find({ lookupId: r._id }).sort({ revision: 1 }).toArray()
       assert.deepEqual(retained.map(e => e.revision), revisions.slice(-2))

@@ -11,7 +11,7 @@ import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './fin
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
 const orderProjection = {
-  updatedAt: 1, 'values.merchant': 1, 'values.merchantUrl': 1,
+  createdAt: 1, updatedAt: 1, 'values.merchant': 1, 'values.merchantUrl': 1,
   'extra.ファイルの種類': 1, 'extra.出品者区分': 1, 'extra.商品URL（全件）': 1
 } as const
 
@@ -28,7 +28,7 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
       const host = websiteHost(address)
       if (onlyEnded && !websites.has(host)) continue
       const target = sellerTarget(order, address, websites.get(host))
-      const candidate = { first, newest: order.updatedAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
+      const candidate = { first, newest: order.createdAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
       if (target.kind === 'auction') {
         const id = auctionId(address)
         remember(auctions, auctionPageKey(ownerId, id), { ...candidate, identity: id })
@@ -375,7 +375,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     try {
       await IntakeLookup.create({ key, ownerId, type: args.block, host,
         identity, merchantUrl: website ? 'https://' + host + '/' : identity?.startsWith('seller-id:') ? link : identity,
-        merchant: website ? '' : record.values.merchant || '', newestOrderAt: record.updatedAt, queuedAt: now,
+        merchant: website ? '' : record.values.merchant || '', newestOrderAt: website ? record.updatedAt : record.createdAt, queuedAt: now,
         state: website ? 'queued' : 'ready', ...fields, revision, correctionOperations: [marker] })
     } catch (error: any) { if (error.code === 11000) throw correctionConflict(); throw error }
   }
