@@ -838,7 +838,8 @@ async function main() {
     })
 
     await check(17, async () => {
-      const rec = await create(listed, urlOf('searchable'), { purchaseDate: '2024-01-15' })
+      const rec = await create(listed, urlOf('searchable'), { purchaseDate: '2024-01-15' },
+        { 'ファイルの種類': '注文シート', '商品URL（全件）': [urlOf('searchable'), urlOf('searchable') + '/two'].join('\n') })
       await finishWebsite(listed, 'searchable.example.invalid', { taxPage: taxCapture() })
       const pending = await create(listed, urlOf('pending'))
       await website(listed, 'pending.example.invalid')
@@ -961,6 +962,8 @@ async function main() {
         await page.goto(origin + '/intake/' + rec.id, { waitUntil: 'networkidle2' })
         const parties = await page.waitForSelector('[data-order-parties]', { visible: true })
         const display = await parties.evaluate(el => el.innerText)
+        assert.deepEqual(await parties.$$eval('h3', headings => headings.map(h => h.innerText)),
+          ['購入サイト', '販売者 1', '販売者 2'], 'multi-link seller headings include the space before each number')
         for (const s of ['購入サイトと販売者', legalName, number, '購入日（2024-01-15）に登録あり', taxSource, 'サイトの調査結果: 自社販売']) assert.ok(display.includes(s), s)
         assert.ok(!display.includes(secretSummary))
         for (const width of [1365, 390]) {

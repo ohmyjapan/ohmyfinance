@@ -54,7 +54,7 @@
         <h2 id="order-parties-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">購入サイトと販売者</h2>
         <div class="mt-4 divide-y divide-gray-200 dark:divide-white/10">
           <div v-for="(block, i) in [parties.website, ...parties.sellers]" :key="i" class="grid gap-2 py-3 text-sm first:pt-0 last:pb-0 sm:grid-cols-[7rem_minmax(0,1fr)]">
-            <h3 class="font-medium text-gray-700 dark:text-gray-300">{{ i === 0 ? '購入サイト' : '販売者' }}<span v-if="i > 0 && parties.sellers.length > 1"> {{ i }}</span></h3>
+            <h3 class="font-medium text-gray-700 dark:text-gray-300">{{ i === 0 ? '購入サイト' : '販売者' }}<span v-if="i > 0 && parties.sellers.length > 1">{{ ' ' + i }}</span></h3>
             <div class="min-w-0 space-y-1 break-words text-gray-800 dark:text-gray-100">
               <p v-if="block.saved" class="mb-2"><span class="block text-xs text-gray-500 dark:text-gray-400">この受付に保存された会社名・登録番号</span>{{ [block.saved.company, block.saved.number].filter(Boolean).join(' · ') }}</p>
               <p v-if="block.host || block.merchant">{{ [block.host, block.shopName, block.merchant].filter(Boolean).join(' · ') }}</p>
