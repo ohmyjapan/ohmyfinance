@@ -1243,6 +1243,20 @@ async function main() {
         const times = requests.filter(r => backlog.includes(r.url.split('/').at(-1))).map(r => r.at)
         assert.ok(times.slice(1).every((at, i) => at - times[i] >= auctionPause - 2), 'auction pause was shortened')
         assert.equal(await pages.countDocuments({ ownerId: unlisted._id }), 0)
+        // Keep the first request pending through the page step's deadline. Observe the
+        // actual scan checkpoints either side of it, independently of client polling.
+        let firstMark
+        responses.set('Deadline', async res => {
+          if (firstMark) return res.end(auctionHtml('Deadline', false))
+          firstMark = +(await accounts.findOne(membership(east))).markAt
+        })
+        await create(east, auctionUrl('Deadline'))
+        await until('auction deadline request started', () => firstMark)
+        const nextMark = await until('next order scan after auction deadline', async () => {
+          const mark = +(await accounts.findOne(membership(east))).markAt
+          return mark > firstMark && mark
+        })
+        assert.ok(nextMark - firstMark < passMs * 1.75, 'auction deadline skipped the next scan: ' + (nextMark - firstMark) + 'ms')
       } finally { release() }
     })
 

@@ -61,8 +61,9 @@ async function fetchPage(id: string, signal: AbortSignal) {
 }
 
 let lastRequestEnd = 0
-export async function readWaitingAuctionPages(ownerIds: any[], intervalMs: number) {
-  const deadline = Date.now() + intervalMs
+export async function readWaitingAuctionPages(ownerIds: any[], intervalMs: number, started: Date) {
+  // Leave the final steps time to finish before the next timer tick.
+  const deadline = +started + intervalMs - Math.min(3000, Math.floor(intervalMs / 5))
   while (Date.now() < deadline) {
     const wait = lastRequestEnd + pauseMs - Date.now()
     if (wait > 0) {

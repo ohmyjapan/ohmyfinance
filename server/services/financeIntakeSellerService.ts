@@ -203,9 +203,9 @@ async function retryWorkerFailures(ownerIds: any[], now: Date) {
 }
 
 export async function runIntakeSellerPass(intervalMs = 60000) {
+  const started = new Date()
   await ensureConnection()
   await initializeIntakeLookups()
-  const started = new Date()
   // Piece 2 checkpoints covered websites only. The first seller pass replays those
   // orders through exactly the same paged, restartable scan as a newly listed account.
   await IntakeLookupAccount.updateMany({ key: /^account:/, sellerScanVersion: { $ne: 3 } },
@@ -219,7 +219,7 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
       try { await releaseWaitingSellers(String(account.ownerId)) }
       catch (error: any) { console.error('[Finance] intake waiting sellers failed', error?.name || 'Error') }
     }
-    try { await readWaitingAuctionPages(accounts.map(account => account.ownerId), intervalMs) }
+    try { await readWaitingAuctionPages(accounts.map(account => account.ownerId), intervalMs, started) }
     catch (error: any) { console.error('[Finance] intake auction pages failed', error?.name || 'Error') }
     try { await readTaxCaptures(accounts.map(account => account.ownerId)) }
     catch (error: any) { console.error('[Finance] intake tax pages failed', error?.name || 'Error') }
