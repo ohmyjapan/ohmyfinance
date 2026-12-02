@@ -218,10 +218,10 @@ function taxLine(page, purchaseDate) {
   if (page.state === 'unrecognised') return '国税庁公表サイトのページを読み取れませんでした'
   if (page.state === 'absent') return '国税庁公表サイトにこの番号はありません（閲覧日 ' + page.day + '）'
   const purchase = isDay(purchaseDate) ? purchaseDate : ''
-  const usePurchase = purchase && purchase <= page.day
+  const end = [['取消日', page.cancelled], ['失効日', page.expired]].filter(([, day]) => day).sort((a, b) => a[1].localeCompare(b[1]))[0]
+  const usePurchase = purchase && (purchase <= page.day || (end && purchase >= end[1]))
   const at = usePurchase ? purchase : page.day
   const when = usePurchase ? '購入日（' + purchase + '）' : '閲覧日（' + page.day + '）時点'
-  const end = [['取消日', page.cancelled], ['失効日', page.expired]].filter(([, day]) => day).sort((a, b) => a[1].localeCompare(b[1]))[0]
   const dates = ['登録日 ' + page.registered]
   if (usePurchase) dates.push('閲覧日 ' + page.day)
   let status
@@ -231,7 +231,7 @@ function taxLine(page, purchaseDate) {
     if (end) dates.push(end.join(' '))
     status = when + (usePurchase ? 'に' : 'で') + '登録あり（' + dates.join('・') + '）'
   }
-  if (purchase > page.day) status += '。購入日はそれより後です'
+  if (!usePurchase && purchase > page.day) status += '。購入日はそれより後です'
   return '国税庁公表サイト: ' + status
 }
 

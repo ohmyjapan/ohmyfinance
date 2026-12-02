@@ -13,7 +13,7 @@ const site = { state: 'ready', kind: '出店者が販売' }
 const day = '2020-01-02'
 
 test('lookups:23 read the current registration fields in captured tax-office text', async () => {
-  const { readTaxPage } = await rules()
+  const { readTaxPage, websiteBlock } = await rules()
   const number = 'T1234567800001', name = '株式会社架空小径'
   const heading = '登録番号で検索\n' + name + 'の情報\n最新情報\n'
   const details = ['登録番号', [...number].join(' '), '法人番号は登録番号からＴを除いた番号です。',
@@ -25,6 +25,13 @@ test('lookups:23 read the current registration fields in captured tax-office tex
   assert.deepEqual(readTaxPage(page(...address)), base)
   for (const [label, key] of [['失効年月日', 'expired'], ['取消年月日', 'cancelled']]) {
     assert.deepEqual(readTaxPage(page(label, '令和7年1月1日', ...address)), { ...base, [key]: '2025-01-01' })
+    const capture = { ...base, [key]: '2025-01-01', day: '2024-12-15' }
+    const line = purchase => websiteBlock(url, { taxPage: capture, shown: { state: 'found', company: name, number } }, purchase).registryLine
+    const end = label.replace('年月日', '日')
+    assert.equal(line('2024-12-31'), '国税庁公表サイト: 閲覧日（2024-12-15）時点で登録あり（登録日 2023-10-01・' + end + ' 2025-01-01）。購入日はそれより後です')
+    for (const purchase of ['2025-01-01', '2025-01-02']) {
+      assert.equal(line(purchase), '国税庁公表サイト: 購入日（' + purchase + '）は' + end + '（2025-01-01）以後です（登録日 2023-10-01・閲覧日 2024-12-15）')
+    }
   }
   const person = page().replaceAll(name, '架空 花子').replace('法人番号は登録番号からＴを除いた番号です。\n', '')
   assert.deepEqual(readTaxPage(person), { ...base, name: '架空 花子' })
