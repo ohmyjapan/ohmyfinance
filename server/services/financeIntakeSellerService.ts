@@ -363,7 +363,10 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
   if (change === 'business' || change === 'reread') {
     Object.assign(fields, { state: 'queued', queuedAt: now, repeat: true, attempts: 0, failure: '', workerFailedAt: null,
       retryStopped: false, lease: null, leaseUntil: null, agentId: null, taxJobNumber: null })
-    if (change === 'reread' && row?.correction?.number) fields.taxJobNumber = fields.taxRequested = row.correction.number
+    if (change === 'reread' && row?.correction?.number) {
+      fields.taxJobNumber = fields.taxRequested = row.correction.number
+      fields.taxResumeLookup = row.taxJobNumber ? !!row.taxResumeLookup : ['queued', 'working'].includes(row.state)
+    }
   }
 
   if (row) {

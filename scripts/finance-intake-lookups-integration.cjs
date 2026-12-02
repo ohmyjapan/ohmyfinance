@@ -1580,6 +1580,18 @@ async function main() {
       await importSheet(east, links)
       const [rec] = (await list(east)).records
       const navi = await customerConversation(east, rec)
+      const waitingSite = await website(east, host)
+      for (const ordinaryState of ['working', 'queued']) {
+        if (ordinaryState === 'working') await mustClaim(String(waitingSite._id))
+        await navi.write('website', { change: 'company', company: legalName, number })
+        await navi.write('website', { change: 'reread' })
+        const pageJob = await mustClaim(String(waitingSite._id))
+        assert.equal(pageJob.context.merchantUrl, taxUrl(number))
+        assert.equal((await post(pageJob, { sources: [...pageJob.sources, taxCapture()], report: blankReport() })).status, 200)
+        await navi.write('website', { change: 'undo' })
+        assert.equal((await row(String(waitingSite._id))).state, 'queued',
+          'rereading a customer number must resume the ' + ordinaryState + ' ordinary lookup')
+      }
       await finishWebsite(east, host, { kind: '自社販売', invoice: '' })
       await orders.updateOne({ _id: new mongoose.Types.ObjectId(rec.id) }, { $set: { updatedAt: new Date(0) } })
       const count = () => rows.countDocuments({ ownerId: east._id, type: 'seller' })
