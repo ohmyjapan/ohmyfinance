@@ -1362,6 +1362,8 @@ async function main() {
     await check(25, async () => {
       for (const returnsPage of [true, false]) {
         const { rec, id } = await deliverTaxCase('follow-' + returnsPage)
+        const originalDetail = async () => (await ok('developer/sites?ownerId=' + east._id + '&lookupId=' + id, developer.token)).detail
+        const beforeFollowUp = await originalDetail()
         await until('missing page never queued', async () => (await rows.findOne({ _id: id })).state === 'queued')
         const job = await mustClaim(String(id))
         assert.equal(job.context.merchantUrl, taxUrl(number))
@@ -1372,6 +1374,9 @@ async function main() {
         const sources = returnsPage ? [...job.sources, taxCapture()] : job.sources
         assert.equal((await post(job, { sources, report: blankReport() })).status, 200)
         const block = await expectLine(rec, returnsPage ? '購入日（2024-01-15）に登録あり' : '国税庁公表サイトを読めませんでした', 'page-only result')
+        const afterFollowUp = await originalDetail()
+        assert.deepEqual(afterFollowUp.report, beforeFollowUp.report, 'tax follow-up replaced the original developer report')
+        assert.deepEqual(afterFollowUp.sources, beforeFollowUp.sources, 'tax follow-up replaced the original captured pages')
         assert.deepEqual([block.company, block.number], [legalName, number])
         assert.equal((await rows.findOne({ _id: id })).kind, '自社販売')
         await pause(passMs * 2)
@@ -1489,6 +1494,32 @@ async function main() {
       assert.equal((await detail(east, rec)).website.company, legalName, 'keeps previous result while rereading')
       assert.equal((await post(reread, siteAnswer(reread, { kind: '出店者が販売', company: later, invoice: '' }))).status, 200)
       assert.equal((await detail(east, rec)).website.company, later)
+      const failedSeller = String(seller._id)
+      await navi.write('seller', { change: 'reread' })
+      await post(await mustClaim(failedSeller), { failed: true, diagnostic: { code: 'interpreter_failed' } })
+      for (const ending of ['delivered', 'lost-lease', 'withdrawn']) {
+        await navi.write('seller', { change: 'company', company, number })
+        await until('failed seller scheduled customer number', async () => (await row(failedSeller)).taxJobNumber === number)
+        const pageJob = await mustClaim(failedSeller)
+        if (ending === 'delivered') {
+          assert.equal((await post(pageJob, { sources: [...pageJob.sources, taxCapture()], report: blankReport() })).status, 200)
+        } else if (ending === 'lost-lease') {
+          const expire = () => rows.updateOne({ _id: seller._id }, { $set: { leaseUntil: new Date(0) } })
+          await expire()
+          await mustClaim(failedSeller)
+          await expire()
+          assert.equal(await claim(), null)
+        }
+        await navi.write('seller', { change: 'undo' })
+        const restored = await row(failedSeller)
+        assert.deepEqual([restored.state, restored.failure], ['failed', 'interpreter_failed'],
+          'restore ordinary failure after customer tax job: ' + ending)
+      }
+      await rows.updateOne({ _id: seller._id }, { $set: { finishedAt: new Date(0) } })
+      await until('withdrawn correction permits next-day worker retry', async () => (await row(failedSeller)).state === 'queued')
+      const retriedSeller = await mustClaim(failedSeller)
+      assert.equal(retriedSeller.context.merchantUrl, address)
+      assert.equal((await post(retriedSeller, siteAnswer(retriedSeller, { kind: '事業者', invoice: '' }))).status, 200)
       const outageId = await queue('customer-page-retry', 'website', new Date(), west)
       const outage = { failed: true, diagnostic: { code: 'interpreter_failed' } }
       assert.equal((await post(await mustClaim(outageId), outage)).status, 200)

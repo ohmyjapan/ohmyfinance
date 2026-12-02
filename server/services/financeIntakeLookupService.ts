@@ -84,6 +84,12 @@ async function workerFailureFields(row: any, at: Date) {
   return { workerFailedAt: at, retryStopped: !!delivered }
 }
 
+export function ordinaryLookupState(row: any) {
+  if (row.taxResumeLookup) return { state: 'queued', failure: '' }
+  if (row.shown?.state === 'failed') return { state: 'failed', failure: row.shown.failure }
+  return { state: 'ready', failure: '' }
+}
+
 export async function claimIntakeLookup(agent: any) {
   await initializeIntakeLookups()
   const operator = await IntakeLookupAccount.exists({ key: 'worker', ownerId: agent.ownerId })
@@ -92,12 +98,12 @@ export async function claimIntakeLookup(agent: any) {
   const scope = { ownerId: { $in: listed } }
   const now = new Date()
   const expiredFilter = { ...scope, state: 'working', leaseUntil: { $lte: now }, attempts: { $gte: 2 } }
-  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt taxJobNumber taxResumeLookup').lean()
+  const lost = await IntakeLookup.find(expiredFilter).select('lease failure workerFailedAt finishedAt taxJobNumber taxResumeLookup shown.state shown.failure').lean()
   for (const row of lost) {
     if (row.taxJobNumber) {
       await IntakeLookup.updateOne({ ...expiredFilter, _id: row._id, lease: row.lease },
-        { $set: { state: row.taxResumeLookup ? 'queued' : 'ready', failure: '', attempts: 0, taxPage: { state: 'unread', number: row.taxJobNumber },
-          ...(row.taxResumeLookup ? {} : { finishedAt: now }) }, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
+        { $set: { ...ordinaryLookupState(row), attempts: 0, taxPage: { state: 'unread', number: row.taxJobNumber },
+          ...(row.taxResumeLookup || row.shown?.state === 'failed' ? {} : { finishedAt: now }) }, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
       continue
     }
     const retry = await workerFailureFields(row, now)
@@ -185,20 +191,18 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     catch (error: any) { refused = true; failure = error.message === 'non_public_source' ? error.message : 'result_refused' }
   }
   const finishedAt = new Date()
-  const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, report: result?.report ?? null, finishedAt }
+  const fields: Record<string, any> = { state: failure ? 'failed' : 'ready', failure, finishedAt }
+  if (!row.taxJobNumber) fields.report = result?.report ?? null
   if (!row.taxJobNumber && retryableWorkerFailure(failure)) Object.assign(fields, await workerFailureFields(row, fields.finishedAt))
-  else Object.assign(fields, { workerFailedAt: null, retryStopped: false })
+  else if (!row.taxJobNumber) Object.assign(fields, { workerFailedAt: null, retryStopped: false })
   if (row.taxJobNumber) {
     // A follow-up supplies the registration only. Preserve the published identity and kind,
     // even when the worker returns no page or sends a failed post.
     const page = result && capturedTaxPage(row.taxJobNumber, result.sources)
     fields.taxPage = page || { state: 'unread', number: row.taxJobNumber }
-    fields.failure = ''
-    fields.state = row.taxResumeLookup ? 'queued' : 'ready'
-    if (row.taxResumeLookup) {
-      fields.attempts = 0
-      delete fields.finishedAt
-    }
+    Object.assign(fields, ordinaryLookupState(row))
+    if (row.taxResumeLookup) fields.attempts = 0
+    if (row.taxResumeLookup || fields.state === 'failed') delete fields.finishedAt
   } else if (failure) {
     fields.shown = { state: 'failed', failure }
     fields.kind = ''
@@ -214,8 +218,10 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
     fields.taxRequested = ''
   }
   if (result) {
-    fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
-    fields.evidenceRevision = row.revision
+    if (!row.taxJobNumber) {
+      fields.evidenceSlot = await saveEvidence(row, result.sources, result.report)
+      fields.evidenceRevision = row.revision
+    }
     fields.lastDeliveredAt = finishedAt
   }
   const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })

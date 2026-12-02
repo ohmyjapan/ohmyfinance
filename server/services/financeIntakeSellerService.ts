@@ -4,7 +4,7 @@ import { IntakeAuctionPage, IntakeLookup, IntakeLookupAccount, IntakeLookupEvide
 import { FinanceChatAgent } from '../models/FinanceChat'
 import User from '../models/User'
 import { createError } from 'h3'
-import { intakeLookupKey, queueIntakeLookup } from './financeIntakeLookupService'
+import { intakeLookupKey, ordinaryLookupState, queueIntakeLookup } from './financeIntakeLookupService'
 import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 
@@ -349,7 +349,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     fields.taxScanPending = change === 'undo' && !fields.taxPage && !!row?.shown?.number
     // Retire an in-flight job for the previous displayed number. An ordinary
     // lookup keeps its lease and may still publish the underlying result.
-    if (row?.taxJobNumber) Object.assign(fields, { state: row.taxResumeLookup ? 'queued' : 'ready', attempts: 0,
+    if (row?.taxJobNumber) Object.assign(fields, { ...ordinaryLookupState(row), attempts: 0,
       lease: null, leaseUntil: null, agentId: null, taxJobNumber: null, taxResumeLookup: false })
   }
   if (change === 'undo' && !website && !row?.shown && (fields.state || row?.state) === 'ready') {
