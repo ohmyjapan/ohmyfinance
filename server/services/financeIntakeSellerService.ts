@@ -393,7 +393,7 @@ function listedScope(ownerId: unknown, ids: string[]) {
 export async function recordSiteRequest(actorId: string, method: string, path: string, ownerId: unknown, reason: unknown) {
   await ensureConnection()
   await IntakeLookupRequest.create({ actorId, method, path, at: new Date(),
-    ownerId: validId(ownerId) ? ownerId : undefined, reason: typeof reason === 'string' ? reason : undefined })
+    ownerId: validId(ownerId) ? ownerId : undefined, reason: typeof reason === 'string' ? reason.slice(0, 500) : undefined })
 }
 
 async function accountStats(account: any, today: Date) {

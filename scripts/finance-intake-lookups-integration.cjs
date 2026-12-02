@@ -711,6 +711,10 @@ async function main() {
       const audit = col('financeintakelookuprequests'), entryAudit = col('developerentryrequests')
       const auditCount = () => audit.countDocuments()
       const query = 'developer/sites?ownerId=' + east._id
+      const reasonPrefix = 'a'.repeat(500)
+      await ok('developer/sites/retry', developer.token, { reason: reasonPrefix + 'b' })
+      const recordedRequest = await audit.findOne({ actorId: developer._id, path: 'sites/retry' }, { sort: { _id: -1 } })
+      assert.equal(recordedRequest.reason, reasonPrefix, 'developer audit reason is limited to 500 characters')
       for (const [path, body] of [[query, undefined], ['developer/sites/retry', { ownerId: String(east._id), reason: 'page_unreadable' }],
         ['developer/sites/pages/reread', { ownerId: String(east._id), reason: 'no_flag' }]]) {
         const beforeEntry = await entryAudit.countDocuments()
