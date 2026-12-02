@@ -169,7 +169,7 @@ onBeforeUnmount(() => {
 .lane-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
 .legend summary { cursor:pointer; text-decoration:underline; text-underline-offset:.2em }
 .legend[open] { flex-basis:100% }
-@media (max-width:639px) {
+@container omf-page (max-width:639px) {
   .column-labels,.not-applicable { display:none }
   .account:first-of-type { margin-top:.75rem; border-top:1px solid; border-top-color:inherit }
   .row { display:flex; flex-wrap:wrap; gap:.4rem .85rem; position:relative; padding:.8rem 1.6rem .8rem .2rem }
