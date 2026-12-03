@@ -55,7 +55,7 @@ async function storeOrder(ownerId, id = String(oid()), entry = 11) {
   return id
 }
 
-async function withApp(uri, work, passMs = 0) {
+async function withApp(uri, work, passMs = 0, forbidPaymentContext = false) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'customer-list-app-'))
   const secret = randomBytes(32).toString('hex')
   let server, closed
@@ -65,7 +65,23 @@ async function withApp(uri, work, passMs = 0) {
     const port = listener.address().port
     await new Promise(resolve => listener.close(resolve))
     const origin = 'http://127.0.0.1:' + port
-    server = spawn(process.execPath, ['.output/server/index.mjs'], {
+    const args = []
+    if (forbidPaymentContext) {
+      const hook = path.join(dir, 'forbid-payment-context.mjs')
+      await fs.writeFile(hook, `import { registerHooks } from 'node:module'
+import { writeFileSync } from 'node:fs'
+registerHooks({ load(url, context, next) {
+  const result = next(url, context)
+  if (!url.endsWith('/financePaymentMatchService.mjs')) return result
+  const anchor = 'async function context(ownerId, readScope) {'
+  const source = String(result.source)
+  if (source.split(anchor).length !== 2) throw Error('payment context fixture anchor')
+  writeFileSync(${JSON.stringify(path.join(dir, 'guard-loaded'))}, '1')
+  return { ...result, source: source.replace(anchor, anchor + 'throw Error("whole-account payment read");') }
+} })`)
+      args.push('--import', require('node:url').pathToFileURL(hook).href)
+    }
+    server = spawn(process.execPath, [...args, '.output/server/index.mjs'], {
       cwd: process.env.OMF_CUSTOMER_LIST_APP_ROOT || path.resolve(__dirname, '..'), windowsHide: true, stdio: 'ignore',
       env: { ...process.env, MONGO_URI: uri, MONGODB_URI: uri, NUXT_MONGO_URI: uri, NODE_ENV: 'production',
         HOST: '127.0.0.1', PORT: String(port), NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port), BASE_URL: origin,
@@ -171,6 +187,73 @@ async function checkOrderShapes(ownerId, uri, app) {
   assert.equal(detail.sellers[0].company, 'Invented company 11', 'list:23 store match stands in the seller block')
   assert.equal(detail.website.company, 'Invented delivery company')
   assert.deepEqual(answer.records[0].sellers, detail.sellers)
+}
+
+async function checkConfirmed(ownerId, uri) {
+  const scope = { ownerId: oid(ownerId) }
+  const payments = collection('financepayments')
+  const name = 'Invented statement violet', company = 'Invented violet company'
+  const number = 'T4000000000013'
+  const cells = [row(11), [name, 'T', company, number, '', '', name],
+    ['', '無', 'Invented second bank company', '', '', name]]
+  await service(9).loadCustomerList({ ownerId, bytes: workbook([headers, ...cells]), filename: 'invented.xlsx', source: 'command', apply: true })
+  const id = await storeOrder(ownerId), releasedOrder = await storeOrder(ownerId)
+  const bank = oid(), otherBank = oid(), unconnected = oid()
+  await collection('financebankaccounts').insertMany([['rakuten', bank], ['paypay', otherBank], ['', unconnected]].map(([provider, _id]) =>
+    ({ ...scope, _id, name: 'Invented bank ' + _id, ...(provider ? { connection: { provider } } : {}) })))
+  const allocation = (recordId, status = 'linked') => ({ status, target: { kind: 'intake', recordId } })
+  const payment = (key, kind, source, allocations, description = name) => ({ ...scope, paymentKey: key, kind, source, description,
+    date: '2030-02-02', amount: 31, revision: 1, updatedAt: new Date(), allocations })
+  const card = payment('invented-card', 'card', { accountId: String(oid()) }, [allocation(id), allocation(id), allocation(releasedOrder, 'released')])
+  await payments.insertOne(card)
+  await payments.insertOne({ ...payment('invented-other-owner', 'card', {}, [allocation(id)], 'Invented foreign statement'), ownerId: oid() })
+  const snapshot = () => payments.find({}).sort({ _id: 1 }).toArray()
+  await withApp(uri, async app => {
+    const api = route => app.api(app.token(ownerId), route)
+    // Force the payment module to load and prove the throwing replacement is installed.
+    const response = await fetch(app.origin + '/api/finance-payments/payments', { headers: { authorization: 'Bearer ' + app.token(ownerId) } })
+    assert.equal(response.status, 500)
+    await response.text()
+    assert.ok(existsSync(path.join(app.dir, 'guard-loaded')), 'list:9 replaced the whole-account reader')
+    async function read() {
+      const before = await snapshot()
+      const detail = await api('finance-intake/records/' + id + '/seller')
+      const list = (await api('finance-intake/records')).records.find(r => r.id === id)
+      assert.deepEqual(list.customerList, detail.customerList, 'list:23 both shapes give the same confirmed names')
+      assert.deepEqual(await snapshot(), before, 'list:9 allocations changed during display')
+      return detail
+    }
+    const first = await read()
+    assert.equal(first.customerList.lines[0].source, 'confirmed', 'list:9 the confirmed statement takes precedence over the store name')
+    assert.deepEqual(first.customerList.lines.map(l => [l.name, l.company]), [[name, company]])
+    assert.ok(first.customerList.text.includes('確定'))
+    assert.equal(first.sellers[0].company, company)
+    const released = await api('finance-intake/records/' + releasedOrder + '/seller')
+    assert.equal(released.customerList.lines[0].source, 'store')
+    const bankPayment = payment('invented-bank', 'bank', { bankAccountId: String(bank) }, [allocation(id)])
+    await payments.insertOne(bankPayment)
+    const same = await read()
+    assert.deepEqual(same.customerList.lines.map(l => l.company), [company, company])
+    assert.equal(same.sellers[0].company, company, 'several payments reaching the same sheet row can stand')
+    const change = async fields => payments.updateOne({ ...scope, paymentKey: bankPayment.paymentKey }, { $set: fields, $currentDate: { updatedAt: true } })
+    await change({ 'source.bankAccountId': String(otherBank) })
+    const different = await read()
+    assert.deepEqual(different.customerList.lines.map(l => l.company), [company, 'Invented second bank company'])
+    assert.ok(!different.sellers[0].company, 'two different payment rows cannot stand')
+    await change({ 'source.bankAccountId': String(unconnected) })
+    const ambiguous = await read()
+    assert.match(ambiguous.customerList.lines[1].text, /2 行あり、内容が異なります/)
+    assert.ok(!ambiguous.sellers[0].company)
+    await change({ description: 'Invented missing bank text' })
+    const absent = await read()
+    assert.match(absent.customerList.text, /お客様の表にこの明細名はありません/)
+    assert.ok(!absent.sellers[0].company)
+    const before = await snapshot()
+    await service(9).runCustomerListPass(ownerId, (owner, kind, host, value) => [owner, kind, host, value].join('/'))
+    assert.ok(await collection('financeintakelookups').findOne({ ...scope, type: 'number', 'shown.number': number }),
+      'list:20 an exact confirmed number gets a registry row even when it cannot stand')
+    assert.deepEqual(await snapshot(), before, 'list:9 pass changed a confirmed payment')
+  }, 0, true)
 }
 
 async function signedInPage(app, ownerId, work) {
@@ -502,7 +585,7 @@ async function main() {
     const uri = mongo.getUri('customer_list_checks')
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
-    const checks = [[20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+    const checks = [[9, checkConfirmed], [20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
     async function run(groups, app) {
@@ -518,8 +601,8 @@ async function main() {
         }
       }
     }
-    await run(checks.filter(([id]) => id === 20))
-    const remaining = checks.filter(([id]) => id !== 20)
+    await run(checks.filter(([id]) => [9, 20].includes(id)))
+    const remaining = checks.filter(([id]) => ![9, 20].includes(id))
     if (remaining.some(([id]) => [4, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
     else await run(remaining)
   } finally {
