@@ -39,7 +39,7 @@ export default {
       notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
       const control = await run(root, [integration])
       notes.push(control.text.trim())
-      if (control.code !== 0 || [3, 4, 5, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+      if (control.code !== 0 || [3, 4, 5, 9, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
         throw Error('integration control did not complete')
       }
       executed = true
@@ -47,7 +47,7 @@ export default {
       await symlink(path.join(root, 'node_modules'), modules, process.platform === 'win32' ? 'junction' : 'dir')
       linked = true
       for (const file of [...files, 'shared/amex.mjs', 'shared/finance-draft.mjs', 'shared/finance-company-public-research.mjs',
-        'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'server/models/FinanceIntake.ts', 'server/models/User.ts']) {
+        'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'server/models/FinanceIntake.ts', 'server/models/FinancePaymentMatch.ts', 'server/models/User.ts']) {
         await mkdir(path.dirname(path.join(dir, file)), { recursive: true })
         await cp(path.join(root, file), path.join(dir, file))
       }

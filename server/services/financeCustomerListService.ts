@@ -4,12 +4,13 @@ import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
 import { CustomerListError, applyListStanding, exactListMatch, indexCustomerListRows, orderCustomerList, orderStoreName,
-  readCustomerListSheet, usableListNumber, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
+  readCustomerListSheet, usableListNumber, type ListColumn, type ListStatement, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
 import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 import { auctionId, orderAddresses, sellerBusinessKind, taxPageAddress, websiteHost, type DisplayRow, type OrderPartyBlock } from '../../shared/finance-intake-sellers.mjs'
 import { CustomerListLoad as Loads, CustomerListRow as Rows } from '../models/FinanceCustomerList'
 import { IntakeAuctionPage, IntakeLookup, IntakeLookupAccount } from '../models/FinanceIntakeLookup'
 import { IntakeRecord } from '../models/FinanceIntake'
+import { BankAccount, PaymentMatch } from '../models/FinancePaymentMatch'
 
 export const CUSTOMER_LIST_MAX_BYTES = 10 * 1024 * 1024
 type LoadInput = { ownerId: string, bytes: Buffer, filename: string, source: 'command', apply: boolean, smaller?: boolean }
@@ -34,21 +35,65 @@ async function matchingRows(ownerId: string, load: PublishedLoad, names: NameQue
 const registryHost = new URL(taxPageAddress('')).hostname
 type LookupKey = (ownerId: string, type: 'number', host: string, identity: string) => string
 
+type PaymentSnapshot = {
+  kind: 'card' | 'bank', source?: { bankAccountId?: string }, description?: string,
+  allocations: { status: string, target?: { kind: string, recordId?: string } }[]
+}
+async function confirmedStatements(ownerId: string, orderIds: string[]) {
+  const orders = new Set(orderIds)
+  const payments = await PaymentMatch.find({ ownerId, allocations: { $elemMatch: {
+    status: 'linked', 'target.kind': 'intake', 'target.recordId': { $in: orderIds }
+  } } }).select('kind source.bankAccountId description allocations.status allocations.target.kind allocations.target.recordId')
+    .sort({ _id: 1 }).lean<PaymentSnapshot[]>()
+  const bankIds = [...new Set(payments.filter(p => p.kind === 'bank').map(p => p.source?.bankAccountId).filter(Boolean))]
+  const banks = bankIds.length ? await BankAccount.find({ ownerId, _id: { $in: bankIds } })
+    .select('connection.provider').lean<{ _id: unknown, connection?: { provider?: string } }[]>() : []
+  const providers = new Map(banks.map(b => [String(b._id), b.connection?.provider]))
+  const byOrder = new Map<string, ListStatement[]>()
+  for (const p of payments) {
+    if (!p.description?.trim()) continue
+    const provider = providers.get(String(p.source?.bankAccountId))
+    const columns: ListColumn[] = p.kind === 'card' ? ['カード'] : provider === 'rakuten' ? ['楽天銀行'] :
+      provider === 'paypay' ? ['PAYPAY銀行'] : !provider && providers.has(String(p.source?.bankAccountId)) ? ['楽天銀行', 'PAYPAY銀行'] : []
+    const linked = new Set(p.allocations.filter(a => a.status === 'linked' && a.target?.kind === 'intake').map(a => String(a.target?.recordId)))
+    for (const id of linked) if (orders.has(id)) {
+      const group = byOrder.get(id) || []
+      group.push({ name: p.description, columns })
+      byOrder.set(id, group)
+    }
+  }
+  return byOrder
+}
+
+function nameQueries(stores: string[], hosts: string[], statements: Iterable<ListStatement[]>) {
+  const names = new Map<ListColumn, Set<string>>()
+  function add(column: ListColumn, name: string) {
+    if (!name) return
+    const bucket = names.get(column) || new Set<string>()
+    bucket.add(name)
+    names.set(column, bucket)
+  }
+  for (const store of stores) add('カード', normalizeMerchant(store))
+  for (const host of hosts) add('代引き', host)
+  for (const group of statements) for (const statement of group) {
+    for (const column of statement.columns) add(column, normalizeMerchant(statement.name))
+  }
+  return Array.from(names, ([column, bucket]) => ({ column, foldedName: { $in: [...bucket] } }))
+}
+
 export async function addOrderCustomerLists<T extends { website: OrderPartyBlock, sellers: OrderPartyBlock[] }>(
   ownerId: string, records: any[], blocks: T[], lookupKey: LookupKey,
   partyContext: (record: any, address: string, seller: OrderPartyBlock & { lookupKey?: string }) => StandingContext) {
   let load = await currentCustomerList(ownerId)
   if (!load || !records.length) return blocks
+  const ids = records.map(r => String(r.id ?? r._id))
+  const confirmed = await confirmedStatements(ownerId, ids)
   const orders = records.map((record, i) => {
     const contexts = orderAddresses(record).map((address, j) => partyContext(record, address, blocks[i].sellers[j]))
-    return { store: orderStoreName(record, contexts.map(c => c.business)),
+    return { store: confirmed.has(ids[i]) ? '' : orderStoreName(record, contexts.map(c => c.business)), payments: confirmed.get(ids[i]),
       host: websiteHost(record.values?.merchantUrl), context: contexts[0] }
   })
-  const stores = [...new Set(orders.map(o => normalizeMerchant(o.store)).filter(Boolean))]
-  const hosts = [...new Set(orders.map(o => o.host).filter(Boolean))]
-  const names = []
-  if (stores.length) names.push({ column: 'カード', foldedName: { $in: stores } })
-  if (hosts.length) names.push({ column: '代引き', foldedName: { $in: hosts } })
+  const names = nameQueries(orders.map(o => o.store), orders.map(o => o.host), confirmed.values())
 
   while (load) {
     const rows = await matchingRows(ownerId, load, names)
@@ -58,7 +103,7 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
     if (!load._id.equals(newest?._id)) { load = newest; continue }
     const index = indexCustomerListRows(rows)
     const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
-    const lists = orders.map(order => orderCustomerList(index, order.store, order.host, day))
+    const lists = orders.map(order => orderCustomerList(index, order.store, order.host, day, order.payments))
     const numbers = new Set(lists.flatMap(list => list.lines.map(line => line.number).filter((n): n is string => !!n)))
     const keys = Array.from(numbers, number => lookupKey(ownerId, 'number', registryHost, number))
     const read = keys.length ? await IntakeLookup.find({ ownerId, type: 'number', key: { $in: keys } })
@@ -74,16 +119,18 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
 export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey) {
   const load = await currentCustomerList(ownerId)
   if (!load) return
-  const [lastOrder, lastSite, lastPage] = await Promise.all([
+  const [lastOrder, lastSite, lastPage, lastPayment] = await Promise.all([
     IntakeRecord.findOne({ ownerId }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
     IntakeLookup.findOne({ ownerId, type: 'website' }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
-    IntakeAuctionPage.findOne({ ownerId }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean()
+    IntakeAuctionPage.findOne({ ownerId }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
+    PaymentMatch.findOne({ ownerId, 'allocations.0': { $exists: true } }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt revision').lean()
   ])
-  const stamp = JSON.stringify([lastOrder, lastSite, lastPage])
+  const stamp = JSON.stringify([lastOrder, lastSite, lastPage, lastPayment])
   if (load.numberScan === stamp) return
   const records = await IntakeRecord.find({ ownerId })
     .select('values.merchant values.merchantUrl extra.ファイルの種類 extra.出品者区分 extra.商品URL（全件）')
-    .lean<Parameters<typeof orderAddresses>[0][]>()
+    .lean<(Parameters<typeof orderAddresses>[0] & { _id: unknown })[]>()
+  const confirmed = await confirmedStatements(ownerId, records.map(r => String(r._id)))
   const addresses = records.map(record => orderAddresses(record))
   const hosts = new Set<string>(), auctions = new Set<string>()
   for (const links of addresses) for (const link of links) {
@@ -101,17 +148,20 @@ export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey)
   const byAuction = new Map(pages.map(page => [page.auctionId, page] as const))
   const names = new Set<string>()
   records.forEach((record, i) => {
+    if (confirmed.has(String(record._id))) return
     const kinds = addresses[i].map(link => sellerBusinessKind(record, link, byHost.get(websiteHost(link)), byAuction.get(auctionId(link))))
     const name = normalizeMerchant(orderStoreName(record, kinds))
     if (name) names.add(name)
   })
-  const index = indexCustomerListRows(await matchingRows(ownerId, load, names.size ? [{ column: 'カード', foldedName: { $in: [...names] } }] : []))
+  const index = indexCustomerListRows(await matchingRows(ownerId, load, nameQueries([...names], [], confirmed.values())))
   const numbers = new Set<string>()
-  for (const name of names) {
-    const match = exactListMatch(index, ['カード'], name)
+  function collect(columns: ListColumn[], name: string) {
+    const match = exactListMatch(index, columns, name)
     const number = match.state === 'matched' && usableListNumber(match.row)
     if (number) numbers.add(number)
   }
+  for (const name of names) collect(['カード'], name)
+  for (const group of confirmed.values()) for (const statement of group) collect(statement.columns, statement.name)
   const now = new Date()
   if (numbers.size) await IntakeLookup.bulkWrite(Array.from(numbers, number => ({ updateOne: {
     filter: { ownerId, key: lookupKey(ownerId, 'number', registryHost, number) },

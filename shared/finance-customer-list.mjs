@@ -91,12 +91,13 @@ export function orderStoreName(order, kinds) {
 }
 
 export function customerListLine(match, source, name, day) {
-  const basis = source === 'delivery' ? '購入サイトと表の代引きのホストが一致' : '店舗名がお客様の表の明細名と一致'
+  const basis = { delivery: '購入サイトと表の代引きのホストが一致', confirmed: '確定した支払いの明細',
+    store: '店舗名がお客様の表の明細名と一致' }[source]
   const details = { source, name, day }
   if (match.state !== 'matched') {
     const message = match.state === 'conflict' ? 'お客様の表に同じ明細名が ' + match.count + ' 行あり、内容が異なります' :
       'お客様の表にこの明細名はありません'
-    return { ...details, text: message + '（' + name + ' ・ 表の更新日 ' + day + '）' }
+    return { ...details, text: message + '（' + name + ' ・ 表の更新日 ' + day + '）' + (source === 'confirmed' ? ' · ' + basis : '') }
   }
   const { row } = match
   const parts = [row.company, row.number]
@@ -106,13 +107,14 @@ export function customerListLine(match, source, name, day) {
   if (row.invalidNumber) parts.push('登録番号の形式が正しくありません')
   const shortText = 'お客様の表: ' + parts.filter(Boolean).join(' · ')
   const label = source === 'delivery' ? '代引き' : '明細名'
-  return { ...details, company: row.company, number: row.number, status: row.status, shortText,
+  return { ...details, ...(source === 'confirmed' ? { sourceRow: row.sourceRow } : {}),
+    company: row.company, number: row.number, status: row.status, shortText,
     text: shortText + '（' + label + ': ' + row.name + ' ・ 表の更新日 ' + day + '） · ' + basis }
 }
 
-export function orderCustomerList(index, storeName, host, day) {
-  const lines = []
-  if (storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
+export function orderCustomerList(index, storeName, host, day, payments = []) {
+  const lines = payments.map(({ name, columns }) => customerListLine(exactListMatch(index, columns, name), 'confirmed', name, day))
+  if (!lines.length && storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
   if (host) {
     const delivery = exactListMatch(index, ['代引き'], host)
     if (delivery.state !== 'absent') lines.push(customerListLine(delivery, 'delivery', host, day))
@@ -143,6 +145,8 @@ function standingBlock(original, row, line, purchaseDate, pages) {
 export function applyListStanding(original, customerList, context, purchaseDate, pages = new Map()) {
   let sellers = original.sellers
   const oneSeller = sellers.length === 1 && !sellers[0].saved
+  const confirmed = customerList.lines.filter(line => line.source === 'confirmed')
+  const sameRow = confirmed.every(line => line.company && !line.prefix && line.sourceRow === confirmed[0].sourceRow)
   const deliveryLine = customerList.lines.find(line => line.source === 'delivery')
   const website = oneSeller ? standingBlock(original.website, context.mainSite, deliveryLine, purchaseDate, pages) : original.website
   const sellerSite = website.host === websiteHost(sellers[0]?.address) ? website :
@@ -160,7 +164,7 @@ export function applyListStanding(original, customerList, context, purchaseDate,
     if (operator) notes.push('サイト運営会社と同じです')
     const number = listPageNumber(line)
     if (number) notes.push(taxLine(pages.get(number), purchaseDate))
-    if (!delivery && oneSeller && context.business === 'business' && !operator && !context.seller?.correction) {
+    if (!delivery && sameRow && oneSeller && context.business === 'business' && !operator && !context.seller?.correction) {
       sellers = [standingBlock(target, context.own ? context.site : context.seller, line, purchaseDate, pages)]
     }
     return notes.length ? { ...line, text: [line.text, ...notes].join(' · ') } : line

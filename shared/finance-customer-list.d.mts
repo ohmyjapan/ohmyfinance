@@ -29,7 +29,8 @@ export function usableListNumber(row: Pick<CustomerListRow, 'number' | 'invalidN
 export type ListMatchRow = Omit<CustomerListRow, 'numberCell'>
 type NameIndex = Map<ListColumn, Map<string, ListMatchRow[]>>
 export type ListMatch = { state: 'absent' } | { state: 'conflict', count: number } | { state: 'matched', row: ListMatchRow }
-export type ListSource = 'store' | 'delivery'
+export type ListSource = 'store' | 'delivery' | 'confirmed'
+export type ListStatement = { name: string, columns: ListColumn[] }
 export interface CustomerListLine {
   source: ListSource
   name: string
@@ -37,6 +38,7 @@ export interface CustomerListLine {
   company?: string
   number?: string
   status?: string
+  sourceRow?: number
   text: string
   shortText?: string
 }
@@ -44,7 +46,7 @@ export function indexCustomerListRows(rows: ListMatchRow[]): NameIndex
 export function exactListMatch(index: NameIndex, columns: ListColumn[], name: string): ListMatch
 export function orderStoreName(order: { values?: { merchant?: string } }, kinds: SellerBusinessKind[]): string
 export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine
-export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string):
+export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string, payments?: ListStatement[]):
   { day: string, lines: CustomerListLine[], text: string, shortText: string }
 export type StandingContext = { business: SellerBusinessKind, own: boolean, site?: DisplayRow, seller?: DisplayRow, mainSite?: DisplayRow }
 export function listPageNumber(line: CustomerListLine): string
