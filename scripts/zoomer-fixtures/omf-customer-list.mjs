@@ -2,7 +2,7 @@
 // Run the controls on an owned MongoDB, then restore each defect in a disposable
 // copy and require its named assertion. No account or file from outside the test is used.
 import { execFile } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,12 +12,14 @@ const service = 'server/services/financeCustomerListService.ts'
 const integration = 'scripts/finance-customer-list-integration.cjs'
 const unit = 'scripts/finance-customer-list.test.mjs'
 const files = [service, integration, unit, 'shared/finance-customer-list.mjs', 'shared/finance-customer-list.d.mts',
-  'server/models/FinanceCustomerList.ts', 'scripts/manage-customer-list.ts']
+  'server/models/FinanceCustomerList.ts', 'scripts/manage-customer-list.ts', 'shared/finance-intake-sellers.mjs',
+  'shared/finance-intake-sellers.d.mts', 'server/services/financeIntakeSellerService.ts', 'server/services/financeIntakeActionService.ts',
+  'pages/intake/index.vue', 'pages/intake/[id].vue']
 export const timeoutMs = 300000
 
-function run(cwd, args, checks = '') {
+function run(cwd, args, checks = '', appRoot = root) {
   return new Promise(resolve => execFile(process.execPath, args, { cwd, windowsHide: true, timeout: 120000,
-    env: { ...process.env, MONGO_URI: '', MONGODB_URI: '', NUXT_MONGO_URI: '', OMF_CUSTOMER_LIST_CHECKS: checks }
+    env: { ...process.env, MONGO_URI: '', MONGODB_URI: '', NUXT_MONGO_URI: '', OMF_CUSTOMER_LIST_CHECKS: checks, OMF_CUSTOMER_LIST_APP_ROOT: appRoot }
   }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
 }
 
@@ -36,7 +38,7 @@ export default {
       notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
       const control = await run(root, [integration])
       notes.push(control.text.trim())
-      if (control.code !== 0 || [3, 4, 5, 22].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+      if (control.code !== 0 || [3, 4, 5, 18, 19, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
         throw Error('integration control did not complete')
       }
       executed = true
@@ -44,7 +46,7 @@ export default {
       await symlink(path.join(root, 'node_modules'), modules, process.platform === 'win32' ? 'junction' : 'dir')
       linked = true
       for (const file of [...files, 'shared/amex.mjs', 'shared/finance-draft.mjs', 'shared/finance-company-public-research.mjs',
-        'server/models/FinanceIntakeLookup.ts', 'server/models/User.ts']) {
+        'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'server/models/FinanceIntakeLookup.ts', 'server/models/User.ts']) {
         await mkdir(path.dirname(path.join(dir, file)), { recursive: true })
         await cp(path.join(root, file), path.join(dir, file))
       }
@@ -57,6 +59,26 @@ export default {
       const failure = mutant.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:5') && line.includes('list:5 short load accepted'))
       if (mutant.code !== 1 || !failure) throw Error('short load accepted: named assertion did not fail: ' + mutant.text)
       notes.push('short load accepted: ' + failure)
+      await writeFile(target, original)
+
+      const output = path.join(dir, '.output')
+      await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })
+      const chunks = path.join(output, 'server/chunks')
+      const rowRead = 'find({ ownerId, loadId: load._id, $or: names })'
+      let hits = 0
+      for (const name of await readdir(chunks, { recursive: true })) {
+        if (!name.endsWith('.mjs')) continue
+        const file = path.join(chunks, name)
+        const code = await readFile(file, 'utf8')
+        if (!code.includes(rowRead)) continue
+        hits += code.split(rowRead).length - 1
+        await writeFile(file, code.replace(rowRead, 'find({ loadId: load._id, $or: names })'))
+      }
+      if (hits !== 1) throw Error('expected one compiled list row read, got ' + hits)
+      const unscoped = await run(root, [integration], '18', dir)
+      const accountFailure = unscoped.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:18') && line.includes('read missing its account'))
+      if (unscoped.code !== 1 || !accountFailure) throw Error('unscoped row read: named assertion did not fail: ' + unscoped.text)
+      notes.push('list read without its account: ' + accountFailure)
       return { pass: true, databaseCoverage: { executed, ownedProcess: executed }, message: notes.join('\n') }
     } catch (error) {
       notes.push(error.message)
