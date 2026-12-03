@@ -19,9 +19,13 @@ require('tsx/cjs')
 
 const headers = ['カード', 'T番号7', '会社名', 'T番号', '代引き', 'PAYPAY銀行', '楽天銀行', 'T番号4']
 const row = n => ['Invented entry ' + n, '無', 'Invented company ' + n, '無', '', '', '', 'ignored']
-function workbook(cells) {
+function workbook(cells, second) {
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(cells), 'Invented')
+  if (second) {
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([[second.marker]]), 'Invented additional sheet')
+    book.Workbook = { Sheets: [{ Hidden: 0 }, { Hidden: second.hidden }] }
+  }
   return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' })
 }
 const serviceFile = path.resolve(__dirname, '../server/services/financeCustomerListService.ts')
@@ -55,7 +59,7 @@ async function storeOrder(ownerId, id = String(oid()), entry = 11) {
   return id
 }
 
-async function withApp(uri, work, passMs = 0, forbidPaymentContext = false) {
+async function withApp(uri, work, passMs = 0, guard = '') {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'customer-list-app-'))
   const secret = randomBytes(32).toString('hex')
   let server, closed
@@ -66,7 +70,7 @@ async function withApp(uri, work, passMs = 0, forbidPaymentContext = false) {
     await new Promise(resolve => listener.close(resolve))
     const origin = 'http://127.0.0.1:' + port
     const args = []
-    if (forbidPaymentContext) {
+    if (guard === 'payment') {
       const hook = path.join(dir, 'forbid-payment-context.mjs')
       await fs.writeFile(hook, `import { registerHooks } from 'node:module'
 import { writeFileSync } from 'node:fs'
@@ -81,14 +85,33 @@ registerHooks({ load(url, context, next) {
 } })`)
       args.push('--import', require('node:url').pathToFileURL(hook).href)
     }
+    if (guard === 'worksheet') {
+      const hook = path.join(dir, 'forbid-worksheet.mjs')
+      await fs.writeFile(hook, `import { registerHooks } from 'node:module'
+import { appendFileSync } from 'node:fs'
+registerHooks({ load(url, context, next) {
+  const result = next(url, context)
+  if (!url.endsWith('/nitro.mjs')) return result
+  const anchor = 'function parse_ws_xml(data, opts, idx, rels, wb, themes, styles) {'
+  const source = String(result.source)
+  if (source.split(anchor).length !== 2) throw Error('worksheet reader fixture anchor')
+  const fail = 'appendFileSync(' + JSON.stringify(${JSON.stringify(path.join(dir, 'worksheet-read'))}) + ', "1"); throw Error("worksheet reader called");'
+  return { ...result, source: "import { appendFileSync } from 'node:fs';\\n" + source.replace(anchor, anchor + fail) }
+} })`)
+      args.push('--import', require('node:url').pathToFileURL(hook).href)
+    }
+    let logs = ''
+    const dataDir = path.join(dir, 'data')
+    await fs.mkdir(dataDir)
     server = spawn(process.execPath, [...args, '.output/server/index.mjs'], {
-      cwd: process.env.OMF_CUSTOMER_LIST_APP_ROOT || path.resolve(__dirname, '..'), windowsHide: true, stdio: 'ignore',
+      cwd: process.env.OMF_CUSTOMER_LIST_APP_ROOT || path.resolve(__dirname, '..'), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, MONGO_URI: uri, MONGODB_URI: uri, NUXT_MONGO_URI: uri, NODE_ENV: 'production',
         HOST: '127.0.0.1', PORT: String(port), NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port), BASE_URL: origin,
-        OMF_DATA_DIR: dir, JWT_SECRET: secret, OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_SYNC_SCHEDULE_MS: '0',
+        OMF_DATA_DIR: dataDir, JWT_SECRET: secret, OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_SYNC_SCHEDULE_MS: '0',
         SLACK_BOT_TOKEN: '', SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '', OMF_GMAIL_CLIENT_ID: '', OMF_GMAIL_CLIENT_SECRET: '' }
     })
-    closed = once(server, 'exit')
+    for (const stream of [server.stdout, server.stderr]) stream.on('data', chunk => { logs += chunk.toString() })
+    closed = once(server, 'close')
     let healthy = false
     for (let i = 0; i < 150 && server.exitCode === null; i++) {
       const data = await fetch(origin + '/api/health', { signal: AbortSignal.timeout(1000) }).then(r => r.json()).catch(() => null)
@@ -103,7 +126,7 @@ registerHooks({ load(url, context, next) {
       assert.equal(r.status, 200, route + ' HTTP ' + r.status)
       return r.json()
     }
-    return await work({ api, token, origin, dir })
+    return await work({ api, token, origin, dir, dataDir, logs: () => logs })
   } finally {
     if (server) { server.kill(); await closed }
     await fs.rm(dir, { recursive: true, force: true })
@@ -175,6 +198,21 @@ async function checkAccount(ownerId, uri, app) {
   assert.equal(confirmed.customerList.lines[0].source, 'confirmed')
   assert.ok(confirmed.customerList.text.includes('お客様の表にこの明細名はありません'))
   assert.ok(!JSON.stringify(confirmed).includes('Invented company 11'))
+  const unlisted = String(oid())
+  await collection('users').insertOne({ _id: oid(unlisted), email: unlisted + '@example.invalid', isActive: true, isEmailVerified: true, sessionVersion: 0 })
+  const bytes = workbook([headers, row(18)])
+  for (const body of [undefined, bytes]) {
+    assert.equal((await listRequest(app, null, body)).status, 401)
+    assert.equal((await listRequest(app, unlisted, body)).status, 404)
+  }
+  assert.equal((await listRequest(app, unlisted, Buffer.alloc(10 * 1024 * 1024 + 1))).status, 404)
+  for (const name of ['financecustomerlistloads', 'financecustomerlistrows']) {
+    assert.equal(await collection(name).countDocuments({ ownerId: oid(unlisted) }), 0)
+  }
+  const own = await listRequest(app, second, bytes)
+  assert.equal(own.status, 200, 'list:18 listed account can post its own workbook')
+  assert.ok(await collection('financecustomerlistrows').findOne({ ownerId: oid(second), name: row(18)[0] }))
+  assert.ok(await collection('financecustomerlistrows').findOne({ ownerId: oid(ownerId), name: row(11)[0] }))
 }
 
 async function checkNoList(ownerId, uri, app) {
@@ -287,7 +325,7 @@ async function checkConfirmed(ownerId, uri) {
     assert.ok(await collection('financeintakelookups').findOne({ ...scope, type: 'number', 'shown.number': number }),
       'list:20 an exact confirmed number gets a registry row even when it cannot stand')
     assert.deepEqual(await snapshot(), before, 'list:9 pass changed a confirmed payment')
-  }, 0, true)
+  }, 0, 'payment')
 }
 
 async function signedInPage(app, ownerId, work) {
@@ -480,7 +518,73 @@ async function measureFitPass(ownerId) {
   }
   console.log('5000 orders / 12000 list rows / 2500 active card lines; changed pass ms:', changed.join(', '), 'unchanged ms:', unchanged.join(', '))
 }
-async function checkHeaders(ownerId) {
+function listRequest(app, ownerId, bytes, name = 'invented.xlsx') {
+  return fetch(app.origin + '/api/finance-intake/customer-list?name=' + encodeURIComponent(name), {
+    method: bytes === undefined ? 'GET' : 'POST',
+    headers: { ...(ownerId ? { authorization: 'Bearer ' + app.token(ownerId) } : {}),
+      'content-type': name.endsWith('.csv') ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    body: bytes
+  })
+}
+
+async function noStoredMarker(marker) {
+  const db = mongoose.connection.db
+  for (const { name } of await db.listCollections().toArray()) {
+    for await (const doc of db.collection(name).find({})) {
+      assert.ok(!JSON.stringify(doc).includes(marker), 'private cell persisted in ' + name)
+    }
+  }
+}
+
+async function checkOneSheet(ownerId, uri) {
+  // The twelve shapes of test 1, in this integration's header order.
+  const valid = 'T6000000000011', invalid = 'T5000000000011'
+  const cells = [headers, ['Ａ０１', 'T', 'Invented A', valid, '', '', 'Invented bank A'],
+    ['', 'T', 'Invented B', invalid, '', 'Invented bank B'], ['Invented C', 'T', 'Invented C', 'previous ' + valid],
+    ['Invented D', '無', 'Invented D', '無'], ['Invented E', '無', 'Invented E', '不明'],
+    ['', 'T', 'Invented F', '', 'https://first.example.invalid/order/7'], ['Invented G', '対象外', 'Invented G', '分類用の文'],
+    ['Invented H', '無', 'Invented H', valid], ['', 'T', 'Invented I', '123', '', '', 'Invented I'],
+    ['Invented J', 'T', 'Invented J', 'T123'], ['', 'T', 'Invented without name', valid], ['Invented without company', 'T', '', valid]]
+  const counts = { read: 12, kept: 11, noName: 1, noCompany: 1 }
+  const marker = 'INVENTED-PRIVATE-SHEET-' + randomUUID()
+  const books = [0, 1, 2].map(hidden => workbook(cells, { marker, hidden }))
+  const scope = { ownerId: oid(ownerId) }
+  let captured
+  await withApp(uri, async app => {
+    captured = app.logs
+    for (const bytes of books) {
+      const response = await listRequest(app, ownerId, bytes)
+      assert.ok(!existsSync(path.join(app.dir, 'worksheet-read')), 'list:2 second sheet guard ran after a worksheet read')
+      assert.equal(response.status, 400, 'list:2 refuse multiple sheets before reading cells')
+      const message = await response.text()
+      assert.match(message, /one sheet/i)
+      assert.ok(!message.includes(marker))
+    }
+    assert.equal(await collection('financecustomerlistloads').countDocuments(scope), 0)
+    assert.equal(await collection('financecustomerlistrows').countDocuments(scope), 0)
+    await noStoredMarker(marker)
+    assert.deepEqual(await fs.readdir(app.dataDir), [], 'refused files left bytes in the data folder')
+    // Positive control for the throwing parser used in every preceding request.
+    const single = await listRequest(app, ownerId, workbook(cells))
+    assert.ok(single.status >= 400)
+    assert.ok(existsSync(path.join(app.dir, 'worksheet-read')), 'list:2 one sheet must reach the instrumented cell reader')
+  }, 0, 'worksheet')
+  assert.ok(!captured().includes(marker), 'second-sheet cell in app logs')
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'customer-list-first-sheet-'))
+  try {
+    const file = path.join(dir, 'invented.xlsx')
+    await fs.writeFile(file, books[1])
+    const command = await runCommand(uri, ['load', ownerId, file, '--apply'])
+    assert.match(command.stdout, /APPLY/)
+    assert.ok(!(command.stdout + command.stderr).includes(marker))
+    assert.deepEqual((await service(2).currentCustomerList(ownerId)).counts, counts)
+    assert.equal(await collection('financecustomerlistrows').countDocuments(scope), 11)
+    await noStoredMarker(marker)
+  } finally { await fs.rm(dir, { recursive: true, force: true }) }
+}
+
+async function checkHeaders(ownerId, uri, app) {
   const marker = 'EXTRA-COLUMN-INVENTED-DATA'
   const file = path.resolve(__dirname, '../shared/finance-customer-list.mjs')
   const { pathToFileURL } = require('node:url')
@@ -506,10 +610,24 @@ async function checkHeaders(ownerId) {
   assert.ok(before?.finishedAt)
   await assert.rejects(load(wrong), missing)
   assert.equal(String((await currentCustomerList(ownerId))._id), String(before._id))
-  const db = mongoose.connection.db
-  for (const { name } of await db.listCollections().toArray()) {
-    assert.ok(!JSON.stringify(await db.collection(name).find({}).toArray()).includes(marker), 'extra text persisted in ' + name)
-  }
+  const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(XLSX.utils.aoa_to_sheet(extra))
+  const posted = await listRequest(app, ownerId, Buffer.from(csv), 'invented.csv')
+  assert.equal(posted.status, 200, 'list:3 listed account uploads one CSV sheet')
+  const published = await currentCustomerList(ownerId)
+  assert.equal(published.source, 'route')
+  assert.equal(published.hash, createHash('sha256').update(csv).digest('hex'))
+  const status = await (await listRequest(app, ownerId)).json()
+  assert.deepEqual(status, { day: new Date(+published.finishedAt + 9 * 3600000).toISOString().slice(0, 10), counts: published.counts })
+  const refused = await listRequest(app, ownerId, workbook(wrong))
+  assert.equal(refused.status, 400)
+  assert.ok(missing({ message: await refused.text() }), 'refusal only names missing headers')
+  assert.equal((await listRequest(app, ownerId, Buffer.alloc(10 * 1024 * 1024 + 1))).status, 413)
+  const tooLong = [headers.join(','), ...Array(50001).fill('Invented name')].join('\n')
+  assert.equal((await listRequest(app, ownerId, Buffer.from(tooLong), 'invented.csv')).status, 413)
+  assert.equal(String((await currentCustomerList(ownerId))._id), String(published._id))
+  await noStoredMarker(marker)
+  assert.ok(!app.logs().includes(marker))
+  assert.deepEqual(await fs.readdir(app.dataDir), [], 'list upload must not retain file bytes')
 }
 
 async function checkReplace(ownerId, uri, app) {
@@ -730,11 +848,14 @@ async function checkPaidUnder(ownerId, uri, app) {
   assert.deepEqual((await s.list()).find(r => r.id === child).customerList, detail.customerList)
 }
 
-async function checkShortLoad(ownerId, uri) {
+async function checkShortLoad(ownerId, uri, app) {
   const { currentCustomerList } = service(5)
   await loadEntries(ownerId, [1, 2, 3, 4])
   const original = await currentCustomerList(ownerId)
   await assert.rejects(loadEntries(ownerId, [1]), /fewer than half/, 'list:5 short load accepted')
+  assert.equal(String((await currentCustomerList(ownerId))._id), String(original._id))
+  const refused = await listRequest(app, ownerId, workbook([headers, row(1)]))
+  assert.equal(refused.status, 409, 'list:5 short route load keeps the previous list')
   assert.equal(String((await currentCustomerList(ownerId))._id), String(original._id))
   // Exactly half is allowed.
   await loadEntries(ownerId, [1, 2])
@@ -817,7 +938,7 @@ async function main() {
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
     // The queue-priority test owns the first worker claim in this disposable database.
-    const checks = [[20, checkNumberJob], [9, checkConfirmed], [10, checkStoredFits], [11, checkFitCard], [12, checkFitPeriod], [13, checkPaidUnder],
+    const checks = [[20, checkNumberJob], [9, checkConfirmed], [2, checkOneSheet], [10, checkStoredFits], [11, checkFitCard], [12, checkFitPeriod], [13, checkPaidUnder],
       [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList], [5001, measureFitPass]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id < 5000)
@@ -834,9 +955,9 @@ async function main() {
         }
       }
     }
-    await run(checks.filter(([id]) => [9, 20].includes(id)))
-    const remaining = checks.filter(([id]) => ![9, 20].includes(id))
-    if (remaining.some(([id]) => [4, 10, 11, 12, 13, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
+    await run(checks.filter(([id]) => [2, 9, 20].includes(id)))
+    const remaining = checks.filter(([id]) => ![2, 9, 20].includes(id))
+    if (remaining.some(([id]) => [3, 4, 5, 10, 11, 12, 13, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
     else await run(remaining)
   } finally {
     await mongoose.disconnect()
