@@ -166,7 +166,9 @@
       :is-open="isModalOpen"
       :payment="selectedPayment"
       :default-date="selectedDate"
+      :show-back="returnToDayDetail"
       @close="closeModal"
+      @back="handleBackToDayDetail"
       @submit="handleSubmit"
       @delete="handleDelete"
       @verify="handleVerify"
@@ -215,6 +217,7 @@ const formatLocalDate = (date: Date): string => {
 // Day Detail Modal state
 const isDayDetailOpen = ref(false)
 const dayDetailDate = ref('')
+const returnToDayDetail = ref(false)
 
 const dayDetailPayments = computed(() => {
   if (!dayDetailDate.value) return []
@@ -233,11 +236,20 @@ const handleDayDetailMarkCompleted = async (payment: Payment) => {
 const handleDayDetailEdit = (payment: Payment) => {
   isDayDetailOpen.value = false
   openEditModal(payment)
+  returnToDayDetail.value = true
 }
 
 const handleDayDetailAdd = () => {
   isDayDetailOpen.value = false
   openAddModal(dayDetailDate.value)
+  returnToDayDetail.value = true
+}
+
+const handleBackToDayDetail = () => {
+  closeModal()
+  if (dayDetailDate.value) {
+    isDayDetailOpen.value = true
+  }
 }
 
 // The day list is read only (it holds no unsaved values), so it closes for the consultation; no editor opens.
@@ -259,6 +271,7 @@ onMounted(() => {
 
 const openAddModal = (dateString?: string) => {
   navi.clear()
+  returnToDayDetail.value = false
   selectedPayment.value = null
   selectedDate.value = dateString || formatLocalDate(new Date())
   isModalOpen.value = true
@@ -266,6 +279,7 @@ const openAddModal = (dateString?: string) => {
 
 const openEditModal = (payment: Payment) => {
   navi.clear()
+  returnToDayDetail.value = false
   selectedPayment.value = payment
   selectedDate.value = ''
   isModalOpen.value = true
@@ -273,6 +287,7 @@ const openEditModal = (payment: Payment) => {
 
 const closeModal = () => {
   isModalOpen.value = false
+  returnToDayDetail.value = false
   selectedPayment.value = null
   selectedDate.value = ''
 }

@@ -12,10 +12,21 @@
       <div class="relative bg-white dark:bg-white/5 rounded-2xl border border-gray-200 dark:border-white/10 text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:max-w-lg sm:w-full">
         <form data-calendar-payment-form @submit.prevent="handleSubmit">
           <!-- Header -->
-          <div class="px-6 py-4 border-b dark:border-white/10 flex items-center justify-between">
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">
-              {{ isEditing ? t('paymentModal.editPayment') : t('paymentModal.addPayment') }}
-            </h3>
+          <div class="px-6 py-4 border-b dark:border-white/10 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <button
+                v-if="showBack"
+                type="button"
+                @click="$emit('back')"
+                :aria-label="t('common.back')"
+                class="-ml-1.5 p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 dark:text-gray-400 dark:hover:text-white dark:hover:bg-white/10 transition-colors"
+              >
+                <ArrowLeft class="h-5 w-5" />
+              </button>
+              <h3 class="text-lg font-semibold text-gray-900 dark:text-white truncate">
+                {{ isEditing ? t('paymentModal.editPayment') : t('paymentModal.addPayment') }}
+              </h3>
+            </div>
             <button
               type="button"
               @click="$emit('close')"
@@ -322,7 +333,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, watch, onMounted } from 'vue'
-import { X, ChevronDown, ChevronRight, Camera, Loader2 } from 'lucide-vue-next'
+import { X, ArrowLeft, ChevronDown, ChevronRight, Camera, Loader2 } from 'lucide-vue-next'
 import type { Payment, PaymentFormData, BankTransferInfo } from '~/types/calendar'
 import { PAYMENT_CATEGORIES, CURRENCIES, DEFAULT_CURRENCY } from '~/types/calendar'
 import { useSettingsStore } from '~/stores/settings'
@@ -347,10 +358,12 @@ const props = defineProps<{
   isOpen: boolean
   payment?: Payment | null
   defaultDate?: string
+  showBack?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
+  (e: 'back'): void
   (e: 'submit', data: PaymentFormData): void
   (e: 'delete'): void
   (e: 'verify', data: { state: 'unconfirmed' | 'owner_confirmed', reason: string }): void

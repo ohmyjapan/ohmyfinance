@@ -50,17 +50,19 @@
               v-for="payment in sortedPayments"
               :key="payment.id"
               :class="[
-                'flex items-center gap-3 px-3 py-2.5 rounded-lg transition-all duration-150 cursor-pointer hover:bg-gray-50 dark:hover:bg-white/10',
+                'flex items-center gap-3 px-3 py-2.5 rounded-lg transition-all duration-150 hover:bg-gray-50 dark:hover:bg-white/10',
                 isCompleted(payment) ? 'opacity-60' : ''
               ]"
-              @click="$emit('edit-payment', payment)"
             >
-              <!-- Checkbox -->
+              <!-- Checkbox (enlarged hit area so clicks near the circle never open detail) -->
               <button
                 v-if="payment.status === 'pending' || payment.status === 'overdue'"
+                type="button"
                 @click.stop="$emit('mark-completed', payment)"
-                class="flex-shrink-0 w-5 h-5 rounded-full border-2 border-gray-400 dark:border-gray-500 hover:bg-success-main hover:border-success-main hover:text-white transition-all"
-              />
+                class="flex-shrink-0 -m-2 p-2 rounded-full flex items-center justify-center group"
+              >
+                <span class="block w-5 h-5 rounded-full border-2 border-gray-400 dark:border-gray-500 group-hover:bg-success-main group-hover:border-success-main transition-all" />
+              </button>
               <div
                 v-else-if="isCompleted(payment)"
                 class="flex-shrink-0 w-5 h-5 rounded-full bg-success-main flex items-center justify-center"
@@ -69,60 +71,66 @@
               </div>
               <div v-else class="flex-shrink-0 w-5 h-5 rounded-full bg-gray-300 dark:bg-slate-600" />
 
-              <!-- Payment Info -->
-              <div class="flex-1 min-w-0">
-                <div class="flex items-center gap-2">
-                  <span
-                    :class="[
-                      'text-sm font-medium truncate',
-                      isCompleted(payment) ? 'line-through text-gray-400 dark:text-gray-500' : 'text-gray-900 dark:text-white'
-                    ]"
-                  >
-                    {{ payment.title }}
-                  </span>
-                  <!-- Category Tag -->
-                  <span
-                    :class="[
-                      'flex-shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded',
-                      getCategoryColors(payment.category).bg,
-                      getCategoryColors(payment.category).text
-                    ]"
-                  >
-                    {{ categoryLabel(payment.category) }}
-                  </span>
+              <!-- Clickable Payment Info & Amount -->
+              <div
+                class="flex-1 min-w-0 flex items-center gap-3 cursor-pointer"
+                @click="$emit('edit-payment', payment)"
+              >
+                <!-- Payment Info -->
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span
+                      :class="[
+                        'text-sm font-medium truncate',
+                        isCompleted(payment) ? 'line-through text-gray-400 dark:text-gray-500' : 'text-gray-900 dark:text-white'
+                      ]"
+                    >
+                      {{ payment.title }}
+                    </span>
+                    <!-- Category Tag -->
+                    <span
+                      :class="[
+                        'flex-shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded',
+                        getCategoryColors(payment.category).bg,
+                        getCategoryColors(payment.category).text
+                      ]"
+                    >
+                      {{ categoryLabel(payment.category) }}
+                    </span>
+                  </div>
+                  <!-- Status Badge: the shared presentation (an explicitly unverified row reads 銀行照合待ち, never red) -->
+                  <div class="flex items-center gap-2 mt-0.5">
+                    <span
+                      :data-calendar-badge="calendarPresentation(payment).badge"
+                      :class="[
+                        'text-[10px] font-medium px-1.5 py-0.5 rounded',
+                        getStatusClass(calendarPresentation(payment).badge)
+                      ]"
+                    >
+                      {{ t(`paymentModal.statuses.${calendarPresentation(payment).badge}`) }}
+                    </span>
+                    <span v-if="payment.recurring" class="text-[10px] text-gray-400 dark:text-gray-500">
+                      {{ t(`recurring.frequencies.${payment.recurringFrequency || 'monthly'}`) }}
+                    </span>
+                  </div>
+                  <!-- Consult Navi about this saved entry; never the row's edit. This read-only list may close for it. -->
+                  <div class="mt-1">
+                    <NaviConsultButton kind="payment" :record-id="String(payment.id)" :label="payment.title" :disabled="consultDisabled" @consult="$emit('consult', payment)" />
+                  </div>
                 </div>
-                <!-- Status Badge: the shared presentation (an explicitly unverified row reads 銀行照合待ち, never red) -->
-                <div class="flex items-center gap-2 mt-0.5">
-                  <span
-                    :data-calendar-badge="calendarPresentation(payment).badge"
-                    :class="[
-                      'text-[10px] font-medium px-1.5 py-0.5 rounded',
-                      getStatusClass(calendarPresentation(payment).badge)
-                    ]"
-                  >
-                    {{ t(`paymentModal.statuses.${calendarPresentation(payment).badge}`) }}
-                  </span>
-                  <span v-if="payment.recurring" class="text-[10px] text-gray-400 dark:text-gray-500">
-                    {{ t(`recurring.frequencies.${payment.recurringFrequency || 'monthly'}`) }}
-                  </span>
-                </div>
-                <!-- Consult Navi about this saved entry; never the row's edit. This read-only list may close for it. -->
-                <div class="mt-1">
-                  <NaviConsultButton kind="payment" :record-id="String(payment.id)" :label="payment.title" :disabled="consultDisabled" @consult="$emit('consult', payment)" />
-                </div>
-              </div>
 
-              <!-- Amount -->
-              <div class="flex-shrink-0 text-right">
-                <span
-                  :class="[
-                    'text-sm font-semibold',
-                    isCompleted(payment) ? 'line-through text-gray-400 dark:text-gray-500' :
-                    payment.type === 'income' ? 'text-success-main' : 'text-error-main'
-                  ]"
-                >
-                  {{ payment.type === 'income' ? '+' : '-' }}{{ formatCurrency(payment.amount, payment.currency) }}
-                </span>
+                <!-- Amount -->
+                <div class="flex-shrink-0 text-right">
+                  <span
+                    :class="[
+                      'text-sm font-semibold',
+                      isCompleted(payment) ? 'line-through text-gray-400 dark:text-gray-500' :
+                      payment.type === 'income' ? 'text-success-main' : 'text-error-main'
+                    ]"
+                  >
+                    {{ payment.type === 'income' ? '+' : '-' }}{{ formatCurrency(payment.amount, payment.currency) }}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
