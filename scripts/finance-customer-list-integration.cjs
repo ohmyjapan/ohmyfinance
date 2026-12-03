@@ -55,7 +55,7 @@ async function storeOrder(ownerId, id = String(oid()), entry = 11) {
   return id
 }
 
-async function withApp(uri, work) {
+async function withApp(uri, work, passMs = 0) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'customer-list-app-'))
   const secret = randomBytes(32).toString('hex')
   let server, closed
@@ -69,7 +69,7 @@ async function withApp(uri, work) {
       cwd: process.env.OMF_CUSTOMER_LIST_APP_ROOT || path.resolve(__dirname, '..'), windowsHide: true, stdio: 'ignore',
       env: { ...process.env, MONGO_URI: uri, MONGODB_URI: uri, NUXT_MONGO_URI: uri, NODE_ENV: 'production',
         HOST: '127.0.0.1', PORT: String(port), NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port), BASE_URL: origin,
-        OMF_DATA_DIR: dir, JWT_SECRET: secret, OMF_INTAKE_SELLER_PASS_MS: '0', OMF_SYNC_SCHEDULE_MS: '0',
+        OMF_DATA_DIR: dir, JWT_SECRET: secret, OMF_INTAKE_SELLER_PASS_MS: String(passMs), OMF_SYNC_SCHEDULE_MS: '0',
         SLACK_BOT_TOKEN: '', SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '', OMF_GMAIL_CLIENT_ID: '', OMF_GMAIL_CLIENT_SECRET: '' }
     })
     closed = once(server, 'exit')
@@ -106,7 +106,7 @@ async function naviReads(app, ownerId, recordId, search = '') {
     text: 'この受付を確認してください', context: { page: 'intake', recordId } })
   const { job } = await worker('workspace-claim', {})
   const act = async (name, args, slot) => (await worker('workspace/' + job.id + '/actions', { lease: job.lease, name, args, slot })).result
-  return { context: job.context.facts.intakeRecord, one: await act('get_intake_record', {}, 1),
+  return { act, context: job.context.facts.intakeRecord, one: await act('get_intake_record', {}, 1),
     list: await act('list_intake_records', { search }, 2) }
 }
 
@@ -173,18 +173,9 @@ async function checkOrderShapes(ownerId, uri, app) {
   assert.deepEqual(answer.records[0].sellers, detail.sellers)
 }
 
-async function checkSearch(ownerId, uri, app) {
-  const recordId = await storeOrder(ownerId)
-  await storeOrder(ownerId, String(oid()), 17)
-  await loadEntries(ownerId, [11])
-  const company = 'Invented company 11'
-  const read = await naviReads(app, ownerId, recordId, company)
-  const part = read.one.customerList
-  assert.ok(part.text.includes(company))
-  assert.deepEqual(read.context.customerList, part)
+async function signedInPage(app, ownerId, work) {
   const browser = await require('puppeteer-core').launch({ executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
     headless: true, pipe: true, userDataDir: path.join(app.dir, 'browser'), args: ['--disable-extensions', '--no-first-run'] })
-  const failures = []
   try {
     const page = await browser.newPage()
     await page.setRequestInterception(true)
@@ -197,6 +188,21 @@ async function checkSearch(ownerId, uri, app) {
     await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
       sessionId: randomUUID(), tokens: { accessToken: app.token(ownerId) }, user: { _id: ownerId, email: ownerId + '@example.invalid' }, organizations: []
     })
+    return await work(page)
+  } finally { await browser.close() }
+}
+
+async function checkSearch(ownerId, uri, app) {
+  const recordId = await storeOrder(ownerId)
+  await storeOrder(ownerId, String(oid()), 17)
+  await loadEntries(ownerId, [11])
+  const company = 'Invented company 11'
+  const read = await naviReads(app, ownerId, recordId, company)
+  const part = read.one.customerList
+  assert.ok(part.text.includes(company))
+  assert.deepEqual(read.context.customerList, part)
+  const failures = []
+  await signedInPage(app, ownerId, async page => {
     for (const width of [390, 1365]) {
       await page.setViewport({ width, height: 900 })
       await page.goto(app.origin + '/intake', { waitUntil: 'networkidle2' })
@@ -212,10 +218,86 @@ async function checkSearch(ownerId, uri, app) {
         nodes.some(el => el.innerText === text && el.offsetWidth > 0 && el.getBoundingClientRect().right <= innerWidth + 1), part.text)
       if (!visible) failures.push('detail paragraph at ' + width)
     }
-  } finally { await browser.close() }
+  })
   if (read.list.records.length !== 1 || read.list.records[0].id !== recordId) failures.push('Navi company search')
   else assert.deepEqual(read.list.records[0].customerList, part)
   assert.deepEqual(failures, [], 'list:24 missing list display or search')
+}
+
+async function checkNumberJob(ownerId, uri) {
+  const scope = { ownerId: oid(ownerId) }
+  const rows = collection('financeintakelookups')
+  const number = 'T6000000000011'
+  const cells = [[row(11)[0], 'T', 'Invented registry company', number], [row(12)[0], 'T', 'Invented bad digit', 'T5000000000011'],
+    [row(13)[0], 'T', 'Invented prefix only', 'T4000000000013']]
+  const id = await storeOrder(ownerId)
+  await storeOrder(ownerId)
+  await storeOrder(ownerId, String(oid()), 12)
+  await storeOrder(ownerId, String(oid()), '13 extra')
+  await service(20).loadCustomerList({ ownerId, bytes: workbook([headers, ...cells]), filename: 'invented.xlsx', source: 'command', apply: true })
+  await collection('users').updateOne({ _id: scope.ownerId }, { $set: { twoFactorEnabled: true } })
+  await collection('platformdevelopers').insertOne({ userId: scope.ownerId, addedAt: new Date() })
+  await collection('financeintakelookupaccounts').insertOne({ ...scope, key: 'worker' })
+  await withApp(uri, async app => {
+    const call = (route, body) => app.api(app.token(ownerId), route, body)
+    const detail = () => call('finance-intake/records/' + id + '/seller')
+    // The pass's last step creates the row; the next pass's page step queues it.
+    let numberRow
+    for (let i = 0; i < 100 && !numberRow; i++) {
+      numberRow = await rows.findOne({ ...scope, type: 'number', taxJobNumber: number })
+      if (!numberRow) await pause(100)
+    }
+    assert.ok(numberRow, 'list:20 exact store number never acquired its page-alone job')
+    assert.deepEqual(numberRow.shown, { number })
+    assert.equal(numberRow.merchant, number)
+    assert.equal(numberRow.repeat, true)
+    assert.equal(await rows.countDocuments({ ...scope, type: 'number' }), 1, 'only one eligible number, even across two orders')
+    assert.doesNotMatch(JSON.stringify(numberRow), /Invented entry|Invented registry|Invented bad|Invented prefix/)
+    const ordinary = await rows.find({ ...scope, type: { $in: ['website', 'seller'] } }).sort({ type: -1 }).toArray()
+    assert.deepEqual(ordinary.map(r => r.type), ['website', 'seller'])
+    const retry = await rows.insertOne({ ...scope, key: 'invented-retry', type: 'seller', repeat: true, state: 'queued',
+      merchantUrl: 'https://invented.example.invalid/retry', host: 'invented.example.invalid', newestOrderAt: new Date(0) })
+    const card = await call('finance/accounts', { name: 'Invented worker card', primaryCard: '25551', cardIdentifiers: ['25551'],
+      otpRecipient: 'fixture@example.invalid', otpMailbox: 'box@example.invalid' })
+    const agent = await call('finance-chat/agents', { accountIds: [card.account._id], researchEnabled: true })
+    const claim = async () => (await app.api(agent.token, 'finance-research/worker/intake/claim', {})).job
+    for (const expected of [...ordinary.map(r => r._id), retry.insertedId]) assert.equal((await claim())?.id, String(expected))
+    const job = await claim()
+    assert.equal(job?.id, String(numberRow._id))
+    assert.ok(job.instruction.includes('国税庁公表サイトのページだけ'))
+    assert.equal(job.context.merchantUrl, 'https://www.invoice-kohyo.nta.go.jp/regno-search/detail?selRegNo=' + number.slice(1))
+    assert.doesNotMatch(JSON.stringify(job), /Invented entry|Invented registry/)
+    await rows.updateOne({ ...scope, _id: numberRow._id }, { $set: { attempts: 2, leaseUntil: new Date(0) } })
+    assert.equal(await claim(), null)
+    const unread = '国税庁公表サイトを読めませんでした'
+    const before = await detail()
+    assert.equal(before.sellers[0].registryLine, unread)
+    assert.ok(before.customerList.text.includes(unread))
+    assert.equal((await call('developer/sites/retry', { ownerId, reason: 'tax_unread' })).queued, 1)
+    assert.equal((await claim())?.id, String(numberRow._id))
+    const navi = await naviReads(app, ownerId, id)
+    const args = { block: 'seller', change: 'company', company: 'Invented customer correction' }
+    await assert.rejects(navi.act('correct_intake_party', { ...args, lookupKey: numberRow.key, revision: numberRow.revision }, 3),
+      /HTTP 409/, 'a correction can target only a displayed party')
+    const displayed = navi.one.sellers[0]
+    await navi.act('correct_intake_party', { ...args, lookupKey: displayed.lookupKey, revision: displayed.revision }, 4)
+    const corrected = await detail()
+    assert.equal(corrected.sellers[0].company, args.company)
+    assert.ok(corrected.customerList.text.includes('Invented registry company'))
+    const seller = await rows.findOne({ ...scope, key: displayed.lookupKey })
+    assert.equal(seller.correction.before.text, displayed.text)
+    assert.ok(seller.correction.before.text.includes('お客様の表より'))
+    const listed = await call('developer/sites?ownerId=' + ownerId)
+    const numberSummary = listed.rows.find(r => r.id === job.id)
+    assert.equal(numberSummary.type, 'number')
+    assert.doesNotMatch(JSON.stringify(numberSummary), /Invented entry|Invented registry/)
+    await signedInPage(app, ownerId, async page => {
+      await page.goto(app.origin + '/developer', { waitUntil: 'networkidle2' })
+      const selector = '[data-lookup-id="' + job.id + '"] p'
+      await page.waitForSelector(selector, { visible: true })
+      assert.equal(await page.$eval(selector, el => el.innerText), '登録番号の確認 · ' + number, 'list:20 developer number label')
+    })
+  }, 1000)
 }
 
 // Opt in with OMF_CUSTOMER_LIST_CHECKS=5000. Time the complete records HTTP
@@ -417,11 +499,11 @@ async function main() {
     const uri = mongo.getUri('customer_list_checks')
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
-    const checks = [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+    const checks = [[20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
-    async function run(app) {
-      for (const [id, check] of checks) {
+    async function run(groups, app) {
+      for (const [id, check] of groups) {
         const ownerId = fixedId(id)
         await listAccount(ownerId)
         try {
@@ -433,8 +515,10 @@ async function main() {
         }
       }
     }
-    if (checks.some(([id]) => [4, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, run)
-    else await run()
+    await run(checks.filter(([id]) => id === 20))
+    const remaining = checks.filter(([id]) => id !== 20)
+    if (remaining.some(([id]) => [4, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
+    else await run(remaining)
   } finally {
     await mongoose.disconnect()
     await mongo.stop()
