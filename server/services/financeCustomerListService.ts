@@ -354,10 +354,23 @@ export async function loadCustomerList(input: LoadInput) {
     }
     // A same-millisecond load on another process can have a smaller ObjectId.
     const finishedAt = new Date(Math.max(Date.now(), (previous?.finishedAt?.getTime() ?? 0) + 1))
-    await Loads.updateOne({ ownerId, _id: load._id }, { $set: { finishedAt } })
-    await Rows.deleteMany({ ownerId, loadId: { $ne: load._id } })
-    await Fits.deleteMany({ ownerId, loadId: { $ne: load._id } })
+    const published = await Loads.updateOne({ ownerId, _id: load._id }, { $set: { finishedAt } })
+    if (!published.matchedCount) throw new CustomerListError('Another customer list load replaced this load', 409)
     await Loads.deleteMany({ ownerId, finishedAt: { $exists: false } })
+    // Another host can publish while this writer is cleaning up. Snapshot candidate
+    // IDs first, then protect unfinished loads and every publication newer than ours.
+    const other = { ownerId, loadId: { $ne: load._id } }
+    const [rowLoads, fitLoads] = await Promise.all([Rows.distinct('loadId', other), Fits.distinct('loadId', other)])
+    const keep = await Loads.distinct('_id', { ownerId, $or: [
+      { finishedAt: { $exists: false } }, { finishedAt: { $gt: finishedAt } }, { finishedAt, _id: { $gt: load._id } }
+    ] })
+    const protectedIds = new Set(keep.map(String))
+    const obsolete = [...rowLoads, ...fitLoads].filter(id => !protectedIds.has(String(id)))
+    if (obsolete.length) {
+      const retired = { ownerId, loadId: { $in: obsolete } }
+      await Rows.deleteMany(retired)
+      await Fits.deleteMany(retired)
+    }
     return summary
   } finally { await release() }
 }

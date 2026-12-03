@@ -6,7 +6,7 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const { execFile, spawn } = require('node:child_process')
 const { once } = require('node:events')
-const { createServer } = require('node:net')
+const { createServer, Server } = require('node:net')
 const { randomBytes, randomUUID, createHash } = require('node:crypto')
 const { setTimeout: pause } = require('node:timers/promises')
 const jwt = require('jsonwebtoken')
@@ -680,6 +680,43 @@ async function checkReplace(ownerId, uri, app) {
   assert.equal((await lookup('Invented entry 100')).company, 'Invented company 100')
   assert.equal(await Rows.countDocuments({ ownerId, loadId: { $in: [original._id, abandoned._id] } }), 0)
   assert.equal(await Loads.countDocuments({ ownerId, finishedAt: { $type: 'date' } }), 2)
+  await checkCompetingLoad(app, 'before')
+  await checkCompetingLoad(app, 'after')
+}
+
+async function checkCompetingLoad(app, when) {
+  const ownerId = String(oid())
+  await listAccount(ownerId)
+  const { CustomerListLoad: Loads, CustomerListRow: Rows } = require('../server/models/FinanceCustomerList')
+  const listen = Server.prototype.listen, update = Loads.updateOne
+  // Give the command its own host lock. The separate HTTP server keeps its normal lock.
+  Server.prototype.listen = function(endpoint, ...args) {
+    if (typeof endpoint === 'string') endpoint = endpoint.replace('ohmyfinance-customer-list-reader', 'omf-' + ownerId.slice(-12))
+    return listen.call(this, endpoint, ...args)
+  }
+  let winner
+  Loads.updateOne = async function(filter, changes, ...args) {
+    const publish = () => update.call(this, filter, changes, ...args).exec()
+    const published = when === 'after' ? await publish() : null
+    const response = await listRequest(app, ownerId, workbook([headers, row(72)]))
+    assert.equal(response.status, 200, 'the other host completes its load')
+    winner = await service(4).currentCustomerList(ownerId)
+    return published || publish()
+  }
+  try {
+    if (when === 'before') {
+      await assert.rejects(loadEntries(ownerId, [71]), { statusCode: 409 }, 'list:4 displaced load must stop with a conflict')
+    } else {
+      await loadEntries(ownerId, [71])
+    }
+    const current = await service(4).currentCustomerList(ownerId)
+    assert.equal(String(current._id), String(winner._id))
+    assert.deepEqual(await Rows.distinct('name', { ownerId, loadId: current._id }), [row(72)[0]],
+      'list:4 delayed cleanup must preserve the winning rows')
+  } finally {
+    Loads.updateOne = update
+    Server.prototype.listen = listen
+  }
 }
 
 async function runCommand(uri, args) {
