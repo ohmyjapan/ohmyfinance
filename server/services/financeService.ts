@@ -307,7 +307,7 @@ export async function acceptImport(ownerId: string, account: any, bytes: Buffer,
     return { id: String(batch._id), rowCount: batch.rowCount, duplicateFile: true, ...(calendar ? { calendar } : {}) }
   }
   const needsFinalization = (batch: any) => isPending(batch) && !parsed!.sourceStatus && parsed!.period.kind === 'statement'
-  const existing: any = await FinanceImport.findOne(lookup).select('_id rowCount period sourceStatus finalization calendar reconciliation hash collectorId').lean()
+  const existing: any = await FinanceImport.findOne(lookup).select('_id provider rowCount period sourceStatus finalization calendar reconciliation hash collectorId rows').lean()
   if (existing && !needsFinalization(existing)) return duplicate(existing)
   // Import creation and posting/draft writes share the same account lease.
   const lease = randomUUID()
@@ -323,7 +323,8 @@ export async function acceptImport(ownerId: string, account: any, bytes: Buffer,
         if (retry.finalization && JSON.stringify(retry.finalization.period) !== JSON.stringify(parsed!.period)) fail(409, 'This source already has a different finalized statement period')
         if (!await FinancialAccount.exists({ _id: account._id, ownerId, commitLease: lease, commitLeaseUntil: { $gt: new Date() } })) fail(409, 'Import lease expired; retry')
         if (!retry.finalization) await FinanceImport.updateOne({ _id: retry._id, ownerId }, { $set: { finalization: { sourceHash: retry.hash, period: parsed!.period, confirmedAt: new Date() } } })
-        return { id: String(retry._id), rowCount: retry.rowCount, duplicateFile: true, finalized: true }
+        const calendar = importCalendarEligible(locked, parsed!) ? await linkImportCalendar(ownerId, locked, { ...retry, period: parsed!.period }, metadata) : undefined
+        return { id: String(retry._id), rowCount: retry.rowCount, duplicateFile: true, finalized: true, ...(calendar ? { calendar } : {}) }
       }
       return duplicate(retry)
     }

@@ -14,3 +14,7 @@ export function parseAmount(value: unknown): number;
 export function csvRows(text: string): string[][];
 export function parseAmex(bytes: Uint8Array, cardIdentifiers: string[]): { parserVersion: string; encoding: string; sha256: string; rows: AmexRow[] };
 export function period(value: any): { kind: 'statement' | 'recent' | 'custom'; start: string; end: string; key: string; fiscalPeriod?: { start: string; end: string } };
+export function isJapaneseBankHoliday(day: string): boolean;
+export function nextJapaneseBusinessDay(day: string): string;
+export function amexPaymentDueDate(periodEnd: string): { statementMonth: string; dueDate: string };
+export function amexStatementTotal(rows: Array<{ kind?: string; amount?: number }>): number;

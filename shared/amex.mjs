@@ -93,3 +93,108 @@ export function period(value) {
   }
   return { kind: value.kind, start, end, key: `${value.kind}:${start}:${end}`, ...(fiscalPeriod ? { fiscalPeriod } : {}) };
 }
+
+function nthWeekdayOfMonth(year, month, weekday, nth) {
+  const first = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+  const offset = (weekday - first + 7) % 7;
+  return 1 + offset + (nth - 1) * 7;
+}
+
+function vernalEquinoxDay(year) {
+  return Math.floor(20.8431 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4));
+}
+
+function autumnalEquinoxDay(year) {
+  return Math.floor(23.2488 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4));
+}
+
+function japaneseHolidaySet(year) {
+  const pad = n => String(n).padStart(2, '0');
+  const fmt = (m, d) => `${year}-${pad(m)}-${pad(d)}`;
+  const base = new Set([
+    fmt(1, 1),
+    fmt(1, nthWeekdayOfMonth(year, 1, 1, 2)),
+    fmt(2, 11),
+    fmt(2, 23),
+    fmt(3, vernalEquinoxDay(year)),
+    fmt(4, 29),
+    fmt(5, 3),
+    fmt(5, 4),
+    fmt(5, 5),
+    fmt(7, nthWeekdayOfMonth(year, 7, 1, 3)),
+    fmt(8, 11),
+    fmt(9, nthWeekdayOfMonth(year, 9, 1, 3)),
+    fmt(9, autumnalEquinoxDay(year)),
+    fmt(10, nthWeekdayOfMonth(year, 10, 1, 2)),
+    fmt(11, 3),
+    fmt(11, 23),
+  ]);
+  const all = new Set(base);
+  const addDays = (day, delta) => new Date(Date.parse(day + 'T00:00:00.000Z') + delta * 86400000).toISOString().slice(0, 10);
+  // Substitute holidays (振替休日): when a national holiday falls on Sunday, the next non-holiday day is off.
+  for (const day of [...base].sort()) {
+    if (new Date(day + 'T00:00:00.000Z').getUTCDay() !== 0) continue;
+    let next = addDays(day, 1);
+    while (all.has(next)) next = addDays(next, 1);
+    all.add(next);
+  }
+  // Citizen's holiday (国民の休日): a weekday sandwiched between two national holidays.
+  for (const day of [...base]) {
+    const mid = addDays(day, 1);
+    const after = addDays(day, 2);
+    if (!all.has(mid) && base.has(after)) all.add(mid);
+  }
+  // Japanese bank holidays around New Year (銀行休業日: Jan 2, Jan 3, Dec 31).
+  all.add(fmt(1, 2));
+  all.add(fmt(1, 3));
+  all.add(fmt(12, 31));
+  return all;
+}
+
+export function isJapaneseBankHoliday(day) {
+  const normalized = dateOnly(day);
+  const date = new Date(normalized + 'T00:00:00.000Z');
+  const dow = date.getUTCDay();
+  if (dow === 0 || dow === 6) return true;
+  return japaneseHolidaySet(Number(normalized.slice(0, 4))).has(normalized);
+}
+
+export function nextJapaneseBusinessDay(day) {
+  let current = dateOnly(day);
+  for (let i = 0; i < 14; i++) {
+    if (!isJapaneseBankHoliday(current)) return current;
+    current = new Date(Date.parse(current + 'T00:00:00.000Z') + 86400000).toISOString().slice(0, 10);
+  }
+  return current;
+}
+
+/**
+ * Amex Japan payment due date for a closed statement ending on `periodEnd` (YYYY-MM-DD):
+ * the 10th of the following month, rolled forward to the next Japanese business day when
+ * the 10th falls on a weekend or national/bank holiday.
+ */
+export function amexPaymentDueDate(periodEnd) {
+  const end = dateOnly(periodEnd);
+  const year = Number(end.slice(0, 4));
+  const month = Number(end.slice(5, 7));
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const statementMonth = `${nextYear}-${String(nextMonth).padStart(2, '0')}`;
+  const dueDate = nextJapaneseBusinessDay(`${statementMonth}-10`);
+  return { statementMonth, dueDate };
+}
+
+/**
+ * Total billed amount from a closed Amex Japan statement CSV: sum of all non-repayment rows
+ * (expenses and credits/refunds), excluding prior-cycle bank transfers (`前回分口座振替金額`).
+ */
+export function amexStatementTotal(rows) {
+  let minor = 0n;
+  for (const row of rows || []) {
+    if (row?.kind === 'repayment') continue;
+    const amount = Number(row?.amount);
+    if (!Number.isFinite(amount)) continue;
+    minor += BigInt(Math.round(amount * 100));
+  }
+  return Number(minor) / 100;
+}

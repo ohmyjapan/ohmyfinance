@@ -61,7 +61,7 @@
             <button class="btn btn-secondary" :disabled="busy">自動取得を保存</button>
           </form>
         </details>
-        <details v-if="account.provider === 'aplus' && calendarInputs[account._id] !== undefined"><summary>支払カレンダー：{{ companyName(account.organizationId) }}</summary>
+        <details v-if="dailyProviders.includes(account.provider) && calendarInputs[account._id] !== undefined"><summary>支払カレンダー：{{ companyName(account.organizationId) }}</summary>
           <form @submit.prevent="run(() => saveCalendar(account._id))">
             <label>会社<select v-model="calendarInputs[account._id]"><option value="">未設定</option><option v-for="org in user.organizations" :key="org.id || org._id" :value="String(org.id || org._id)">{{ org.name }}</option></select></label>
             <p>確定した請求はこの会社の支払カレンダーに登録します。会社を変えても、登録済みの請求は元の会社に残ります。</p>
@@ -195,7 +195,7 @@ async function refresh() {
   const [a,c,i] = await Promise.all([api('accounts'),api('collectors'),api('imports')]); accounts.value = a.accounts; collectors.value = c.collectors; imports.value = i.imports
   for (const account of a.accounts) if (account.provider === 'aplus' && !fiscalInputs[account._id]) fiscalInputs[account._id] = { start: account.fiscalPeriod?.start || '', end: account.fiscalPeriod?.end || '' }
   for (const account of a.accounts) if (dailyProviders.includes(account.provider) && !autoSyncInputs[account._id]) autoSyncInputs[account._id] = { enabled: !!account.autoSync?.enabled, hour: account.autoSync?.hour ?? 9 }
-  for (const account of a.accounts) if (account.provider === 'aplus' && calendarInputs[account._id] === undefined) calendarInputs[account._id] = account.organizationId ? String(account.organizationId) : ''
+  for (const account of a.accounts) if (dailyProviders.includes(account.provider) && calendarInputs[account._id] === undefined) calendarInputs[account._id] = account.organizationId ? String(account.organizationId) : ''
   for (const account of a.accounts) if (account.provider === 'aplus' && !billingMailInputs[account._id]) billingMailInputs[account._id] = { enabled: !!account.billingMail?.enabled, mailbox: account.billingMail?.mailbox || '' }
   const lists = await Promise.all(a.accounts.filter((x: any) => x.provider === 'aplus').map(async (x: any) => ((await api('notices', { query: { accountId: x._id } })).notices || []).map((n: any) => ({ ...n, accountId: x._id }))))
   notices.value = lists.flat()
@@ -220,7 +220,7 @@ async function sync(id: string, source?: 'recent') { await api(`accounts/${id}/s
 async function revoke(id: string) { await api(`collectors/${id}`, { method:'DELETE' }); await refresh() }
 function selectFile(event: Event) { file.value = (event.target as HTMLInputElement).files?.[0] || null }
 async function upload(account: any) { const id = account._id; const metadata = manual.kind === 'pending' ? { kind: 'pending', ...(account.provider !== 'aplus' ? { start: manual.start, end: manual.end } : {}) } : account.provider === 'aplus' ? { kind: 'statement', statementMonth: manual.statementMonth, statementTotal: manual.statementTotal, refundTotal: manual.refundTotal, ...(manual.paymentDueDate ? { paymentDueDate: manual.paymentDueDate } : {}), ...(manual.fiscalStart || manual.fiscalEnd ? { fiscalStart: manual.fiscalStart, fiscalEnd: manual.fiscalEnd } : {}) } : { kind: 'statement', start: manual.start, end: manual.end }; if (!file.value) throw Error('CSVを選択してください'); const result = await api(`accounts/${id}/imports`, { method:'POST', query: metadata, body:file.value, headers: { 'Content-Type':account.provider === 'aplus' && manual.kind === 'pending' ? 'application/json' : 'text/csv' } }); await refresh(); await review(result.id) }
-async function review(id: string) { selected.value = await api(`imports/${id}`); selectedCalendar.value = selected.value.account?.provider === 'aplus' ? await api(`imports/${id}/calendar`) : null; for (const key of Object.keys(choices)) delete choices[Number(key)]; for (const row of selected.value.rows) if (row.kind === 'expense' && !['posted','duplicate','in_progress'].includes(row.state)) choices[row.line] = row.skipped ? 'skip' : row.state === 'new' ? 'import' : ''; await nextTick(); reviewPanel.value?.scrollIntoView({ behavior:'smooth' }) }
+async function review(id: string) { selected.value = await api(`imports/${id}`); selectedCalendar.value = dailyProviders.includes(selected.value.account?.provider) ? await api(`imports/${id}/calendar`) : null; for (const key of Object.keys(choices)) delete choices[Number(key)]; for (const row of selected.value.rows) if (row.kind === 'expense' && !['posted','duplicate','in_progress'].includes(row.state)) choices[row.line] = row.skipped ? 'skip' : row.state === 'new' ? 'import' : ''; await nextTick(); reviewPanel.value?.scrollIntoView({ behavior:'smooth' }) }
 async function commit() {
   const decisions = Object.entries(choices).filter(([,value]) => value).map(([line,value]) => ({ line:Number(line), action:value.startsWith('link:') ? 'link' : value, transactionId:value.startsWith('link:') ? value.slice(5) : undefined, confirmNew:value === 'import' }))
   try { const result = await api(`imports/${selected.value.id}/commit`, { method:'POST', body: { decisions } }); message.value = `${result.posted}件登録・${result.linked}件紐付け・${result.skipped}件保留または登録済み` }

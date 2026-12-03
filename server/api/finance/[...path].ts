@@ -145,7 +145,7 @@ export default defineEventHandler(async event => {
       // The payment-calendar company of this account (GUARD: current membership of the chosen company). Existing bills stay
       // in the company they were created in; unfinished notice and statement work is re-run under the new binding.
       if (parts[2] === 'calendar' && parts.length === 3 && method === 'PUT') {
-        if (account.provider !== 'aplus') fail(400, 'Aplus account required')
+        if (!['aplus', 'amex'].includes(account.provider)) fail(400, 'Supported card account required')
         return await bindCalendarCompany(ownerId, account, await readBody(event))
       }
       // Billing mail read inside this account's collector job: the setting only; the status fields are the collector's.

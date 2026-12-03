@@ -14,7 +14,7 @@ export interface IBankTransferInfo {
 // financial fields stay as the owner wrote them); `linkedBy` the member whose explicit review action did the association.
 export interface IPaymentSource {
   kind: 'card-statement'
-  provider: 'aplus'
+  provider: 'aplus' | 'amex'
   accountId: mongoose.Types.ObjectId
   periodKey: string
   statementMonth: string
@@ -22,7 +22,7 @@ export interface IPaymentSource {
   noticeId?: mongoose.Types.ObjectId
   sourceHash?: string
   statementTotal?: number
-  dueDateEvidence?: 'issuer-page' | 'user-entered' | 'issuer-mail'
+  dueDateEvidence?: 'issuer-page' | 'user-entered' | 'issuer-mail' | 'issuer-rule'
   adopted?: boolean
   adoptedAt?: Date
   linkedBy?: mongoose.Types.ObjectId
@@ -93,7 +93,7 @@ const BankTransferInfoSchema = new Schema({
 
 const PaymentSourceSchema = new Schema({
   kind: { type: String, enum: ['card-statement'], required: true },
-  provider: { type: String, enum: ['aplus'], required: true },
+  provider: { type: String, enum: ['aplus', 'amex'], required: true },
   accountId: { type: Schema.Types.ObjectId, required: true },
   periodKey: { type: String, required: true },
   statementMonth: { type: String, required: true },
@@ -101,7 +101,7 @@ const PaymentSourceSchema = new Schema({
   noticeId: { type: Schema.Types.ObjectId },
   sourceHash: { type: String },
   statementTotal: { type: Number },
-  dueDateEvidence: { type: String, enum: ['issuer-page', 'user-entered', 'issuer-mail'] },
+  dueDateEvidence: { type: String, enum: ['issuer-page', 'user-entered', 'issuer-mail', 'issuer-rule'] },
   adopted: { type: Boolean },
   adoptedAt: { type: Date },
   linkedBy: { type: Schema.Types.ObjectId },

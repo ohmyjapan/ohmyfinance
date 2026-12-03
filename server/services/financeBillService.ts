@@ -11,13 +11,15 @@ import Organization from '../models/Organization'
 import { Payment } from '../models/Payment'
 import { FinancialAccount, FinanceImport, FinanceNotice } from '../models/Finance'
 import { fail, id, ownedAccount, ownedImport, queueSync } from './financeService'
-import { dateOnly } from '../../shared/amex.mjs'
+import { amexPaymentDueDate, amexStatementTotal, dateOnly } from '../../shared/amex.mjs'
 import { aplusPeriod } from '../../shared/aplus.mjs'
 import { BILLING_MAIL_PARSER } from '../../shared/billing-mail.mjs'
 import { jstDay, jstInstant, nextDay } from '../../shared/finance-bank-schedule.mjs'
 
+export type BillProvider = 'aplus' | 'amex'
+export const BILL_PROVIDERS: BillProvider[] = ['aplus', 'amex']
 export type BillSource = 'issuer-mail' | 'statement-csv'
-export interface BillEvidence { periodKey: string; statementMonth: string; statementTotal: number; paymentDueDate: string | null; importId?: string; sourceHash?: string; noticeId?: string; dueDateEvidence?: 'issuer-page' | 'user-entered' | 'issuer-mail' }
+export interface BillEvidence { periodKey: string; statementMonth: string; statementTotal: number; paymentDueDate: string | null; importId?: string; sourceHash?: string; noticeId?: string; dueDateEvidence?: 'issuer-page' | 'user-entered' | 'issuer-mail' | 'issuer-rule' }
 export interface ReconcileOptions { dryRun?: boolean; company?: string | null; force?: 'create' | null; hooks?: { beforeWrite?: (existing: any) => any; beforeCreate?: () => any } }
 
 export const SETTLED_STATES = ['paid', 'completed', 'cancelled']
@@ -38,7 +40,11 @@ export function retryableNotice(calendar: any) {
   if (!calendar?.state || RETRY_NOTICE_STATES.includes(calendar.state)) return true
   return calendar.state === 'review' && RECOVERABLE_REVIEW_REASONS.includes(calendar.reason) // guard:recoverable-retry
 }
-const PROVIDER_TITLE = /アプラス|aplus/i
+const PROVIDER_TITLES: Record<BillProvider, RegExp> = {
+  aplus: /アプラス|aplus/i,
+  amex: /アメックス|アメリカン・?エキスプレス|amex/i,
+}
+const billProviderOf = (accountOrBatch: any): BillProvider => (accountOrBatch?.provider === 'amex' ? 'amex' : 'aplus')
 const noon = (day: string) => new Date(day + 'T12:00:00.000Z')
 const asId = (value: any) => (value === undefined || value === null || value === '' ? null : String(value))
 const jstMonth = (date: Date) => new Date(date.getTime() + 9 * 3600000).toISOString().slice(0, 7)
@@ -54,7 +60,18 @@ async function member(ownerId: string, organizationId: any) {
  * number. An account nickname never does — 「法人カード」 or 「カード」 is a substring of many unrelated titles.
  */
 function identityTokens(account: any): { suffixes: string[] } {
-  const suffixes = (account?.cardIdentifiers || []).map((v: any) => String(v)).filter((v: string) => /^\d{4}$/.test(v))
+  const raw = (account?.cardIdentifiers || []).map((v: any) => String(v))
+  if (account?.provider === 'amex') {
+    const tokens = new Set<string>()
+    for (const v of raw) {
+      if (/^\d{4,5}$/.test(v)) {
+        tokens.add(v)
+        if (v.length === 5) tokens.add(v.slice(-4))
+      }
+    }
+    return { suffixes: [...tokens] }
+  }
+  const suffixes = raw.filter((v: string) => /^\d{4}$/.test(v))
   return { suffixes }
 }
 function namesAccount(title: any, tokens: { suffixes: string[] }) {
@@ -64,16 +81,17 @@ function namesAccount(title: any, tokens: { suffixes: string[] }) {
 /**
  * Hand-entered Term Credit Card rows of the company in the cycle's payment window (B2, continuation F1, fold F3). A brand
  * word plus a matching amount and date is NOT the identity of a parent card account: automatic adoption needs a row that
- * names this account's stored card suffix and no sibling Aplus account of the owner, with the exact amount and date.
+ * names this account's stored card suffix and no sibling account of the same provider, with the exact amount and date.
  * Every other provider-looking row, and any other row with the same amount and date, is offered for the member's choice.
  */
 async function legacyCandidates(account: any, siblings: any[], company: string, evidence: BillEvidence, dueDate: string | null) {
+  const providerTitle = PROVIDER_TITLES[billProviderOf(account)]
   const period = aplusPeriod({ kind: 'statement', statementMonth: evidence.statementMonth })
   const start = new Date(period.start + 'T00:00:00.000Z'), end = new Date(new Date(period.end + 'T23:59:59.999Z').getTime() + 3 * 86400000)
   const rows: any[] = await Payment.find({ organizationId: company, source: { $exists: false }, suppressedAt: { $exists: false }, category: 'Term Credit Card', dueDate: { $gte: start, $lte: end } }).select('_id title amount dueDate status').limit(50).lean()
   const own = identityTokens(account), others = (siblings || []).map(identityTokens)
   const verifiedFor = (r: any) => namesAccount(r.title, own) && !others.some(t => namesAccount(r.title, t))
-  const providerMatch = (r: any) => PROVIDER_TITLE.test(String(r.title || '')) || namesAccount(r.title, own) || others.some(t => namesAccount(r.title, t))
+  const providerMatch = (r: any) => providerTitle.test(String(r.title || '')) || namesAccount(r.title, own) || others.some(t => namesAccount(r.title, t))
   const exact = (r: any) => r.amount === evidence.statementTotal && (!dueDate || new Date(r.dueDate).getTime() === noon(dueDate).getTime())
   const verified = rows.filter(verifiedFor), brand = rows.filter(r => !verifiedFor(r) && providerMatch(r)), same = rows.filter(r => !providerMatch(r) && exact(r))
   return { adopt: verified.length === 1 && exact(verified[0]) ? verified[0] : null, candidates: [...verified, ...brand, ...same].map(r => r._id) } // guard:verified-identity
@@ -98,7 +116,8 @@ export async function reconcileBill(ownerId: string, account: any, evidence: Bil
   if (evidence.importId) sourceFields.importId = evidence.importId
   if (evidence.noticeId) sourceFields.noticeId = evidence.noticeId
   if (evidence.sourceHash) sourceFields.sourceHash = evidence.sourceHash
-  const identity = { kind: 'card-statement', provider: 'aplus', accountId: account._id, periodKey: evidence.periodKey, statementMonth: evidence.statementMonth }
+  const provider = billProviderOf(account)
+  const identity = { kind: 'card-statement', provider, accountId: account._id, periodKey: evidence.periodKey, statementMonth: evidence.statementMonth }
   for (let attempt = 0; attempt < 2; attempt++) {
     // (1) the bill of this account and cycle, wherever it lives
     const existing: any = await Payment.findOne({ 'source.kind': 'card-statement', 'source.accountId': account._id, 'source.periodKey': evidence.periodKey }).lean()
@@ -132,7 +151,7 @@ export async function reconcileBill(ownerId: string, account: any, evidence: Bil
     }
     if (!await member(ownerId, company)) return { ...base, state: 'unauthorized', authorized: false } // guard:authority-create
     if (options.force !== 'create') {
-      const siblings: any[] = await FinancialAccount.find({ ownerId, provider: 'aplus', _id: { $ne: account._id } }).select('name cardIdentifiers').lean()
+      const siblings: any[] = await FinancialAccount.find({ ownerId, provider, _id: { $ne: account._id } }).select('name provider cardIdentifiers').lean()
       const found = await legacyCandidates(account, siblings, company, evidence, dueDate)
       if (found.adopt) {
         if (dryRun) return { ...base, state: 'dry-run', would: 'adopt', paymentId: found.adopt._id }
@@ -147,7 +166,9 @@ export async function reconcileBill(ownerId: string, account: any, evidence: Bil
     if (dryRun) return { ...base, state: 'dry-run', would: 'create', company }
     await hooks.beforeCreate?.()
     try {
-      const created: any = await Payment.create({ title: account.name || 'アプラス', amount: total, currency: 'JPY', dueDate: noon(dueDate), type: 'expense', status: 'pending', category: 'Term Credit Card', recurring: false, notes: source === 'issuer-mail' ? 'Aplusの請求確定メールから自動登録' : 'Aplus確定明細から自動登録', organizationId: company, source: { ...identity, ...sourceFields } })
+      const defaultTitle = provider === 'amex' ? 'AMEX' : 'アプラス'
+      const defaultNotes = provider === 'amex' ? 'Amex確定明細から自動登録' : source === 'issuer-mail' ? 'Aplusの請求確定メールから自動登録' : 'Aplus確定明細から自動登録'
+      const created: any = await Payment.create({ title: account.name || defaultTitle, amount: total, currency: 'JPY', dueDate: noon(dueDate), type: 'expense', status: 'pending', category: 'Term Credit Card', recurring: false, notes: defaultNotes, organizationId: company, source: { ...identity, ...sourceFields } })
       return { ...base, state: 'linked', paymentId: created._id, created: true }
     } catch (error: any) { if (error?.code !== 11000) throw error }
   }
@@ -158,13 +179,21 @@ export async function reconcileBill(ownerId: string, account: any, evidence: Bil
 export function importEvidence(batch: any, paymentDueDate?: any): BillEvidence {
   let date: string | null = null
   try { date = paymentDueDate ? dateOnly(paymentDueDate) : null } catch { date = null }
+  if (batch?.provider === 'amex') {
+    const computed = amexPaymentDueDate(batch.period?.end)
+    const storedTotal = batch.reconciliation?.statementTotal ?? batch.calendar?.statementTotal
+    const statementTotal = Number.isFinite(Number(storedTotal)) ? Number(storedTotal) : amexStatementTotal(batch.rows)
+    const resolvedDueDate = date ?? batch.calendar?.dueDate ?? computed.dueDate
+    const dueDateEvidence = date ? (batch.collectorId ? 'issuer-page' : 'user-entered') : 'issuer-rule'
+    return { periodKey: batch.period.key, statementMonth: computed.statementMonth, statementTotal, paymentDueDate: resolvedDueDate, importId: String(batch._id), sourceHash: batch.hash, dueDateEvidence }
+  }
   return { periodKey: batch.period.key, statementMonth: batch.period.statementMonth, statementTotal: Number(batch.reconciliation?.statementTotal), paymentDueDate: date ?? batch.reconciliation?.paymentDueDate ?? batch.calendar?.dueDate ?? null, importId: String(batch._id), sourceHash: batch.hash, dueDateEvidence: batch.collectorId ? 'issuer-page' : 'user-entered' }
 }
 export function noticeEvidence(notice: any): BillEvidence {
   const statementMonth = notice.claims.statementMonth
   return { periodKey: aplusPeriod({ kind: 'statement', statementMonth }).key, statementMonth, statementTotal: Number(notice.claims.amount), paymentDueDate: notice.claims.dueDate, noticeId: String(notice._id), dueDateEvidence: 'issuer-mail' }
 }
-export function importCalendarEligible(account: any, parsed: any) { return account?.provider === 'aplus' && parsed?.period?.kind === 'statement' && !parsed?.sourceStatus }
+export function importCalendarEligible(account: any, parsed: any) { return BILL_PROVIDERS.includes(account?.provider) && parsed?.period?.kind === 'statement' && !parsed?.sourceStatus }
 
 /**
  * Re-runs the other records of ONE account and cycle after a member's explicit choice (B6, continuation F3): the statement
@@ -175,32 +204,49 @@ export function importCalendarEligible(account: any, parsed: any) { return accou
 export async function wakeCycleWork(ownerId: string, account: any, periodKey: string, statementMonth: string, exceptNoticeId?: any, exceptImportId?: any) {
   const states = [...WAKE_STATES, 'review', 'due-date-unresolved']
   const choiceReview = (c: any) => c?.state !== 'review' || ['candidates', 'company'].includes(c?.reason)
+  const provider = billProviderOf(account)
   let imports = 0, notices = 0
-  const batches: any[] = await FinanceImport.find({ accountId: account._id, provider: 'aplus', 'period.key': periodKey, ...(exceptImportId ? { _id: { $ne: exceptImportId } } : {}), 'calendar.state': { $in: states } }).select('_id period reconciliation calendar hash collectorId').lean()
+  const batches: any[] = await FinanceImport.find({ accountId: account._id, provider, 'period.key': periodKey, ...(exceptImportId ? { _id: { $ne: exceptImportId } } : {}), 'calendar.state': { $in: states } }).select('_id provider period reconciliation calendar hash collectorId rows').lean()
   for (const batch of batches.filter(b => choiceReview(b.calendar))) {
     const calendar = await reconcileBill(ownerId, account, importEvidence(batch), 'statement-csv')
     await FinanceImport.updateOne({ _id: batch._id }, { $set: { calendar } }); imports++
   }
-  const rows: any[] = await FinanceNotice.find({ accountId: account._id, kind: 'bill-confirmed', 'claims.statementMonth': statementMonth, ...(exceptNoticeId ? { _id: { $ne: exceptNoticeId } } : {}), 'calendar.state': { $in: states } }).lean()
-  for (const notice of rows.filter(n => choiceReview(n.calendar))) {
-    const calendar = await reconcileBill(ownerId, account, noticeEvidence(notice), 'issuer-mail')
-    await FinanceNotice.updateOne({ _id: notice._id }, { $set: { calendar, lastAttemptAt: new Date() }, $inc: { attempts: 1 } }); notices++
+  if (provider === 'aplus') {
+    const rows: any[] = await FinanceNotice.find({ accountId: account._id, kind: 'bill-confirmed', 'claims.statementMonth': statementMonth, ...(exceptNoticeId ? { _id: { $ne: exceptNoticeId } } : {}), 'calendar.state': { $in: states } }).lean()
+    for (const notice of rows.filter(n => choiceReview(n.calendar))) {
+      const calendar = await reconcileBill(ownerId, account, noticeEvidence(notice), 'issuer-mail')
+      await FinanceNotice.updateOne({ _id: notice._id }, { $set: { calendar, lastAttemptAt: new Date() }, $inc: { attempts: 1 } }); notices++
+    }
   }
   return { imports, notices }
 }
 
 /** Re-runs the unfinished notice and statement work of one account (after a binding or a membership change). */
 export async function wakeAccountWork(ownerId: string, account: any) {
+  const provider = billProviderOf(account)
   let imports = 0, notices = 0
-  const batches: any[] = await FinanceImport.find({ accountId: account._id, provider: 'aplus', 'period.kind': 'statement', 'calendar.state': { $in: WAKE_STATES } }).select('_id period reconciliation calendar hash collectorId').lean()
+  const batches: any[] = await FinanceImport.find({ accountId: account._id, provider, 'period.kind': 'statement', 'calendar.state': { $in: WAKE_STATES } }).select('_id provider period reconciliation calendar hash collectorId rows').lean()
   for (const batch of batches) {
     const calendar = await reconcileBill(ownerId, account, importEvidence(batch), 'statement-csv')
     await FinanceImport.updateOne({ _id: batch._id }, { $set: { calendar } }); imports++
   }
-  const rows: any[] = await FinanceNotice.find({ accountId: account._id, kind: 'bill-confirmed', 'calendar.state': { $in: WAKE_STATES } }).lean()
-  for (const notice of rows) {
-    const calendar = await reconcileBill(ownerId, account, noticeEvidence(notice), 'issuer-mail')
-    await FinanceNotice.updateOne({ _id: notice._id }, { $set: { calendar, lastAttemptAt: new Date() }, $inc: { attempts: 1 } }); notices++
+  if (provider === 'amex' && batches.length === 0) {
+    // Backfill only the latest closed Amex statement if it has never been reconciled and its payment month is current or upcoming.
+    const latest: any = await FinanceImport.findOne({ accountId: account._id, provider: 'amex', 'period.kind': 'statement', $or: [{ calendar: { $exists: false } }, { calendar: null }] }).sort({ 'period.end': -1 }).select('_id provider period reconciliation calendar hash collectorId rows').lean()
+    if (latest?.period?.end) {
+      const computed = amexPaymentDueDate(latest.period.end)
+      if (computed.statementMonth >= jstMonth(new Date())) {
+        const calendar = await reconcileBill(ownerId, account, importEvidence(latest), 'statement-csv')
+        await FinanceImport.updateOne({ _id: latest._id }, { $set: { calendar } }); imports++
+      }
+    }
+  }
+  if (provider === 'aplus') {
+    const rows: any[] = await FinanceNotice.find({ accountId: account._id, kind: 'bill-confirmed', 'calendar.state': { $in: WAKE_STATES } }).lean()
+    for (const notice of rows) {
+      const calendar = await reconcileBill(ownerId, account, noticeEvidence(notice), 'issuer-mail')
+      await FinanceNotice.updateOne({ _id: notice._id }, { $set: { calendar, lastAttemptAt: new Date() }, $inc: { attempts: 1 } }); notices++
+    }
   }
   return { imports, notices }
 }
@@ -423,7 +469,7 @@ async function applyChoice(ownerId: string, account: any, evidence: BillEvidence
     const bill: any = await Payment.findOne({ _id: chosen, source: { $exists: false }, suppressedAt: { $exists: false } }).lean()
     if (!bill) fail(409, 'The chosen bill changed; refresh and choose again')
     if (!await member(ownerId, bill.organizationId)) fail(403, 'Access denied to this organization') // guard:choice-membership
-    const adopted = await Payment.findOneAndUpdate({ _id: bill._id, source: { $exists: false }, suppressedAt: { $exists: false } }, { $set: { source: { kind: 'card-statement', provider: 'aplus', accountId: account._id, periodKey: evidence.periodKey, statementMonth: evidence.statementMonth, ...(provenance.noticeId ? { noticeId: provenance.noticeId } : {}), ...(provenance.importId ? { importId: provenance.importId } : {}), statementTotal: evidence.statementTotal, dueDateEvidence: evidence.dueDateEvidence, adopted: true, adoptedAt: at, linkedBy: ownerId, linkedAt: at, updatedAt: at } } }, { new: true })
+    const adopted = await Payment.findOneAndUpdate({ _id: bill._id, source: { $exists: false }, suppressedAt: { $exists: false } }, { $set: { source: { kind: 'card-statement', provider: billProviderOf(account), accountId: account._id, periodKey: evidence.periodKey, statementMonth: evidence.statementMonth, ...(provenance.noticeId ? { noticeId: provenance.noticeId } : {}), ...(provenance.importId ? { importId: provenance.importId } : {}), statementTotal: evidence.statementTotal, dueDateEvidence: evidence.dueDateEvidence, adopted: true, adoptedAt: at, linkedBy: ownerId, linkedAt: at, updatedAt: at } } }, { new: true })
     if (!adopted) fail(409, 'The chosen bill changed; refresh and choose again')
     return { calendar: await reconcileBill(ownerId, account, evidence, source), action: { kind: 'payment', paymentId: bill._id, by: ownerId, at } }
   }
@@ -490,7 +536,7 @@ export async function importCalendarReview(ownerId: string, importId: string) {
 // ── PUT imports/:id/calendar — the member's explicit choice for a statement batch, no notice required (fold F2) ──
 export async function linkImport(ownerId: string, importId: string, body: any) {
   const batch = await ownedImport(ownerId, importId)
-  if (batch.provider !== 'aplus' || batch.period?.kind !== 'statement') fail(409, 'This import has no calendar bill')
+  if (!BILL_PROVIDERS.includes(batch.provider) || batch.period?.kind !== 'statement') fail(409, 'This import has no calendar bill')
   const account = await ownedAccount(ownerId, String(batch.accountId))
   const evidence = importEvidence(batch)
   const chosen = await applyChoice(ownerId, account, evidence, batch.calendar, body, 'statement-csv', { importId: batch._id })
