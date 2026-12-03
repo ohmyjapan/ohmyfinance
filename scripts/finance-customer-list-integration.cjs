@@ -113,13 +113,16 @@ async function naviReads(app, ownerId, recordId, search = '') {
 async function profileListReads(request) {
   const db = mongoose.connection.db
   const queries = db.collection('system.profile')
-  await db.command({ profile: 2, filter: { 'command.find': /^financecustomerlist/ } })
+  // MongoDB truncates large commands in the profile. The namespace and operation
+  // still identify the original find, separately from the cursor's getMore calls.
+  const filter = { op: 'query', ns: /\.financecustomerlist/ }
+  const since = (await db.command({ hello: 1 })).localTime
+  await pause(2)
+  await db.command({ profile: 1, filter })
   try {
-    const filter = { 'command.find': /^financecustomerlist/ }
-    const before = await queries.countDocuments(filter)
     const answer = await request()
-    const reads = await queries.find(filter).sort({ $natural: 1 }).skip(before).toArray()
-    return { answer, reads: reads.map(r => r.command) }
+    const reads = await queries.find({ ...filter, ts: { $gt: since } }).sort({ $natural: 1 }).toArray()
+    return { answer, reads: reads.map(r => ({ ...r.command, find: r.ns.split('.').at(-1) })) }
   } finally { await db.command({ profile: 0 }) }
 }
 
@@ -211,6 +214,35 @@ async function checkSearch(ownerId, uri, app) {
   if (read.list.records.length !== 1 || read.list.records[0].id !== recordId) failures.push('Navi company search')
   else assert.deepEqual(read.list.records[0].customerList, part)
   assert.deepEqual(failures, [], 'list:24 missing list display or search')
+}
+
+// Opt in with OMF_CUSTOMER_LIST_CHECKS=5000. Time the complete records HTTP
+// response including parsing its JSON, on the same orders before and after loading.
+async function measureOrderList(ownerId, uri, app) {
+  const orders = Array.from({ length: 5000 }, (_, i) => ({ ownerId: oid(ownerId), key: 'invented-' + i,
+    values: { merchant: 'Invented entry ' + i, purchaseDate: '2030-02-02', purchaseState: 'purchased',
+      merchantUrl: 'https://jp.mercari.com/shops/product/invented' + i }, revision: 1, updatedAt: new Date('2030-02-03') }))
+  await collection('financeintakerecords').insertMany(orders)
+  const read = () => app.api(app.token(ownerId), 'finance-intake/records')
+  async function measure(hasList) {
+    const times = []
+    for (let i = 0; i < 3; i++) {
+      const at = performance.now()
+      const { records } = await read()
+      times.push(Math.round(performance.now() - at))
+      assert.equal(records.length, 5000)
+      assert.ok(records.every(r => hasList ? r.customerList?.lines[0]?.company === r.values.merchant.replace('entry', 'company') : !r.customerList))
+    }
+    return times
+  }
+  const before = await measure(false)
+  await loadEntries(ownerId, Array.from({ length: 12000 }, (_, i) => i))
+  assert.equal(await collection('financecustomerlistrows').countDocuments({ ownerId: oid(ownerId) }), 12000)
+  const after = await measure(true)
+  const { reads } = await profileListReads(read)
+  console.log('5000 orders / 12000 list rows; HTTP+JSON milliseconds without list:', before.join(', '),
+    'with list:', after.join(', '), 'customer-list queries:', reads.map(r => r.find).join(', '))
+  assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1)
 }
 async function checkHeaders(ownerId) {
   const marker = 'EXTRA-COLUMN-INVENTED-DATA'
@@ -384,7 +416,8 @@ async function main() {
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
     const checks = [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
-      [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch]].filter(([id]) => !selected || selected.includes(String(id)))
+      [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
+      .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
     async function run(app) {
       for (const [id, check] of checks) {
         const ownerId = fixedId(id)
@@ -398,7 +431,7 @@ async function main() {
         }
       }
     }
-    if (checks.some(([id]) => [4, 18, 19, 23, 24].includes(id))) await withApp(uri, run)
+    if (checks.some(([id]) => [4, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, run)
     else await run()
   } finally {
     await mongoose.disconnect()
