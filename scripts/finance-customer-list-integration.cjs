@@ -570,6 +570,14 @@ async function checkStoredFits(ownerId, uri, app) {
   const account = String(oid())
   await listAccount(account)
   const s = await paymentScenario(account, app)
+  const host = 'jp.mercari.com', address = 'https://' + host + '/shops/product/invented'
+  const { intakeLookupKey } = require('../server/services/financeIntakeLookupService')
+  await collection('financeintakelookups').insertMany([
+    { ...s.scope, type: 'website', key: intakeLookupKey(account, 'website', host), host, state: 'ready', kind: '出店者が販売', updatedAt: new Date() },
+    { ...s.scope, type: 'seller', key: intakeLookupKey(account, 'seller', host, address), host, state: 'failed', failure: 'timed_out', updatedAt: new Date() }
+  ])
+  const beforeFit = (await s.read()).sellers
+  assert.match(beforeFit[0].status, /制限時間/)
   await s.pair()
   await s.batch([s.line])
   await s.batch([s.line])
@@ -583,6 +591,7 @@ async function checkStoredFits(ownerId, uri, app) {
   assert.ok(first.customerList.text.includes('Invented fit company'))
   assert.deepEqual((await s.list()).find(r => r.id === s.id).customerList, first.customerList, 'list:23 both shapes give the same fit')
   assert.ok(!first.sellers[0].company)
+  assert.deepEqual(first.sellers, beforeFit)
   const stored = await collection('financecustomerlistfits').findOne({ ...s.scope, orderId: oid(s.id), state: 'one' })
   assert.deepEqual([stored?.paymentKey, stored?.kind, stored?.name, stored?.date, stored?.amount], [paymentKey, 'card', s.name, s.line.purchaseDate, 31])
   assert.equal(await collection('financeintakelookups').countDocuments({ ...s.scope, type: 'number' }), 0, 'list:20 fit number never queued')
@@ -593,7 +602,7 @@ async function checkStoredFits(ownerId, uri, app) {
   await s.step()
   assert.ok((await s.read()).customerList.text.includes(fitBasis))
   const pay = fields => s.payments.updateOne({ ...s.scope, paymentKey }, { $set: fields, $inc: { revision: 1 }, $currentDate: { updatedAt: true } })
-  await pay({ 'allocations.0.status': 'linked', 'allocations.0.target.recordId': rival })
+  await pay({ 'allocations.0.status': 'linked', 'allocations.0.target.recordId': rival, description: 'Invented unmatched snapshot' })
   await s.step()
   assert.ok((await s.read()).customerList.text.includes(noFit), 'a line already allocated elsewhere cannot fit')
   await pay({ 'allocations.0.target.recordId': s.id, description: s.name + ' extra' })

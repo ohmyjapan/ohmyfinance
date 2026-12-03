@@ -7,7 +7,7 @@ const load = new Schema({
   source: { type: String, enum: ['command', 'route'], required: true },
   filename: { type: String, required: true }, size: { type: Number, required: true },
   hash: { type: String, required: true }, counts: { type: counts, required: true },
-  finishedAt: Date, numberScan: String
+  finishedAt: Date, numberScan: String, fitScan: String, fitGeneration: String
 }, { timestamps: true })
 load.index({ ownerId: 1, finishedAt: -1, _id: -1 })
 
@@ -24,6 +24,16 @@ const pair = new Schema({
 pair.index({ ownerId: 1, label: 1 }, { unique: true })
 export const CustomerListPair: mongoose.Model<mongoose.InferSchemaType<typeof pair>> = mongoose.models.FinanceCustomerListPair ||
   mongoose.model('FinanceCustomerListPair', pair, 'financecustomerlistpairs')
+
+const fit = new Schema({
+  ownerId: { type: oid, required: true }, orderId: { type: oid, required: true }, loadId: { type: oid, required: true },
+  generation: { type: String, required: true }, state: { type: String, enum: ['one', 'several', 'waiting', 'none'], required: true },
+  cardAccountId: { type: String, required: true }, label: String, paymentKey: String, kind: String, name: String,
+  date: String, amount: Number, paidUnder: Boolean, payingOrderId: String
+})
+fit.index({ ownerId: 1, loadId: 1, generation: 1, orderId: 1 }, { unique: true })
+export const CustomerListFit: mongoose.Model<mongoose.InferSchemaType<typeof fit>> = mongoose.models.FinanceCustomerListFit ||
+  mongoose.model('FinanceCustomerListFit', fit, 'financecustomerlistfits')
 
 export const CustomerListLoad: mongoose.Model<mongoose.InferSchemaType<typeof load>> = mongoose.models.FinanceCustomerListLoad ||
   mongoose.model('FinanceCustomerListLoad', load, 'financecustomerlistloads')

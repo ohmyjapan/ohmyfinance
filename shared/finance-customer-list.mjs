@@ -165,7 +165,7 @@ export function chooseOrderFits(orders, pairs, batches, confirmedOrderIds, claim
   }
   for (const [id, key] of children) {
     const parent = fits.get(paying.get(key))
-    if (parent) fits.set(id, { ...parent, paidUnder: true })
+    if (parent) fits.set(id, { ...parent, paidUnder: true, payingOrderId: paying.get(key) })
   }
   return fits
 }
@@ -192,13 +192,13 @@ export function pairingCounts(orders, cards, batches, pairs) {
 }
 
 export function customerListLine(match, source, name, day) {
-  const basis = { delivery: '購入サイトと表の代引きのホストが一致', confirmed: '確定した支払いの明細',
+  const basis = { delivery: '購入サイトと表の代引きのホストが一致', confirmed: '確定した支払いの明細', fit: '金額と日付が一致する明細（未確認）',
     store: '店舗名がお客様の表の明細名と一致' }[source]
   const details = { source, name, day, ...(match.prefix ? { prefix: true } : {}) }
   if (match.state !== 'matched') {
     const message = match.state === 'conflict' ? 'お客様の表に同じ明細名が ' + match.count + ' 行あり、内容が異なります' :
       'お客様の表にこの明細名はありません'
-    return { ...details, text: message + '（' + name + ' ・ 表の更新日 ' + day + '）' + (source === 'confirmed' ? ' · ' + basis : '') }
+    return { ...details, text: message + '（' + name + ' ・ 表の更新日 ' + day + '）' + (['confirmed', 'fit'].includes(source) ? ' · ' + basis : '') }
   }
   const { row } = match
   const parts = [row.company, row.number]
@@ -210,7 +210,7 @@ export function customerListLine(match, source, name, day) {
   const label = source === 'delivery' ? '代引き' : '明細名'
   return { ...details, ...(source === 'confirmed' ? { sourceRow: row.sourceRow } : {}),
     company: row.company, number: row.number, status: row.status, shortText,
-    text: shortText + '（' + label + ': ' + (source === 'confirmed' ? name : row.name) + ' ・ 表の更新日 ' + day + '） · ' + basis +
+    text: shortText + '（' + label + ': ' + (['confirmed', 'fit'].includes(source) ? name : row.name) + ' ・ 表の更新日 ' + day + '） · ' + basis +
       (match.prefix ? ' · 明細名の先頭が表の明細名と一致（未確認）' : '') }
 }
 
@@ -233,9 +233,22 @@ function statementMatch(index, columns, name) {
   return match
 }
 
-export function orderCustomerList(index, storeName, host, day, payments = []) {
+export function orderCustomerList(index, storeName, host, day, payments = [], fit, paired = false) {
   const lines = payments.map(({ name, columns }) => customerListLine(statementMatch(index, columns, name), 'confirmed', name, day))
-  if (!lines.length && storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
+  if (!lines.length && fit?.state === 'one') {
+    const line = customerListLine(statementMatch(index, ['カード'], fit.name), 'fit', fit.name, day)
+    if (fit.paidUnder) line.text += ' · まとめ払い先の明細'
+    lines.push(line)
+  }
+  if (!lines.length) {
+    if (storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
+    if (!lines[0]?.company || fit?.state === 'several') {
+      const state = fit?.state || (paired ? 'waiting' : 'unpaired')
+      const text = { waiting: '明細との照合前です', none: '金額と日付が一致する明細はありません',
+        several: '金額と日付が一致する明細が複数あります', unpaired: 'このお支払い方法の明細はOMFにありません' }[state]
+      lines.push({ source: 'payment', name: '', day, text: 'お客様の表: ' + text + (fit?.paidUnder ? ' · まとめ払い先の明細' : '') })
+    }
+  }
   if (host) {
     const delivery = exactListMatch(index, ['代引き'], host)
     if (delivery.state !== 'absent') lines.push(customerListLine(delivery, 'delivery', host, day))

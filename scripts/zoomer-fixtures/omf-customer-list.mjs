@@ -39,7 +39,7 @@ export default {
       notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
       const control = await run(root, [integration])
       notes.push(control.text.trim())
-      if (control.code !== 0 || [3, 4, 5, 9, 10, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+      if (control.code !== 0 || [3, 4, 5, 9, 10, 11, 12, 13, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
         throw Error('integration control did not complete')
       }
       executed = true
@@ -48,7 +48,7 @@ export default {
       linked = true
       for (const file of [...files, 'shared/amex.mjs', 'shared/finance-draft.mjs', 'shared/finance-company-public-research.mjs',
         'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'shared/finance-import-overlap.mjs',
-        'shared/finance-payment-match.mjs', 'shared/finance-pending.mjs', 'server/models/FinanceIntake.ts', 'server/models/FinancePaymentMatch.ts',
+        'shared/finance-payment-match.mjs', 'shared/finance-pending.mjs', 'shared/finance-research.mjs', 'server/models/FinanceIntake.ts', 'server/models/FinancePaymentMatch.ts',
         'server/models/Finance.ts', 'server/models/FinanceInventoryMatch.ts', 'server/models/FinanceMerchantLink.ts',
         'server/models/FinanceDraft.ts', 'server/models/FinanceReview.ts', 'server/models/User.ts']) {
         await mkdir(path.dirname(path.join(dir, file)), { recursive: true })
@@ -63,6 +63,18 @@ export default {
       const failure = mutant.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:5') && line.includes('list:5 short load accepted'))
       if (mutant.code !== 1 || !failure) throw Error('short load accepted: named assertion did not fail: ' + mutant.text)
       notes.push('short load accepted: ' + failure)
+      await writeFile(target, original)
+
+      const save = 'const entries = Array.from(fits,'
+      if (original.split(save).length !== 2) throw Error('expected one fit write')
+      await writeFile(target, original.replace(save, `for (const [id, fit] of fits) if (fit.state === 'one') {
+        await PaymentMatch.updateOne({ ownerId, paymentKey: fit.paymentKey }, { $push: { allocations: { status: 'linked', target: { kind: 'intake', recordId: id } } } }, { upsert: true })
+      }
+      ` + save))
+      const allocated = await run(dir, [integration], '10')
+      const changed = allocated.text.split(/\r?\n/).find(line => line.includes('FAIL list:10') && line.includes('list:10 pass wrote an allocation'))
+      if (allocated.code !== 1 || !changed) throw Error('allocation write missed its assertion: ' + allocated.text)
+      notes.push('allocation written: ' + changed)
       await writeFile(target, original)
 
       const rulesFile = path.join(dir, 'shared/finance-customer-list.mjs')

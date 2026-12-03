@@ -1,14 +1,16 @@
 import { createServer } from 'node:net'
+import { randomUUID } from 'node:crypto'
+import { Types } from 'mongoose'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
 import { CustomerListError, applyListStanding, exactListMatch, indexCustomerListRows, orderCustomerList, orderStoreName,
-  readCustomerListSheet, usableListNumber, pairingCounts, statementNames, type FitOrder, type ListCardImport,
+  readCustomerListSheet, usableListNumber, pairingCounts, statementNames, chooseOrderFits, listPageNumber, type FitOrder, type OrderFit, type ListCardImport,
   type ListColumn, type ListStatement, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
 import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 import { auctionId, orderAddresses, sellerBusinessKind, taxPageAddress, websiteHost, type DisplayRow, type OrderPartyBlock } from '../../shared/finance-intake-sellers.mjs'
-import { CustomerListLoad as Loads, CustomerListRow as Rows, CustomerListPair as Pairs } from '../models/FinanceCustomerList'
+import { CustomerListLoad as Loads, CustomerListRow as Rows, CustomerListPair as Pairs, CustomerListFit as Fits } from '../models/FinanceCustomerList'
 import { FinancialAccount, FinanceImport } from '../models/Finance'
 import { IntakeAuctionPage, IntakeLookup, IntakeLookupAccount } from '../models/FinanceIntakeLookup'
 import { IntakeRecord } from '../models/FinanceIntake'
@@ -67,15 +69,22 @@ const registryHost = new URL(taxPageAddress('')).hostname
 type LookupKey = (ownerId: string, type: 'number', host: string, identity: string) => string
 
 type PaymentSnapshot = {
-  kind: 'card' | 'bank', source?: { bankAccountId?: string }, description?: string,
+  kind: 'card' | 'bank', paymentKey: string, source?: { bankAccountId?: string }, description?: string,
   allocations: { status: string, target?: { kind: string, recordId?: string } }[]
 }
-async function confirmedStatements(ownerId: string, orderIds: string[]) {
-  const orders = new Set(orderIds)
-  const payments = await PaymentMatch.find({ ownerId, allocations: { $elemMatch: {
-    status: 'linked', 'target.kind': 'intake', 'target.recordId': { $in: orderIds }
-  } } }).select('kind source.bankAccountId description allocations.status allocations.target.kind allocations.target.recordId')
+function linkedPayments(ownerId: string, orderIds?: string[]) {
+  const target = orderIds ? { 'target.kind': 'intake', 'target.recordId': { $in: orderIds } } : {}
+  return PaymentMatch.find({ ownerId, allocations: { $elemMatch: { status: 'linked', ...target } } })
+    .select('kind paymentKey source.bankAccountId description allocations.status allocations.target.kind allocations.target.recordId')
     .sort({ _id: 1 }).lean<PaymentSnapshot[]>()
+}
+
+function linkedOrders(payment: PaymentSnapshot) {
+  return payment.allocations.filter(a => a.status === 'linked' && a.target?.kind === 'intake').map(a => String(a.target?.recordId))
+}
+
+async function confirmedStatements(ownerId: string, orderIds: string[], payments: PaymentSnapshot[]) {
+  const orders = new Set(orderIds)
   const bankIds = [...new Set(payments.filter(p => p.kind === 'bank').map(p => p.source?.bankAccountId).filter(Boolean))]
   const banks = bankIds.length ? await BankAccount.find({ ownerId, _id: { $in: bankIds } })
     .select('connection.provider').lean<{ _id: unknown, connection?: { provider?: string } }[]>() : []
@@ -86,7 +95,7 @@ async function confirmedStatements(ownerId: string, orderIds: string[]) {
     const provider = providers.get(String(p.source?.bankAccountId))
     const columns: ListColumn[] = p.kind === 'card' ? ['カード'] : provider === 'rakuten' ? ['楽天銀行'] :
       provider === 'paypay' ? ['PAYPAY銀行'] : !provider && providers.has(String(p.source?.bankAccountId)) ? ['楽天銀行', 'PAYPAY銀行'] : []
-    const linked = new Set(p.allocations.filter(a => a.status === 'linked' && a.target?.kind === 'intake').map(a => String(a.target?.recordId)))
+    const linked = new Set(linkedOrders(p))
     for (const id of linked) if (orders.has(id)) {
       const group = byOrder.get(id) || []
       group.push({ name: p.description, columns })
@@ -118,24 +127,35 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
   let load = await currentCustomerList(ownerId)
   if (!load || !records.length) return blocks
   const ids = records.map(r => String(r.id ?? r._id))
-  const confirmed = await confirmedStatements(ownerId, ids)
+  const [payments, pairRows] = await Promise.all([linkedPayments(ownerId, ids), Pairs.find({ ownerId }).select('label cardAccountId').lean()])
+  const confirmed = await confirmedStatements(ownerId, ids, payments)
+  const pairs = new Map(pairRows.map(p => [p.label, String(p.cardAccountId)]))
   const orders = records.map((record, i) => {
     const contexts = orderAddresses(record).map((address, j) => partyContext(record, address, blocks[i].sellers[j]))
     return { store: confirmed.has(ids[i]) ? '' : orderStoreName(record, contexts.map(c => c.business)), payments: confirmed.get(ids[i]),
       host: websiteHost(record.values?.merchantUrl), context: contexts[0] }
   })
-  const names = nameQueries(orders.map(o => o.store), orders.map(o => o.host), confirmed.values())
-
   while (load) {
+    const stored = load.fitGeneration ? await Fits.find({ ownerId, loadId: load._id, generation: load.fitGeneration, orderId: { $in: ids } })
+      .select('-_id orderId state label cardAccountId paidUnder name').lean<(OrderFit & { orderId: Types.ObjectId, label: string })[]>() : []
+    const fits = new Map(stored.map(f => [String(f.orderId), f]))
+    const visible = records.map((record, i) => {
+      const fit = fits.get(ids[i]), label = fit?.paidUnder ? fit.label : record.extra?.決済方法
+      return !record.archived && fit && fit.cardAccountId === pairs.get(label) ? fit : undefined
+    })
+    const fitNames: ListStatement[] = visible.flatMap((fit, i) => fit?.state === 'one' && !orders[i].payments ?
+      [{ name: fit.name, columns: ['カード'] }] : [])
+    const names = nameQueries(orders.map(o => o.store), orders.map(o => o.host), [...confirmed.values(), fitNames])
     const rows = await matchingRows(ownerId, load, names)
     // A replacement may have published and cleaned up between the two reads.
     // Repeat against the new load so its rows and its displayed day agree.
     const newest = await currentCustomerList(ownerId)
-    if (!load._id.equals(newest?._id)) { load = newest; continue }
+    if (!load._id.equals(newest?._id) || load.fitGeneration !== newest?.fitGeneration) { load = newest; continue }
     const index = indexCustomerListRows(rows)
     const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
-    const lists = orders.map(order => orderCustomerList(index, order.store, order.host, day, order.payments))
-    const numbers = new Set(lists.flatMap(list => list.lines.map(line => line.number).filter((n): n is string => !!n)))
+    const lists = orders.map((order, i) => orderCustomerList(index, order.store, order.host, day, order.payments, visible[i],
+      pairs.has(records[i].extra?.決済方法)))
+    const numbers = new Set(lists.flatMap(list => list.lines.map(listPageNumber).filter(Boolean)))
     const keys = Array.from(numbers, number => lookupKey(ownerId, 'number', registryHost, number))
     const read = keys.length ? await IntakeLookup.find({ ownerId, type: 'number', key: { $in: keys } })
       .select('taxPage').lean() : []
@@ -145,23 +165,54 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
   return blocks
 }
 
-// A site's classification or an auction's store flag can arrive after the
-// order. Checkpoint this first form of the pass on the published list itself.
+function orderChanges(owner: Types.ObjectId) {
+  // The store-number scan also needs the classification of a previously seen
+  // order. Return the latest site and auction stamps in the same round trip.
+  const latest = (kind: string, where = {}) => [
+    { $match: { ownerId: owner, ...where } }, { $sort: { updatedAt: -1 as const, _id: -1 as const } },
+    { $limit: 1 }, { $project: { updatedAt: 1, revision: 1, kind: { $literal: kind } } }
+  ]
+  return IntakeRecord.aggregate<{ kind: string, _id: Types.ObjectId, updatedAt: Date }>([
+    ...latest('order'), { $unionWith: { coll: IntakeLookup.collection.name, pipeline: latest('site', { type: 'website' }) } },
+    { $unionWith: { coll: IntakeAuctionPage.collection.name, pipeline: latest('auction') } }
+  ])
+}
+
+function pairedImportChanges(ownerId: Types.ObjectId) {
+  return Pairs.aggregate<{ label: string, cardAccountId: Types.ObjectId, latest: unknown[] }>([
+    { $match: { ownerId } }, { $sort: { label: 1 } },
+    { $lookup: { from: FinanceImport.collection.name, localField: 'cardAccountId', foreignField: 'accountId', as: 'latest',
+      pipeline: [{ $match: { ownerId, sourceStatus: { $ne: 'pending' } } }, { $sort: { updatedAt: -1, _id: -1 } },
+        { $limit: 1 }, { $project: { updatedAt: 1 } }] } },
+    { $project: { _id: 0, label: 1, cardAccountId: 1, latest: 1 } }
+  ])
+}
+
 export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey) {
   const load = await currentCustomerList(ownerId)
   if (!load) return
-  const [lastOrder, lastSite, lastPage, lastPayment] = await Promise.all([
-    IntakeRecord.findOne({ ownerId }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
-    IntakeLookup.findOne({ ownerId, type: 'website' }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
-    IntakeAuctionPage.findOne({ ownerId }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt').lean(),
-    PaymentMatch.findOne({ ownerId, 'allocations.0': { $exists: true } }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt revision').lean()
+  const owner = new Types.ObjectId(ownerId)
+  const [changes, lastPayment, pairedImports] = await Promise.all([
+    orderChanges(owner),
+    PaymentMatch.findOne({ ownerId, 'allocations.0': { $exists: true } }).sort({ updatedAt: -1, _id: -1 }).select('updatedAt revision').lean(),
+    pairedImportChanges(owner)
   ])
-  const stamp = JSON.stringify([lastOrder, lastSite, lastPage, lastPayment])
+  const fitStamp = digest(JSON.stringify([load._id, changes.find(c => c.kind === 'order'), lastPayment, pairedImports]))
+  const stamp = digest(JSON.stringify([fitStamp, changes.filter(c => c.kind !== 'order')]))
   if (load.numberScan === stamp) return
-  const records = await IntakeRecord.find({ ownerId })
-    .select('values.merchant values.merchantUrl extra.ファイルの種類 extra.出品者区分 extra.商品URL（全件）')
-    .lean<(Parameters<typeof orderAddresses>[0] & { _id: unknown })[]>()
-  const confirmed = await confirmedStatements(ownerId, records.map(r => String(r._id)))
+  const pairs = new Map(pairedImports.map(p => [p.label, String(p.cardAccountId)]))
+  const compareFits = fitStamp !== load.fitScan
+  const [records, payments, batches] = await Promise.all([
+    IntakeRecord.find({ ownerId }).select('archived values.merchant values.merchantUrl values.purchaseDate values.amount values.orderId extra.決済方法 extra.まとめ払い先 extra.ファイルの種類 extra.出品者区分 extra.商品URL（全件）')
+      .lean<(Parameters<typeof orderAddresses>[0] & FitOrder & { _id: Types.ObjectId })[]>(),
+    linkedPayments(ownerId),
+    compareFits && pairs.size ? cardImports(ownerId, [...new Set(pairs.values())]) : []
+  ])
+  const confirmed = await confirmedStatements(ownerId, records.map(r => String(r._id)), payments)
+  const fits = compareFits ? chooseOrderFits(records, pairs, batches, new Set(payments.flatMap(linkedOrders)),
+    new Set(payments.map(p => p.paymentKey))) : undefined
+  const fitted = fits ? new Set([...fits].filter(([, f]) => f.state === 'one').map(([id]) => id)) :
+    new Set((await Fits.find({ ownerId, loadId: load._id, generation: load.fitGeneration, state: 'one' }).select('orderId').lean()).map(f => String(f.orderId)))
   const addresses = records.map(record => orderAddresses(record))
   const hosts = new Set<string>(), auctions = new Set<string>()
   for (const links of addresses) for (const link of links) {
@@ -179,7 +230,7 @@ export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey)
   const byAuction = new Map(pages.map(page => [page.auctionId, page] as const))
   const names = new Set<string>()
   records.forEach((record, i) => {
-    if (confirmed.has(String(record._id))) return
+    if (confirmed.has(String(record._id)) || fitted.has(String(record._id))) return
     const kinds = addresses[i].map(link => sellerBusinessKind(record, link, byHost.get(websiteHost(link)), byAuction.get(auctionId(link))))
     const name = normalizeMerchant(orderStoreName(record, kinds))
     if (name) names.add(name)
@@ -200,7 +251,25 @@ export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey)
       state: 'ready', repeat: false, revision: 0, newestOrderAt: now, createdAt: now, updatedAt: now } },
     upsert: true, timestamps: false
   } })))
-  await Loads.updateOne({ ownerId, _id: load._id, numberScan: load.numberScan ?? null }, { $set: { numberScan: stamp } })
+  const checkpoint = { ownerId, _id: load._id, numberScan: load.numberScan ?? null }
+  if (!fits) {
+    await Loads.updateOne(checkpoint, { $set: { numberScan: stamp } })
+    return
+  }
+  // Publish a whole comparison. Readers keep the last complete generation if
+  // an insertion fails or two server processes compare different snapshots.
+  const generation = randomUUID(), scope = { ownerId, loadId: load._id }
+  const labels = new Map(records.map(r => [String(r._id), r.extra?.決済方法]))
+  const entries = Array.from(fits, ([orderId, fit]) => ({ ...scope, generation, orderId, ...fit, label: labels.get(fit.payingOrderId || orderId) }))
+  try {
+    for (let start = 0; start < entries.length; start += 1000) await Fits.insertMany(entries.slice(start, start + 1000))
+  } catch (error) {
+    await Fits.deleteMany({ ...scope, generation })
+    throw error
+  }
+  const publish = await Loads.updateOne(checkpoint, { $set: { numberScan: stamp, fitScan: fitStamp, fitGeneration: generation } })
+  if (!publish.modifiedCount) await Fits.deleteMany({ ...scope, generation })
+  else if (load.fitGeneration) await Fits.deleteMany({ ...scope, generation: load.fitGeneration })
 }
 
 async function lockReader() {
@@ -255,6 +324,7 @@ export async function loadCustomerList({ ownerId, bytes, filename, source, apply
     const finishedAt = new Date(Math.max(Date.now(), (previous?.finishedAt?.getTime() ?? 0) + 1))
     await Loads.updateOne({ ownerId, _id: load._id }, { $set: { finishedAt } })
     await Rows.deleteMany({ ownerId, loadId: { $ne: load._id } })
+    await Fits.deleteMany({ ownerId, loadId: { $ne: load._id } })
     await Loads.deleteMany({ ownerId, finishedAt: { $exists: false } })
     return summary
   } finally { await release() }

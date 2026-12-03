@@ -29,7 +29,7 @@ export function usableListNumber(row: Pick<CustomerListRow, 'number' | 'invalidN
 export type ListMatchRow = Omit<CustomerListRow, 'numberCell'>
 type NameIndex = Map<ListColumn, Map<string, ListMatchRow[]>>
 export type ListMatch = { state: 'absent' } | { state: 'conflict', count: number } | { state: 'matched', row: ListMatchRow }
-export type ListSource = 'store' | 'delivery' | 'confirmed'
+export type ListSource = 'store' | 'delivery' | 'confirmed' | 'fit' | 'payment'
 export type ListStatement = { name: string, columns: ListColumn[] }
 export interface CustomerListLine {
   source: ListSource
@@ -49,7 +49,7 @@ export type FitOrder = { _id?: unknown, id?: string, archived?: boolean, values?
   extra?: { 決済方法?: string, ファイルの種類?: string, まとめ払い先?: string } }
 export type ListCardImport = { accountId: unknown, rows: unknown[], sourceStatus?: string, period?: { start: string, end: string } }
 export type CardExpense = { paymentKey: string, cardAccountId: string, kind: 'card', name: string, date: string, amount: number }
-export type OrderFit = ({ state: 'one' } & CardExpense | { state: 'several' | 'waiting' | 'none', cardAccountId: string }) & { paidUnder?: boolean }
+export type OrderFit = ({ state: 'one' } & CardExpense | { state: 'several' | 'waiting' | 'none', cardAccountId: string }) & { paidUnder?: boolean, payingOrderId?: string }
 export function chooseOrderFits(orders: FitOrder[], pairs: Map<string, string>, batches: ListCardImport[], confirmedOrderIds: Set<string>,
   claimedPaymentKeys: Set<string>): Map<string, OrderFit>
 export function cardExpenseLines(batches: ListCardImport[]): CardExpense[]
@@ -57,7 +57,7 @@ export function pairingCounts(orders: FitOrder[], cardIds: string[], batches: Li
   { label: string, cardAccountId: string, sameDayOrders: number, paired: boolean }[]
 export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine
 export function statementNames(name: string): string[]
-export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string, payments?: ListStatement[]):
+export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string, payments?: ListStatement[], fit?: OrderFit, paired?: boolean):
   { day: string, lines: CustomerListLine[], text: string, shortText: string }
 export type StandingContext = { business: SellerBusinessKind, own: boolean, site?: DisplayRow, seller?: DisplayRow, mainSite?: DisplayRow }
 export function listPageNumber(line: CustomerListLine): string
