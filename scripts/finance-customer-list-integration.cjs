@@ -148,11 +148,33 @@ async function checkAccount(ownerId, uri, app) {
   await loadEntries(ownerId, [11])
   await loadEntries(second, [88])
   const id = await storeOrder(second)
+  const firstId = await storeOrder(ownerId)
+  const card = oid(), secondCard = oid(), label = 'Invented card'
+  const expense = { key: 'same-line', line: 2, kind: 'expense', amount: 31, purchaseDate: '2030-02-02', description: row(11)[0] }
+  for (const [account, accountId] of [[ownerId, card], [second, secondCard]]) {
+    await collection('financeimports').insertOne({ ownerId: oid(account), accountId, period: { start: '2030-02-01', end: '2030-03-20' },
+      rows: [expense], hash: 'invented-scope', updatedAt: new Date() })
+  }
+  await collection('financecustomerlistpairs').insertOne({ ownerId: oid(ownerId), cardAccountId: card, label })
+  const run = owner => service(18).runCustomerListPass(owner, require('../server/services/financeIntakeLookupService').intakeLookupKey)
+  await run(ownerId)
+  await run(second)
+  assert.ok(await collection('financecustomerlistfits').findOne({ ownerId: oid(ownerId), orderId: oid(firstId), state: 'one' }))
+  assert.equal(await collection('financecustomerlistfits').countDocuments({ ownerId: oid(second) }), 0)
   const { answer, reads } = await profileListReads(() => app.api(app.token(second), 'finance-intake/records/' + id + '/seller'))
-  assert.ok(reads.some(r => r.find === 'financecustomerlistrows'), 'list:18 no scoped row read for the displayed order')
   for (const r of reads) assert.equal(String(r.filter.ownerId), second, 'list:18 customer list read missing its account')
+  for (const name of ['financecustomerlistrows', 'financecustomerlistpairs', 'financecustomerlistfits']) {
+    assert.ok(reads.some(r => r.find === name), 'list:18 no scoped read for ' + name)
+  }
   assert.ok(answer.customerList.text.includes('お客様の表にこの明細名はありません'))
+  assert.ok(answer.customerList.text.includes(noCard))
   assert.ok(!JSON.stringify(answer).includes('Invented company 11'))
+  await collection('financepayments').insertOne({ ownerId: oid(second), kind: 'card', paymentKey: 'card:' + secondCard + ':same-line',
+    description: expense.description, allocations: [{ status: 'linked', target: { kind: 'intake', recordId: id } }] })
+  const confirmed = await app.api(app.token(second), 'finance-intake/records/' + id + '/seller')
+  assert.equal(confirmed.customerList.lines[0].source, 'confirmed')
+  assert.ok(confirmed.customerList.text.includes('お客様の表にこの明細名はありません'))
+  assert.ok(!JSON.stringify(confirmed).includes('Invented company 11'))
 }
 
 async function checkNoList(ownerId, uri, app) {
@@ -413,6 +435,38 @@ async function measureOrderList(ownerId, uri, app) {
   console.log('5000 orders / 12000 list rows; HTTP+JSON milliseconds without list:', before.join(', '),
     'with list:', after.join(', '), 'customer-list queries:', reads.map(r => r.find).join(', '))
   assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1)
+}
+
+// OMF_CUSTOMER_LIST_CHECKS=5001. Half the orders fit a paired card. The other
+// half require the store-name read. Time publication and the unchanged tick.
+async function measureFitPass(ownerId) {
+  const scope = { ownerId: oid(ownerId) }, card = oid(), label = 'Invented timed card'
+  const records = collection('financeintakerecords'), started = new Date()
+  const orders = Array.from({ length: 5000 }, (_, i) => ({ ...scope, key: 'invented-performance-' + i, updatedAt: started,
+    values: { merchant: row(i)[0], merchantUrl: 'https://jp.mercari.com/shops/product/invented' + i,
+      purchaseDate: '2030-02-02', amount: String(30000 + i) }, extra: { 決済方法: label } }))
+  await records.insertMany(orders)
+  await loadEntries(ownerId, Array.from({ length: 12000 }, (_, i) => i))
+  await collection('financecustomerlistpairs').insertOne({ ...scope, label, cardAccountId: card })
+  const rows = orders.slice(0, 2500).map((order, i) => ({ key: 'invented-key-' + i, line: i + 2, kind: 'expense',
+    purchaseDate: '2030-02-03', amount: Number(order.values.amount), description: order.values.merchant }))
+  await collection('financeimports').insertOne({ ...scope, accountId: card, hash: 'invented-measurement', rows,
+    period: { start: '2030-02-01', end: '2030-03-20' }, updatedAt: started })
+  assert.equal(await collection('financecustomerlistrows').countDocuments(scope), 12000)
+  const key = require('../server/services/financeIntakeLookupService').intakeLookupKey
+  const elapsed = async () => {
+    const start = performance.now()
+    await service(12).runCustomerListPass(ownerId, key)
+    return Math.round((performance.now() - start) * 10) / 10
+  }
+  const changed = [], unchanged = []
+  for (let i = 0; i < 3; i++) {
+    await records.updateOne({ ...scope, key: orders[0].key }, { $currentDate: { updatedAt: true } })
+    changed.push(await elapsed())
+    unchanged.push(await elapsed())
+    for (const state of ['one', 'none']) assert.equal(await collection('financecustomerlistfits').countDocuments({ ...scope, state }), 2500)
+  }
+  console.log('5000 orders / 12000 list rows / 2500 active card lines; changed pass ms:', changed.join(', '), 'unchanged ms:', unchanged.join(', '))
 }
 async function checkHeaders(ownerId) {
   const marker = 'EXTRA-COLUMN-INVENTED-DATA'
@@ -752,8 +806,8 @@ async function main() {
     // The queue-priority test owns the first worker claim in this disposable database.
     const checks = [[20, checkNumberJob], [9, checkConfirmed], [10, checkStoredFits], [11, checkFitCard], [12, checkFitPeriod], [13, checkPaidUnder],
       [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
-      [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
-      .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
+      [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList], [5001, measureFitPass]]
+      .filter(([id]) => selected ? selected.includes(String(id)) : id < 5000)
     async function run(groups, app) {
       for (const [id, check] of groups) {
         const ownerId = fixedId(id)
