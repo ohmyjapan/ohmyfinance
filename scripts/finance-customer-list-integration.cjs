@@ -126,12 +126,12 @@ async function naviReads(app, ownerId, recordId, search = '') {
     list: await act('list_intake_records', { search }, 2) }
 }
 
-async function profileListReads(request) {
+async function profileListReads(request, namespace = /\.financecustomerlist/) {
   const db = mongoose.connection.db
   const queries = db.collection('system.profile')
   // MongoDB truncates large commands in the profile. The namespace and operation
   // still identify the original find, separately from the cursor's getMore calls.
-  const filter = { op: 'query', ns: /\.financecustomerlist/ }
+  const filter = { op: 'query', ns: namespace }
   const since = (await db.command({ hello: 1 })).localTime
   await pause(2)
   await db.command({ profile: 1, filter })
@@ -245,7 +245,14 @@ async function checkConfirmed(ownerId, uri) {
     async function read() {
       const before = await snapshot()
       const detail = await api('finance-intake/records/' + id + '/seller')
-      const list = (await api('finance-intake/records')).records.find(r => r.id === id)
+      const { answer, reads } = await profileListReads(() => api('finance-intake/records'), /\.financepayments$/)
+      const list = answer.records.find(r => r.id === id)
+      assert.equal(reads.length, 1, 'list:9 one payment query serves all displayed orders')
+      const [query] = reads
+      assert.equal(String(query.filter.ownerId), ownerId)
+      assert.equal(query.filter.allocations.$elemMatch.status, 'linked')
+      assert.deepEqual(new Set(query.filter.allocations.$elemMatch['target.recordId'].$in), new Set([id, releasedOrder]))
+      assert.equal(query.projection.paymentKey, undefined, 'list:9 the display reads only snapshot and allocation fields')
       assert.deepEqual(list.customerList, detail.customerList, 'list:23 both shapes give the same confirmed names')
       assert.deepEqual(await snapshot(), before, 'list:9 allocations changed during display')
       return detail

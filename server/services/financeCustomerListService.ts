@@ -74,8 +74,9 @@ type PaymentSnapshot = {
 }
 function linkedPayments(ownerId: string, orderIds?: string[]) {
   const target = orderIds ? { 'target.kind': 'intake', 'target.recordId': { $in: orderIds } } : {}
+  const fields = orderIds ? 'date amount' : 'paymentKey'
   return PaymentMatch.find({ ownerId, allocations: { $elemMatch: { status: 'linked', ...target } } })
-    .select('kind paymentKey source.bankAccountId description allocations.status allocations.target.kind allocations.target.recordId')
+    .select(fields + ' kind source.bankAccountId description allocations.status allocations.target.kind allocations.target.recordId')
     .sort({ _id: 1 }).lean<PaymentSnapshot[]>()
 }
 
@@ -155,7 +156,11 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
     const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
     const lists = orders.map((order, i) => orderCustomerList(index, order.store, order.host, day, order.payments, visible[i],
       pairs.has(records[i].extra?.決済方法)))
-    const numbers = new Set(lists.flatMap(list => list.lines.map(listPageNumber).filter(Boolean)))
+    const numbers = new Set<string>()
+    for (const list of lists) for (const line of list.lines) {
+      const number = line.source === 'delivery' ? line.number : listPageNumber(line)
+      if (number) numbers.add(number)
+    }
     const keys = Array.from(numbers, number => lookupKey(ownerId, 'number', registryHost, number))
     const read = keys.length ? await IntakeLookup.find({ ownerId, type: 'number', key: { $in: keys } })
       .select('taxPage').lean() : []

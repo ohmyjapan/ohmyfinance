@@ -209,7 +209,8 @@ export function customerListLine(match, source, name, day) {
   const shortText = 'お客様の表: ' + parts.filter(Boolean).join(' · ')
   const label = source === 'delivery' ? '代引き' : '明細名'
   return { ...details, ...(source === 'confirmed' ? { sourceRow: row.sourceRow } : {}),
-    company: row.company, number: row.number, status: row.status, shortText,
+    company: row.company, number: row.number, status: row.status,
+    shortText: source === 'fit' || match.prefix ? shortText + '（未確認）' : shortText,
     text: shortText + '（' + label + ': ' + (['confirmed', 'fit'].includes(source) ? name : row.name) + ' ・ 表の更新日 ' + day + '） · ' + basis +
       (match.prefix ? ' · 明細名の先頭が表の明細名と一致（未確認）' : '') }
 }
