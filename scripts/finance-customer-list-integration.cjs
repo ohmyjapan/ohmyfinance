@@ -499,6 +499,43 @@ async function runCommand(uri, args) {
   })
 }
 
+async function checkPairing(ownerId, uri) {
+  const scope = { ownerId: oid(ownerId) }, other = oid()
+  const cards = [oid(), oid()], bank = oid(), foreign = oid()
+  const label = 'Invented card'
+  const accounts = collection('financialaccounts'), imports = collection('financeimports')
+  for (const [i, _id] of [...cards, foreign].entries()) {
+    await accounts.insertOne({ _id, ownerId: i === 2 ? other : scope.ownerId, provider: 'amex', name: 'Invented card account ' + i, cardIdentifiers: [String(41200 + i)] })
+  }
+  await collection('financebankaccounts').insertOne({ ...scope, _id: bank, name: 'Invented bank' })
+  await loadEntries(ownerId, [11])
+  await storeOrder(ownerId)
+  const line = { key: 'invented-expense', line: 2, kind: 'expense', purchaseDate: '2030-02-02', amount: 31, description: 'Invented private statement' }
+  for (const [i, batch] of [{ accountId: cards[0] }, { accountId: cards[0] },
+    { accountId: cards[0], sourceStatus: 'pending', rows: [{ ...line, key: 'invented-forecast' }] },
+    { accountId: cards[1], rows: [{ ...line, purchaseDate: '2030-02-03' }] }].entries()) {
+    await imports.insertOne({ ...scope, hash: 'invented-' + i, period: { start: '2030-02-01', end: '2030-02-28' }, rows: [line], ...batch })
+  }
+  const command = (...args) => runCommand(uri, ['pair', args[0], ownerId, ...args.slice(1).map(String)])
+  const show = async () => {
+    const result = await command('show')
+    assert.doesNotMatch(result.stdout, /Invented private statement|Invented company/)
+    return JSON.parse(result.stdout).filter(r => r.label === label)
+  }
+  let result
+  try { result = await show() } catch (e) { assert.fail('list:10 pair show cannot count the label against each owned card: ' + e.stderr) }
+  assert.deepEqual(result.map(r => [r.cardAccountId, r.sameDayOrders, r.paired]), [[String(cards[0]), 1, false], [String(cards[1]), 0, false]])
+  assert.match((await command('set', label, cards[0])).stdout, /DRY RUN/)
+  assert.ok(!(await show()).some(r => r.paired), 'pair set defaults to a preview')
+  for (const rejected of [bank, foreign]) {
+    await assert.rejects(command('set', label, rejected, '--apply'), e => e.stderr.includes('Card account not found'), 'list:10 accepts only an owned card')
+  }
+  await command('set', label, cards[0], '--apply')
+  await command('set', label, cards[1], '--apply')
+  assert.deepEqual((await show()).filter(r => r.paired).map(r => r.cardAccountId), [String(cards[1])])
+  assert.equal(await collection('financecustomerlistpairs').countDocuments(scope), 1)
+}
+
 async function checkShortLoad(ownerId, uri) {
   const { currentCustomerList } = service(5)
   await loadEntries(ownerId, [1, 2, 3, 4])
@@ -585,7 +622,7 @@ async function main() {
     const uri = mongo.getUri('customer_list_checks')
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
-    const checks = [[9, checkConfirmed], [20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+    const checks = [[9, checkConfirmed], [10, checkPairing], [20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
     async function run(groups, app) {
