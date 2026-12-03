@@ -168,7 +168,9 @@ async function checkOrderShapes(ownerId, uri, app) {
   assert.deepEqual(detail.customerList, answer.records[0].customerList)
   for (const company of ['Invented company 11', 'Invented delivery company']) assert.ok(detail.customerList.text.includes(company))
   assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1, 'one row query for stores and hosts')
-  assert.equal(detail.sellers[0].company, undefined)
+  assert.equal(detail.sellers[0].company, 'Invented company 11', 'list:23 store match stands in the seller block')
+  assert.equal(detail.website.company, 'Invented delivery company')
+  assert.deepEqual(answer.records[0].sellers, detail.sellers)
 }
 
 async function checkSearch(ownerId, uri, app) {
