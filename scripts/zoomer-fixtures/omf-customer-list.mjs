@@ -15,7 +15,7 @@ const files = [service, integration, unit, 'shared/finance-customer-list.mjs', '
   'server/models/FinanceCustomerList.ts', 'scripts/manage-customer-list.ts', 'shared/finance-intake-sellers.mjs',
   'shared/finance-intake-sellers.d.mts', 'server/services/financeIntakeSellerService.ts', 'server/services/financeIntakeActionService.ts',
   'pages/intake/index.vue', 'pages/intake/[id].vue', 'server/services/financeIntakeLookupService.ts',
-  'server/models/FinanceIntakeLookup.ts', 'pages/developer/index.vue']
+  'server/models/FinanceIntakeLookup.ts', 'pages/developer/index.vue', 'server/api/finance-intake/[...path].ts']
 export const timeoutMs = 300000
 
 function run(cwd, args, checks = '', appRoot = root) {
@@ -39,7 +39,7 @@ export default {
       notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
       const control = await run(root, [integration])
       notes.push(control.text.trim())
-      if (control.code !== 0 || [3, 4, 5, 9, 10, 11, 12, 13, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+      if (control.code !== 0 || [2, 3, 4, 5, 9, 10, 11, 12, 13, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
         throw Error('integration control did not complete')
       }
       executed = true
@@ -97,21 +97,29 @@ export default {
       const output = path.join(dir, '.output')
       await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })
       const chunks = path.join(output, 'server/chunks')
-      const rowRead = 'find({ ownerId, loadId: load._id, $or: names })'
-      let hits = 0
-      for (const name of await readdir(chunks, { recursive: true })) {
-        if (!name.endsWith('.mjs')) continue
-        const file = path.join(chunks, name)
-        const code = await readFile(file, 'utf8')
-        if (!code.includes(rowRead)) continue
-        hits += code.split(rowRead).length - 1
-        await writeFile(file, code.replace(rowRead, 'find({ loadId: load._id, $or: names })'))
+      const compiled = (await readdir(chunks, { recursive: true })).filter(name => name.endsWith('.mjs'))
+      for (const [check, label, anchor, replacement, assertion] of [
+        ['18', 'list read without its account', 'find({ ownerId, loadId: load._id, $or: names })',
+          'find({ loadId: load._id, $or: names })', 'read missing its account'],
+        ['2', 'second sheet read', 'bookSheets: true }).SheetNames', 'bookSheets: false }).SheetNames',
+          'list:2 second sheet guard ran after a worksheet read']
+      ]) {
+        let target, source
+        for (const name of compiled) {
+          const file = path.join(chunks, name), code = await readFile(file, 'utf8')
+          if (!code.includes(anchor)) continue
+          if (target || code.split(anchor).length !== 2) throw Error('duplicate compiled anchor: ' + anchor)
+          target = file
+          source = code
+        }
+        if (!target) throw Error('missing compiled anchor: ' + anchor)
+        await writeFile(target, source.replace(anchor, replacement))
+        const broken = await run(root, [integration], check, dir)
+        const failure = broken.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:' + check) && line.includes(assertion))
+        if (broken.code !== 1 || !failure) throw Error(label + ' missed its assertion: ' + broken.text)
+        notes.push(label + ': ' + failure)
+        await writeFile(target, source)
       }
-      if (hits !== 1) throw Error('expected one compiled list row read, got ' + hits)
-      const unscoped = await run(root, [integration], '18', dir)
-      const accountFailure = unscoped.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:18') && line.includes('read missing its account'))
-      if (unscoped.code !== 1 || !accountFailure) throw Error('unscoped row read: named assertion did not fail: ' + unscoped.text)
-      notes.push('list read without its account: ' + accountFailure)
       return { pass: true, databaseCoverage: { executed, ownedProcess: executed }, message: notes.join('\n') }
     } catch (error) {
       notes.push(error.message)
