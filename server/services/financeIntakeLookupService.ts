@@ -16,7 +16,7 @@ const instructions = {
 type LookupType = keyof typeof instructions
 type LookupInput = {
   ownerId: string, type: LookupType, host: string, identity: string,
-  newestOrderAt: Date, merchantUrl: string, merchant: string
+  newestOrderAt: Date, orderCreatedAt?: Date, merchantUrl: string, merchant: string
 }
 const expired = () => createError({ statusCode: 409, statusMessage: 'Lookup lease expired' })
 const release = { lease: '', leaseUntil: '', agentId: '' }
@@ -29,7 +29,7 @@ export function intakeLookupKey(ownerId: string, type: LookupType, host: string,
 // for the next claim. An already claimed job continues with its original snapshot.
 export async function queueIntakeLookup(input: LookupInput) {
   await initializeIntakeLookups()
-  const { ownerId, type, host, identity, newestOrderAt, merchantUrl, merchant } = input
+  const { ownerId, type, host, identity, newestOrderAt, orderCreatedAt = newestOrderAt, merchantUrl, merchant } = input
   const key = intakeLookupKey(ownerId, type, host, identity)
   const created = new Date()
   let row: any
@@ -43,8 +43,8 @@ export async function queueIntakeLookup(input: LookupInput) {
     row = await IntakeLookup.findOne({ key }).select('_id newestOrderAt').lean()
     if (!row) throw error
   }
-  if (row.newestOrderAt < newestOrderAt) {
-    const newer = { _id: row._id, newestOrderAt: { $lt: newestOrderAt } }
+  if (row.newestOrderAt < orderCreatedAt) {
+    const newer = { _id: row._id, newestOrderAt: { $lt: orderCreatedAt } }
     const next: Record<string, any> = { newestOrderAt, merchantUrl: { $literal: merchantUrl }, merchant: { $literal: merchant } }
     if (type === 'seller' && identity.startsWith('seller-id:')) {
       // Test state and advance the newest address in the same write. An overlap scan

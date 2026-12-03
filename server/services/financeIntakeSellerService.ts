@@ -15,20 +15,32 @@ const orderProjection = {
   'extra.ファイルの種類': 1, 'extra.出品者区分': 1, 'extra.商品URL（全件）': 1
 } as const
 
-type Candidate = { first: number, newest: Date, host: string, identity: string, merchantUrl: string, merchant: string }
+type Candidate = { first: number, createdAt: Date, updatedAt: Date, host: string, identity: string, merchantUrl: string, merchant: string }
+
+// Rank first discoveries by last write. For an existing row, only a newer order
+// can advance its address or retry its seller, even when several orders share the key.
+function newestCandidate(items: Candidate[], previous?: Date) {
+  let newest: Candidate | undefined
+  for (const item of items) {
+    if (previous && item.createdAt <= previous) continue
+    if (!newest || item.updatedAt > newest.updatedAt) newest = item
+  }
+  return newest
+}
 
 async function scanSellers(ownerId: string, orders: any[], websites: Map<string, any>, onlyEnded = false) {
-  const sellers = new Map<string, Candidate>(), auctions = new Map<string, Candidate>()
-  const remember = (map: Map<string, Candidate>, key: string, candidate: Candidate) => {
-    const seen = map.get(key)
-    if (!seen || +seen.newest < +candidate.newest) map.set(key, { ...candidate, first: Math.min(seen?.first ?? Infinity, candidate.first) })
+  const sellers = new Map<string, Candidate[]>(), auctions = new Map<string, Candidate[]>()
+  const remember = (map: Map<string, Candidate[]>, key: string, candidate: Candidate) => {
+    const items = map.get(key)
+    if (items) items.push(candidate)
+    else map.set(key, [candidate])
   }
   for (const [first, order] of orders.entries()) {
     for (const address of orderAddresses(order)) {
       const host = websiteHost(address)
       if (onlyEnded && !websites.has(host)) continue
       const target = sellerTarget(order, address, websites.get(host))
-      const candidate = { first, newest: order.createdAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
+      const candidate = { first, createdAt: order.createdAt, updatedAt: order.updatedAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
       if (target.kind === 'auction') {
         const id = auctionId(address)
         remember(auctions, auctionPageKey(ownerId, id), { ...candidate, identity: id })
@@ -43,23 +55,24 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
     const existing = await IntakeAuctionPage.find({ ownerId, key: { $in: [...auctions.keys()] } })
       .select('key newestOrderAt state sellerId').lean()
     const seen = new Map(existing.map(row => [row.key, row]))
-    for (const [key, item] of auctions) {
+    for (const [key, items] of auctions) {
       const page = seen.get(key)
       if (page?.state === 'store') {
         const identity = auctionSellerIdentity(page.sellerId)
-        remember(sellers, intakeLookupKey(ownerId, 'seller', item.host, identity), { ...item, identity,
+        for (const item of items) remember(sellers, intakeLookupKey(ownerId, 'seller', item.host, identity), { ...item, identity,
           merchant: page.sellerId, merchantUrl: 'https://' + item.host + '/jp/auction/' + item.identity })
       }
-      if (page && +page.newestOrderAt >= +item.newest) continue
-      try { await queueAuctionPage(ownerId, item.identity, item.newest) }
-      catch (error: any) { failed = Math.min(failed, item.first); console.error('[Finance] intake auction row failed', error?.name || 'Error') }
+      const item = newestCandidate(items, page?.newestOrderAt)
+      if (!item) continue
+      try { await queueAuctionPage(ownerId, item.identity, item.updatedAt, item.createdAt) }
+      catch (error: any) { failed = Math.min(failed, items[0].first); console.error('[Finance] intake auction row failed', error?.name || 'Error') }
     }
   }
   if (sellers.size) {
     const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } })
       .select('key newestOrderAt state shown.state correction.operationId').lean()
     const seen = new Map(existing.map(row => [row.key, row]))
-    for (const [key, item] of sellers) {
+    for (const [key, items] of sellers) {
       const prior = seen.get(key)
       try {
         // A correction can create this row before the site's rule requires any
@@ -68,10 +81,14 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
           await IntakeLookup.updateOne({ ownerId, key, state: 'ready', shown: null, correction: null },
             { $set: { state: 'queued', attempts: 0, repeat: false, queuedAt: new Date() }, $inc: { revision: 1 } })
         }
-        if (!prior || +prior.newestOrderAt < +item.newest) await queueIntakeLookup({ ownerId, type: 'seller',
-          host: item.host, identity: item.identity, merchant: item.merchant, merchantUrl: item.merchantUrl, newestOrderAt: item.newest })
+        const item = newestCandidate(items, prior?.newestOrderAt)
+        if (item) await queueIntakeLookup({ ownerId, type: 'seller', host: item.host, identity: item.identity,
+          merchant: item.merchant, merchantUrl: item.merchantUrl, newestOrderAt: item.updatedAt, orderCreatedAt: item.createdAt })
       }
-      catch (error: any) { failed = Math.min(failed, item.first); console.error('[Finance] intake seller row failed', error?.name || 'Error') }
+      catch (error: any) {
+        for (const item of items) failed = Math.min(failed, item.first)
+        console.error('[Finance] intake seller row failed', error?.name || 'Error')
+      }
     }
   }
   return failed
@@ -378,7 +395,7 @@ export async function correctIntakeParty(ownerId: string, record: any, args: any
     try {
       await IntakeLookup.create({ key, ownerId, type: args.block, host,
         identity, merchantUrl: website ? 'https://' + host + '/' : identity?.startsWith('seller-id:') ? link : identity,
-        merchant: website ? '' : record.values.merchant || '', newestOrderAt: website ? record.updatedAt : record.createdAt, queuedAt: now,
+        merchant: website ? '' : record.values.merchant || '', newestOrderAt: record.updatedAt, queuedAt: now,
         state: website ? 'queued' : 'ready', ...fields, revision, correctionOperations: [marker] })
     } catch (error: any) { if (error.code === 11000) throw correctionConflict(); throw error }
   }

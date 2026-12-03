@@ -16,17 +16,17 @@ export const auctionPageKey = (ownerId: string, id: string) => digest(JSON.strin
 
 async function queueStore(page: any, sellerId: string) {
   const ownerId = String(page.ownerId), identity = auctionSellerIdentity(sellerId)
-  await queueIntakeLookup({ ownerId, type: 'seller', host, identity, newestOrderAt: page.newestOrderAt,
+  await queueIntakeLookup({ ownerId, type: 'seller', host, identity, newestOrderAt: page.newestOrderAt, orderCreatedAt: page.orderCreatedAt,
     merchantUrl: 'https://' + host + pathFor(page.auctionId), merchant: sellerId })
   return intakeLookupKey(ownerId, 'seller', host, identity)
 }
 
-export async function queueAuctionPage(ownerId: string, id: string, newestOrderAt: Date) {
+export async function queueAuctionPage(ownerId: string, id: string, newestOrderAt: Date, orderCreatedAt: Date) {
   const key = auctionPageKey(ownerId, id)
   await IntakeAuctionPage.updateOne({ key }, { $setOnInsert: { ownerId, auctionId: id, state: 'pending',
-    newestOrderAt, createdAt: new Date() } }, { upsert: true, timestamps: false })
-  const newer = await IntakeAuctionPage.findOneAndUpdate({ key, newestOrderAt: { $lt: newestOrderAt } },
-    { $set: { newestOrderAt } }, { new: true }).lean()
+    newestOrderAt, orderCreatedAt, createdAt: new Date() } }, { upsert: true, timestamps: false })
+  const newer = await IntakeAuctionPage.findOneAndUpdate({ key, newestOrderAt: { $lt: orderCreatedAt } },
+    { $set: { newestOrderAt, orderCreatedAt } }, { new: true }).lean()
   if (newer?.state === 'store') await queueStore(newer, newer.sellerId)
 }
 

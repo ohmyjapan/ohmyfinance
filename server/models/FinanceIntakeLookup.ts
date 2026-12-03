@@ -53,7 +53,7 @@ export const IntakeLookupEvidence: mongoose.Model<any> = mongoose.models.Finance
   mongoose.model('FinanceIntakeLookupEvidence', evidence, 'financeintakelookupevidence')
 const auctionPage = new Schema({
   key: { type: String, required: true, unique: true }, ownerId: { type: oid, required: true },
-  auctionId: { type: String, required: true }, newestOrderAt: { type: Date, required: true },
+  auctionId: { type: String, required: true }, newestOrderAt: { type: Date, required: true }, orderCreatedAt: Date,
   state: { type: String, enum: ['pending', 'store', 'private', 'unreadable'], default: 'pending' },
   day: String, status: Number, reason: String, retryable: Boolean, sellerKey: String, sellerId: String
 }, { timestamps: true })

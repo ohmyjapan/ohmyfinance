@@ -1134,6 +1134,14 @@ async function main() {
       await until('newest seller address did not move', async () => (await row(String(otherSeller._id))).merchantUrl === auctionUrl('AnotherItem'))
       assert.equal((await row(id)).merchantUrl, auctionUrl('Fourth'))
       assert.equal(await claim(), null, 'completed sellers must not be claimed for a new address')
+
+      await add('Waiting', 'WaitingSeller')
+      await awaitSeller(east, 'seller-id:WaitingSeller')
+      const edited = await ok(recordPath(otherOrder.id), east.token, { revision: otherOrder.revision,
+        values: { merchant: 'EditedSeller' } }, 'PATCH')
+      const editedSeller = await awaitSeller(east, 'seller-id:EditedSeller')
+      assert.equal(+editedSeller.newestOrderAt, +new Date(edited.updatedAt), 'new seller must rank by the edited order’s last write')
+      await mustClaim(String(editedSeller._id))
     })
 
     await check(21, async () => {
@@ -1199,23 +1207,33 @@ async function main() {
         await create(east, auctionUrl('ListOnly'), { merchant: 'DemoStore' }, auctionExtra('STORE'))
         await until('store row did not share auction and file seller ID', async () => (await row(String(seller._id))).merchantUrl === auctionUrl('ListOnly'))
         assert.equal(history('ListOnly').length, 0)
-        // Add four dated orders in one write; the newest succeeds, then Yahoo refuses.
+        await finishWebsite(east, 'auctions.yahoo.co.jp', { taxPage: taxCapture() })
+        const failedStore = await mustClaim(String(seller._id))
+        assert.equal((await post(failedStore, { sources: failedStore.sources, report: blankReport() })).status, 200)
+        // The last-written order is an edit to an old order. Its new page identifies the same failed store.
         const group = ['Oldest', 'Older', 'Refused', 'Newest']
         const marks = new Map()
         const stamp = Date.now() - 250
         for (const id of group) responses.set(id, async res => {
           marks.set(id, +(await accounts.findOne(membership(east))).markAt)
           if (id === 'Refused' && history(id).length === 1) res.writeHead(403).end()
-          else res.end(auctionHtml(id, false))
+          else res.end(auctionHtml(id, id === 'Newest'))
         })
         const rawAuction = (id, i) => {
           const rec = rawOrder(east, id, 'unused.example.invalid', new Date(stamp + i))
           rec.values.merchantUrl = auctionUrl(id)
           return rec
         }
-        await orders.insertMany(group.map(rawAuction))
+        const pendingOrders = group.map(rawAuction)
+        pendingOrders[3].createdAt = new Date(stamp - 30 * 86400000)
+        const samePage = rawAuction('SamePage', -1)
+        samePage.createdAt = new Date(+pendingOrders[3].createdAt + 1)
+        samePage.values.merchantUrl = auctionUrl('Newest')
+        await orders.insertMany([samePage, ...pendingOrders])
         for (const id of group) await waitRead(id)
-        assert.deepEqual(requests.filter(r => group.includes(r.url.split('/').at(-1))).map(r => r.url.split('/').at(-1)), [...group].reverse())
+        assert.deepEqual(requests.filter(r => group.includes(r.url.split('/').at(-1))).map(r => r.url.split('/').at(-1)),
+          [...group].reverse(), 'new auction pages must be read in order of last write')
+        assert.equal((await row(String(seller._id))).state, 'failed', 'reading an edited order’s new page requeued its failed seller')
         assert.ok(marks.get('Older') > marks.get('Refused'), 'continued the same pass after 403')
         assert.match((await detail(east, { id: String((await orders.findOne({ ownerId: east._id, key: 'Refused' }))._id) })).sellers[0].text, /次回の定期処理でもう一度読みます/)
         assert.equal(history('Refused').length, 1)
@@ -1621,6 +1639,7 @@ async function main() {
       // it has ever needed a lookup. Removing it must leave future sorting usable.
       const thirdAddress = 'https://' + host + '/c'
       const third = await create(east, thirdAddress)
+      const editedThird = await ok(recordPath(third.id), east.token, { revision: third.revision, values: { notes: 'Edited order' } }, 'PATCH')
       const editThird = async change => {
         const party = (await detail(east, third)).sellers[0]
         const result = await navi.act(correctionAction, { recordId: third.id, block: 'seller',
@@ -1628,6 +1647,8 @@ async function main() {
         assert.equal(result.data.receipt?.state, 'done')
       }
       await editThird('private')
+      assert.equal(+(await sellerRow(east, thirdAddress)).newestOrderAt, +new Date(editedThird.updatedAt),
+        'seller first created by correction must rank by the order’s last write')
       await editThird('undo')
       assert.equal((await detail(east, third)).sellers[0].company, legalName)
       await orders.updateOne({ _id: new mongoose.Types.ObjectId(third.id) }, { $set: { updatedAt: new Date(0) } })
