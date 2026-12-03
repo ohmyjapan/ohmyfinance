@@ -17,7 +17,10 @@ import { IntakeRecord } from '../models/FinanceIntake'
 import { BankAccount, PaymentMatch } from '../models/FinancePaymentMatch'
 
 export const CUSTOMER_LIST_MAX_BYTES = 10 * 1024 * 1024
-type LoadInput = { ownerId: string, bytes: Buffer, filename: string, source: 'command', apply: boolean, smaller?: boolean }
+type LoadInput = { ownerId: string, filename: string } & (
+  { source: 'command', bytes: Buffer, apply: boolean, smaller?: boolean } |
+  { source: 'route', bytes: () => Promise<Buffer>, apply: true, smaller?: never }
+)
 
 export async function requireListAccount(ownerId: string) {
   if (!await IntakeLookupAccount.exists({ ownerId, key: 'account:' + ownerId })) {
@@ -27,6 +30,16 @@ export async function requireListAccount(ownerId: string) {
 
 export function currentCustomerList(ownerId: string) {
   return Loads.findOne({ ownerId, finishedAt: { $type: 'date' } }).sort({ finishedAt: -1, _id: -1 }).lean().exec()
+}
+
+function loadDay(finishedAt: Date) {
+  return new Date(finishedAt.getTime() + 9 * 3600000).toISOString().slice(0, 10)
+}
+
+export async function customerListStatus(ownerId: string) {
+  await requireListAccount(ownerId)
+  const load = await currentCustomerList(ownerId)
+  return { day: load?.finishedAt ? loadDay(load.finishedAt) : null, counts: load?.counts ?? null }
 }
 
 export async function showCustomerListPairs(ownerId: string) {
@@ -153,7 +166,7 @@ export async function addOrderCustomerLists<T extends { website: OrderPartyBlock
     const newest = await currentCustomerList(ownerId)
     if (!load._id.equals(newest?._id) || load.fitGeneration !== newest?.fitGeneration) { load = newest; continue }
     const index = indexCustomerListRows(rows)
-    const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
+    const day = loadDay(load.finishedAt!)
     const lists = orders.map((order, i) => orderCustomerList(index, order.store, order.host, day, order.payments, visible[i],
       pairs.has(records[i].extra?.決済方法)))
     const numbers = new Set<string>()
@@ -292,28 +305,39 @@ async function lockReader() {
   return () => new Promise<void>(resolve => server.close(() => resolve()))
 }
 
-function readFirstSheet(bytes: Buffer, filename: string) {
+function readFirstSheet(bytes: Buffer, filename: string, singleSheet: boolean) {
   let book: XLSX.WorkBook
   const options: XLSX.ParsingOptions = { sheets: 0, sheetRows: 50002, raw: true, cellFormula: false, cellHTML: false, cellText: false }
   try {
     if (/\.xlsx$/i.test(filename) && bytes.readUInt16BE(0) === 0x504b) {
+      if (singleSheet) {
+        const names = XLSX.read(bytes, { type: 'buffer', bookSheets: true }).SheetNames
+        if (names.length !== 1) throw new CustomerListError('Customer list must have exactly one sheet')
+      }
       book = XLSX.read(bytes, { ...options, type: 'buffer' })
     } else if (/\.csv$/i.test(filename)) {
       let csv: string
       try { csv = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
       catch { csv = new TextDecoder('shift_jis', { fatal: true }).decode(bytes) }
-      book = XLSX.read(csv, { ...options, type: 'string' })
+      // Select the delimited-text reader explicitly on upload. A CSV filename
+      // must not make SheetJS auto-detect and open a different workbook format.
+      book = XLSX.read(singleSheet ? 'sep=,\n' + csv : csv, { ...options, type: 'string' })
     } else throw Error()
-  } catch { throw new CustomerListError('Cannot read customer list as CSV or xlsx', 415) }
+  } catch (error) {
+    if (error instanceof CustomerListError) throw error
+    throw new CustomerListError('Cannot read customer list as CSV or xlsx', 415)
+  }
   return readCustomerListSheet(book.Sheets[book.SheetNames[0]])
 }
 
-export async function loadCustomerList({ ownerId, bytes, filename, source, apply, smaller }: LoadInput) {
+export async function loadCustomerList(input: LoadInput) {
+  const { ownerId, filename, source, apply, smaller } = input
   await requireListAccount(ownerId)
+  const bytes = input.source === 'route' ? await input.bytes() : input.bytes
   if (bytes.length > CUSTOMER_LIST_MAX_BYTES) throw new CustomerListError('Customer list exceeds 10 MB', 413)
   const release = await lockReader()
   try {
-    const { rows, counts } = readFirstSheet(bytes, filename)
+    const { rows, counts } = readFirstSheet(bytes, filename, source === 'route')
     const previous = await currentCustomerList(ownerId)
     const previousKept = previous?.counts.kept ?? 0
     const tooSmall = counts.kept * 2 < previousKept
