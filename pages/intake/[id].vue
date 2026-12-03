@@ -66,7 +66,12 @@
               <p v-if="block.registrySource" class="text-xs text-gray-500 dark:text-gray-400">{{ block.registrySource }}</p>
             </div>
           </div>
-          <p v-if="parties.customerList" class="break-words pt-3 text-sm text-gray-700 dark:text-gray-300">{{ parties.customerList.text }}</p>
+          <div v-if="parties.customerList" class="pt-3" data-customer-list>
+            <div class="rounded-xl bg-gray-50 p-3 sm:p-4 dark:bg-gray-800">
+              <span class="badge-status bg-primary-main/10 text-primary-main dark:text-primary-light">お客様の表</span>
+              <p class="mt-2 break-words text-sm font-medium text-gray-900 dark:text-gray-100">{{ parties.customerList.text }}</p>
+            </div>
+          </div>
         </div>
       </section>
 
