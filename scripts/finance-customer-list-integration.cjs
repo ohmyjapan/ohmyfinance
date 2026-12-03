@@ -383,8 +383,9 @@ async function checkNumberJob(ownerId, uri) {
   const scope = { ownerId: oid(ownerId) }
   const rows = collection('financeintakelookups')
   const number = 'T6000000000011'
+  const deliveryNumber = 'T5000000000012', deliveryUrl = 'https://delivery.example.invalid/order'
   const cells = [[row(11)[0], 'T', 'Invented registry company', number], [row(12)[0], 'T', 'Invented bad digit', 'T5000000000011'],
-    [row(13)[0], 'T', 'Invented prefix only', 'T4000000000013']]
+    [row(13)[0], 'T', 'Invented prefix only', 'T4000000000013'], ['', 'T', 'Invented delivery company', deliveryNumber, deliveryUrl]]
   const id = await storeOrder(ownerId)
   await storeOrder(ownerId)
   await storeOrder(ownerId, String(oid()), 12)
@@ -456,6 +457,11 @@ async function checkNumberJob(ownerId, uri) {
       assert.equal(await page.$eval(selector, el => el.innerText), '登録番号の確認 · ' + number, 'list:20 developer number label')
     })
   }, 1000)
+  await collection('financeintakerecords').updateOne({ ...scope, _id: oid(id) },
+    { $set: { 'values.merchantUrl': deliveryUrl, updatedAt: new Date() } })
+  await service(20).runCustomerListPass(ownerId, require('../server/services/financeIntakeLookupService').intakeLookupKey)
+  assert.ok(await rows.findOne({ ...scope, type: 'number', 'shown.number': deliveryNumber, state: 'ready' }),
+    'list:20 a matching delivery host must create its own registry row')
 }
 
 // Opt in with OMF_CUSTOMER_LIST_CHECKS=5000. Time the complete records HTTP

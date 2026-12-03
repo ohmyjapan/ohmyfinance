@@ -247,13 +247,16 @@ export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey)
   const byHost = new Map(sites.map(site => [site.host, site] as const))
   const byAuction = new Map(pages.map(page => [page.auctionId, page] as const))
   const names = new Set<string>()
+  const deliveryHosts = new Set<string>()
   records.forEach((record, i) => {
+    const host = websiteHost(record.values?.merchantUrl)
+    if (host) deliveryHosts.add(host)
     if (confirmed.has(String(record._id)) || fitted.has(String(record._id))) return
     const kinds = addresses[i].map(link => sellerBusinessKind(record, link, byHost.get(websiteHost(link)), byAuction.get(auctionId(link))))
     const name = normalizeMerchant(orderStoreName(record, kinds))
     if (name) names.add(name)
   })
-  const index = indexCustomerListRows(await matchingRows(ownerId, load, nameQueries([...names], [], confirmed.values())))
+  const index = indexCustomerListRows(await matchingRows(ownerId, load, nameQueries([...names], [...deliveryHosts], confirmed.values())))
   const numbers = new Set<string>()
   function collect(columns: ListColumn[], name: string) {
     const match = exactListMatch(index, columns, name)
@@ -261,6 +264,7 @@ export async function runCustomerListPass(ownerId: string, lookupKey: LookupKey)
     if (number) numbers.add(number)
   }
   for (const name of names) collect(['カード'], name)
+  for (const host of deliveryHosts) collect(['代引き'], host)
   for (const group of confirmed.values()) for (const statement of group) collect(statement.columns, statement.name)
   const now = new Date()
   if (numbers.size) await IntakeLookup.bulkWrite(Array.from(numbers, number => ({ updateOne: {
