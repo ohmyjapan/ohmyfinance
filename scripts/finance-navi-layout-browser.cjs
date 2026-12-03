@@ -51,8 +51,18 @@ function auditPage({amounts,column}){
  const dock=document.querySelector('[data-assistant-dock]'),panel=document.querySelector('#omf-assistant'),open=!!dock&&dock.classList.contains('navi-dock-open');
  const navi=dock?(open&&panel?panel.getBoundingClientRect():dock.getBoundingClientRect()):null;
  const styles=new Map(),cs=e=>{let s=styles.get(e);if(!s){s=getComputedStyle(e);styles.set(e,s)}return s};
- const hiddenMemo=new Map(),hidden=e=>{if(!e||e===de)return false;if(hiddenMemo.has(e))return hiddenMemo.get(e);const s=cs(e),v=(e.classList&&e.classList.contains('sr-only'))||s.display==='none'||s.visibility==='hidden'||(s.clip&&s.clip!=='auto')||hidden(e.parentElement);hiddenMemo.set(e,v);return v};
- const describe=e=>{const cls=typeof e.className==='string'?e.className.trim().split(/\s+/).filter(c=>!c.includes(':')).slice(0,4).join('.'):'',data=[...e.attributes].map(a=>a.name).filter(n=>n.startsWith('data-')&&!n.startsWith('data-v-')).slice(0,2).join(',');return e.tagName.toLowerCase()+(data?'['+data+']':'')+(cls?'.'+cls:'')};
+ const hiddenMemo=new Map();
+ const hidden=e=>{
+  if(!e||e===de)return false;
+  if(hiddenMemo.has(e))return hiddenMemo.get(e);
+  const s=cs(e),parent=e.parentElement;
+  const insideClosedDetails=parent?.matches('details:not([open])')&&e!==parent.querySelector(':scope > summary');
+  const invisible=e.classList.contains('sr-only')||s.display==='none'||s.visibility==='hidden'||
+   (s.clip&&s.clip!=='auto')||s.clipPath==='inset(50%)'||insideClosedDetails||hidden(parent);
+  hiddenMemo.set(e,invisible);
+  return invisible;
+ };
+ const describe=e=>{const cls=(e.getAttribute('class')||'').trim().split(/\s+/).filter(c=>!c.includes(':')).slice(0,4).join('.'),data=[...e.attributes].map(a=>a.name).filter(n=>n.startsWith('data-')&&!n.startsWith('data-v-')).slice(0,2).join(',');return e.tagName.toLowerCase()+(data?'['+data+']':'')+(cls?'.'+cls:'')};
  const clear=c=>!c||c==='transparent'||/rgba\([^)]*,\s*0\)$/.test(c);
  const drawsBox=e=>{const s=cs(e);if(s.backgroundImage!=='none'||!clear(s.backgroundColor))return true;return ['Top','Right','Bottom','Left'].some(k=>parseFloat(s['border'+k+'Width'])>0&&s['border'+k+'Style']!=='none'&&!clear(s['border'+k+'Color']))};
  const pad=a=>{const r=a.getBoundingClientRect();return{left:r.left+a.clientLeft,top:r.top+a.clientTop,right:r.left+a.clientLeft+a.clientWidth,bottom:r.top+a.clientTop+a.clientHeight}};
@@ -66,7 +76,8 @@ function auditPage({amounts,column}){
   const out={clippedBy:null,outsideBox:null,visible:{left:r.left,right:r.right,top:r.top,bottom:r.bottom}};let boxDone=false;
   for(let a=self?el:el.parentElement;a&&a!==de;a=a.parentElement){
    const s=cs(a),hx=/hidden|clip/.test(s.overflowX),hy=/hidden|clip/.test(s.overflowY),sx=/auto|scroll/.test(s.overflowX),sy=/auto|scroll/.test(s.overflowY);
-   if(hx||hy||sx||sy){const p=pad(a);
+   // A non-replaced inline ancestor has no overflow scrollport. Its clientWidth is zero even when its text is painted.
+   if(s.display!=='inline'&&(hx||hy||sx||sy)){const p=pad(a);
     // An inner table scroller already makes the offscreen part reachable. Its outer rounded card clips only the visible fragment.
     const v=out.visible;
     if(!out.clippedBy&&((hx&&(v.left<p.left-1||v.right>p.right+1))||(hy&&(v.top<p.top-3||v.bottom>p.bottom+3))))out.clippedBy=a;
@@ -83,7 +94,7 @@ function auditPage({amounts,column}){
  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode:n=>n.data.trim()&&n.parentElement&&!['SCRIPT','STYLE','OPTION','TEXTAREA','NOSCRIPT'].includes(n.parentElement.tagName)?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT});
  const range=document.createRange();
  for(let n=walker.nextNode();n;n=walker.nextNode()){
-  const el=n.parentElement;if(hidden(el))continue;range.selectNodeContents(n);const rects=[...range.getClientRects()].filter(r=>r.width>.5&&r.height>.5);if(!rects.length)continue;texts++;
+  const el=n.parentElement;if(hidden(el)||el.matches('details:not([open])'))continue;range.selectNodeContents(n);const rects=[...range.getClientRects()].filter(r=>r.width>.5&&r.height>.5);if(!rects.length)continue;texts++;
   const text=n.data.replace(/\s+/g,' ').trim();let ok=true;
   for(const r of rects){const x=analyze(el,r,true);
    if(x.clippedBy){ok=false;add('text-clipped',{element:describe(el),text:text.slice(0,48),by:describe(x.clippedBy),rect:round(r),clip:round(pad(x.clippedBy))})}
@@ -99,7 +110,7 @@ function auditPage({amounts,column}){
   if(hidden(e))continue;const b=e.getBoundingClientRect();if(b.width<1||b.height<1)continue;
   if(!/^(img|canvas|svg|input|select|button|textarea|video)$/i.test(e.tagName)&&!drawsBox(e))continue;
   const v=analyze(e,b,false).visible;if(v.right-v.left<=.5||v.bottom-v.top<=.5)continue;
-  if(column&&v.right>content.right+1)add('box-in-navi-column',{element:describe(e),rect:round(v),contentRight:Math.round(content.right)});
+  if(column&&v.right>content.right+1)add('box-in-navi-column',{element:describe(e),parent:describe(e.parentElement),rect:round(v),contentRight:Math.round(content.right)});
   if(v.right>vw+1||v.left<-1)add('box-offscreen',{element:describe(e),rect:round(v),viewport:vw});
  }
  for(const a of amounts){if(!amountState[a].found)add('amount-missing',{text:a});else if(!amountState[a].readable)add('amount-not-readable',{text:a})}
@@ -172,6 +183,25 @@ module.exports=async({root,origin,email,password,A,batchId,worker,pause,pass})=>
 
   // 1. Every page, every sampled width, Navi closed at each size and open, normal and short heights.
   await group('layout:matrix every page keeps its texts and full amounts inside their cards, the page width and the column left of Navi',async()=>{
+   const probe=await browser.newPage();
+   try{
+    await probe.setContent(`<main data-page-content>
+     <details><summary>summary label</summary><span>disclosure body</span></details>
+     <span style="overflow:hidden">inline label</span>
+     <span style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">visually hidden label</span>
+     <div style="width:6px;overflow:hidden;white-space:nowrap">clipped label</div>
+    </main>`);
+    const amounts=['summary label','disclosure body','inline label','visually hidden label'];
+    const closed=await probe.evaluate(auditPage,{amounts});
+    assert.equal(closed.amounts['summary label'].readable,1,'layout:summary stays visible');
+    assert.equal(closed.amounts['disclosure body'].found,0,'layout:closed disclosure body is hidden');
+    assert.equal(closed.amounts['inline label'].readable,1,'layout:inline text stays visible');
+    assert.equal(closed.amounts['visually hidden label'].found,0,'layout:fully clipped accessibility text is hidden');
+    assert.ok(closed.findings.some(f=>f.kind==='text-clipped'&&f.text==='clipped label'),'layout:real overflow still detected');
+    await probe.click('summary');
+    const opened=await probe.evaluate(auditPage,{amounts:['disclosure body']});
+    assert.equal(opened.amounts['disclosure body'].readable,1,'layout:open disclosure body is measured');
+   }finally{await probe.close()}
    for(const p of PAGES){
     await view(1440,NORMAL);await go(p);
     const states=[...['small','medium','large'].map(size=>({size,open:false,heights:size==='large'?[NORMAL,SHORT]:[NORMAL]})),{size:'large',open:true,heights:[NORMAL,SHORT]}];

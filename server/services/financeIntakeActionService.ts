@@ -3,14 +3,15 @@ import * as intake from './financeIntakeService'
 import { researchView, queueResearch, confirmIntakeResearch } from './financeIntakeResearchService'
 import { IntakeRecord, IntakeBatch, IntakeTemplate, IntakeResearch, initializeIntake } from '../models/FinanceIntake'
 import { fail } from './financeService'
+import { correctIntakeParty, correctionMarker } from './financeIntakeSellerService'
 
 const oid = { type: 'string', pattern: '^[a-f0-9]{24}$' }
 const schema = (properties: any, required: string[] = []) => ({ type: 'object', additionalProperties: false, properties, ...(required.length ? { required } : {}) })
 const recordArgs = { recordId: { ...oid, description: 'Owned intake record id; omit to use the record selected when this message was sent.' } }
 const sheetArgs = { documentId: { ...oid, description: 'Already uploaded owned document id; omit to use the selected upload.' }, sheet: { type: 'string', maxLength: 200 }, headerRow: { type: 'integer', minimum: 1 } }
-const recordActions = new Set(['get_intake_record', 'get_intake_research', 'patch_intake_record', 'set_intake_archived', 'start_intake_research', 'confirm_intake_research'])
+const recordActions = new Set(['get_intake_record', 'get_intake_research', 'patch_intake_record', 'set_intake_archived', 'start_intake_research', 'confirm_intake_research', 'correct_intake_party'])
 const documentActions = new Set(['read_intake_sheet', 'preview_intake_import', 'apply_intake_import'])
-const mutationNames = new Set(['create_intake_record', 'patch_intake_record', 'set_intake_archived', 'apply_intake_import', 'save_intake_template', 'start_intake_research', 'confirm_intake_research'])
+const mutationNames = new Set(['create_intake_record', 'patch_intake_record', 'set_intake_archived', 'apply_intake_import', 'save_intake_template', 'start_intake_research', 'confirm_intake_research', 'correct_intake_party'])
 export const isIntakeMutation = (name: string) => mutationNames.has(name)
 const revision = { type: 'integer', minimum: 1, description: 'Current record revision from a fresh get_intake_record; never guess.' }
 const researchRevision = { type: 'integer', minimum: 0, description: 'Current research revision from get_intake_research, or0 if none exists.' }
@@ -18,7 +19,15 @@ const researchRevision = { type: 'integer', minimum: 0, description: 'Current re
 // answers them with fileType); 'off' imports that sheet as an ordinary mapping instead. Both import inputs take it.
 const fileTypeArg = { type: 'string', enum: ['off'], description: "Only 'off': import a recognised file kind's sheet with this mapping as an ordinary file (its total rows become records)." }
 const importArgs = { ...sheetArgs, mapping: { type: 'object' }, defaults: { type: 'object' }, extras: { type: 'array', maxItems: 30, items: { type: 'object' } }, fileType: fileTypeArg }
-const requestedFields = (name: string, args: any) => name === 'set_intake_archived' ? ['archived'] : name === 'confirm_intake_research' ? ['supplierName', 'invoiceNumber'] : [...Object.keys(args.values || {}), ...Object.keys(args.extra || {}).map(k => 'extra:' + k)]
+function requestedFields(name: string, args: any) {
+  if (name === 'correct_intake_party') {
+    if (args.change === 'company' && args.number) return ['company', 'number']
+    return [args.change]
+  }
+  if (name === 'set_intake_archived') return ['archived']
+  if (name === 'confirm_intake_research') return ['supplierName', 'invoiceNumber']
+  return [...Object.keys(args.values || {}), ...Object.keys(args.extra || {}).map(k => 'extra:' + k)]
+}
 const pending = (name: string, args: any, nativeResourceIds: any = null) => ({ state: 'unresolved', recoveryOwner: 'user', receipt: { requestedFields: requestedFields(name, args), acceptedRevision: null, nativeResourceIds } })
 // No native evidence is not evidence that a database write never happened. Expired intake claims stay unresolved;
 // a new model attempt must not repeat the operation. Only attributable markers establish completion.
@@ -29,6 +38,10 @@ export async function intakeActionOutcome(ownerId: string, op: any): Promise<any
   const args = op.intakeArgs || op.args || {}, operation = { operationId: op.operationId, name: op.name }
   const matches = (m: any) => m?.operationId === operation.operationId && m?.name === operation.name
   const done = (nativeResourceIds: any, acceptedRevision: number | null = null, outcome?: string) => ({ state: 'done', ...(outcome ? { outcome } : {}), receipt: { requestedFields: requestedFields(op.name, args), acceptedRevision, nativeResourceIds } })
+  if (op.name === 'correct_intake_party') {
+    const marker = await correctionMarker(ownerId, args.lookupKey, operation)
+    return marker ? done({ recordId: marker.recordId, lookupId: marker.lookupId }, marker.revision) : null
+  }
   if (op.name === 'apply_intake_import') {
     const batch: any = await IntakeBatch.findOne({ ownerId, 'operation.operationId': op.operationId, 'operation.name': op.name }).lean()
     if (batch) return done({ batchId: String(batch._id), documentId: String(batch.documentId), counts: batch.counts })
@@ -77,15 +90,27 @@ const mutate = (name: string, effect: 'write' | 'queue', description: string, pr
   }
 })
 export const intakeActions: any[] = [
-  read('list_intake_records', 'Read owned purchase-intake records. Use a detail read for their saved history/evidence. Counts are limited to the native service population, not an exhaustive accounting total.', { archived: { type: 'boolean' }, search: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1 } },
+  mutate('correct_intake_party', 'write', 'On an explicit instruction in the current message, correct the website or a particular seller for this listed account. Read get_intake_record first. Copy lookupKey and revision from the intended block (for multiple sellers, match its address). This also affects later orders. A company has an optional T number. Use private or business for a seller, kind for a website, reread to look again, undo to take back the correction.',
+    { ...recordArgs, block: { type: 'string', enum: ['website', 'seller'] }, lookupKey: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+      revision: { type: 'integer', minimum: -1, description: 'Copy the block revision, including -1 when the row has not been created.' },
+      change: { type: 'string', enum: ['company', 'private', 'business', 'kind', 'reread', 'undo'] }, company: { type: 'string' },
+      number: { type: 'string', pattern: '^T[0-9]{13}$' }, kind: { type: 'string', enum: ['自社販売', '出店者が販売', '個人が出品', '出店者と個人'] } },
+    ['block', 'lookupKey', 'revision', 'change'], async (ownerId: string, args: any, operation: intake.IntakeOperation) =>
+      correctIntakeParty(ownerId, await intake.readRecord(ownerId, required(args.recordId, '受付')), args, operation)),
+  read('list_intake_records', 'Read owned purchase-intake records. Search their saved values and scheduled website and seller results. Use a detail read for saved history/evidence. Counts are limited to the native service population.', { archived: { type: 'boolean' }, search: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1 } },
     async (scope: any, args: any) => {
       const result = await intake.listRecords(scope.ownerId, { archived: args.archived === true })
       const query = String(args.search || '').normalize('NFKC').toLowerCase(), limit = Math.min(args.limit || 50, 100)
-      const records = result.records.filter((r: any) => !query || Object.values(r.values || {}).some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
-      return { records: records.slice(0, limit).map((r: any) => ({ id: r.id, revision: r.revision, values: r.values, archived: r.archived, identityReview: r.identityReview })), counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
+      const records = result.records.filter((r: any) => !query || [...Object.values(r.values || {}), r.website?.text || '',
+        ...(r.sellers || []).map((s: any) => s.text), ...(r.customerList ? [r.customerList.text] : [])]
+        .some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
+      return { records: records.slice(0, limit).map((r: any) => ({ id: r.id, revision: r.revision, values: r.values, archived: r.archived, identityReview: r.identityReview,
+        ...(r.website ? { website: r.website, sellers: r.sellers } : {}), ...(r.customerList ? { customerList: r.customerList } : {}) })),
+        counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
     }),
   read('get_intake_record', 'Read one owned intake record, its exact saved values, original-file provenance, revisions, history and attachments. A company/T number here is not a ledger entry or proof of tax charged.', recordArgs,
-    (scope: any, args: any) => intake.readRecord(scope.ownerId, required(args.recordId, '受付'))),
+    (scope: any, args: any) => intake.readRecord(scope.ownerId, required(args.recordId, '受付')).then(async record =>
+      ({ ...record, ...await intake.ownedRecordParties(scope.ownerId, record) }))),
   read('read_intake_sheet', 'Read JSON headers, first20 nonempty rows, total row count and guessed mapping from an existing uploaded intake document. No second upload is needed. File bytes are not a model tool.', sheetArgs,
     (scope: any, args: any) => intake.readSheet(scope.ownerId, required(args.documentId, '取込ファイル'), args.sheet, args.headerRow)),
   read('preview_intake_import', 'Preview mapping of an existing intake upload. Returns counts/proposed changes only; it does not import or save a template.', { ...sheetArgs, mapping: { type: 'object' }, defaults: { type: 'object' }, extras: { type: 'array', maxItems: 30, items: { type: 'object' } }, fileType: fileTypeArg },

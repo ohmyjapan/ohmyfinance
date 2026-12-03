@@ -131,6 +131,32 @@ agent without a recent call shows 「調査担当に接続できません」.
 
 ## Collections
 
+Scheduled website and seller research uses a separately designated worker account. Its own per-order research takes priority. Among scheduled jobs the worker takes first lookups before repeats, websites before sellers, and the newest order first within each group. A waiting job remains queued while the worker is offline. An expired lease can be claimed once more. Results use the job's context and captured public pages. The server discards unused private sources and rejects a result that cites one.
+
+The operator commands use `MONGO_URI`. Preview a change first or append `--apply` to write it. Removing a listed account retains its lookup rows and stops offering its jobs.
+
+```sh
+npx tsx scripts/manage-lookups.ts worker set <email-or-user-id>
+npx tsx scripts/manage-lookups.ts worker show
+npx tsx scripts/manage-lookups.ts accounts add <email-or-user-id>
+npx tsx scripts/manage-lookups.ts accounts remove <email-or-user-id>
+npx tsx scripts/manage-lookups.ts accounts show
+```
+
+The account list is stored in `financeintakelookupaccounts`. Website and seller jobs live in `financeintakelookups`, scoped by account. Captured pages live in `financeintakelookupevidence`, in two slots per lookup row.
+
+For listed accounts the server scans new and edited orders at startup and every minute. Set `OMF_INTAKE_SELLER_PASS_MS=0` to disable the pass. The initial scan takes 500 orders at a time, ordered by update time and record ID. Subsequent passes look back ten minutes for late writes. Each distinct HTTPS host gets one website lookup in its account. A worker outage is retried after the JST day changes. If another lookup delivered a report between two outages of the same lookup, automatic retries for that row end. A developer can retry failed lookups by reason.
+
+The list, the order's 購入サイトと販売者 section and Navi's intake reads show the website and seller results. The list searches those texts. For one order, `GET /api/finance-intake/records/:id/seller` returns its website block and one seller block per item link. A stored company or T number stays on the order and is labelled separately. These reads leave the order's revision and history intact. The company, number and website name come from captured pages. Another site's evidence is identified by its host.
+
+The scheduled lookup reads the tax office's public detail page for the number printed by the business. The account's lookup row keeps the registration name, registration and end dates, source address and the JST day the worker captured it. Each order compares its own 購入日 with those dates. Orders with an unknown purchase day or bought after capture show the status on the capture day. A differing registered name appears beside the result. The existing per-order card uses its own Web-API verification.
+
+The scheduled pass also reads pages captured before this reader shipped. When the worker omitted the matching page, it receives one follow-up job with just the public detail address. A missing page after that attempt or a page whose wording could not be read has its own status. The developer can retry either reason under サイトと販売者. Orders keep the company and number while waiting.
+
+The pass queues a seller lookup for each business item address, or once per Seller ID for an auction store, within the listed account. A new order updates that seller's item address and requeues a failed Seller ID. When a website lookup finishes, older orders on that site also receive their seller lines. An order sheet retains a line for every item link.
+
+Auction remittance lists supply their own STORE mark. For other auction links the server reads the auction's public page. It checks the auction ID and store flag in the page's item data. The pass allows three seconds between reads, handles the newest orders first and ends its page step on HTTP 403 or 429. Refusals, server errors and connection failures become eligible again on the next JST day. A missing page or an unrecognised store flag stays on the order with its reason. 開発者 → サイトと販売者 shows the counts per account and lets a developer reread pages for a chosen reason.
+
 `financeintakerecords` (unique ownerId+key; `extra` per record), `financeintakedocuments` (unique ownerId+hash), `financeintakebatches`
 (with `extras`; a file-kind import adds `fileType` and `checks`), `financeintaketemplates` (unique ownerId+name; with `extras`), `financeintakeresearch` (unique ownerId+recordId). All
 owner-scoped by `financeUser`; collector tokens never reach these routes; the worker routes are scoped to the agent's owner.

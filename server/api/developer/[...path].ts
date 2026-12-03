@@ -5,11 +5,12 @@
 //   GET  entries    the record: entries newest first with their request lines, changes first
 //   POST entries    { userId, organizationId, reason } starts an entry and answers its token and the target's profile
 // Inside an entry nothing here is reached: server/middleware/developerEntry.ts refuses /api/developer/** and answers GET me itself.
-import { defineEventHandler, setHeader, createError, readBody, getHeader } from 'h3'
+import { defineEventHandler, setHeader, createError, readBody, getHeader, getQuery } from 'h3'
 import { requireAuth } from '../../middleware/auth'
 import { isDeveloper, requireDeveloper } from '../../utils/developerAccess'
 import { requestClient } from '../../utils/request-client'
 import { listEnterableAccounts, listEntries, startEntry } from '../../services/developerEntryService'
+import { developerSites, recordSiteRequest, repairSiteLookups, rereadAuctionPages } from '../../services/financeIntakeSellerService'
 
 export default defineEventHandler(async event => {
   setHeader(event, 'Cache-Control', 'no-store')
@@ -17,6 +18,17 @@ export default defineEventHandler(async event => {
   if (parts.length === 1 && parts[0] === 'me' && method === 'GET') {
     const auth = requireAuth(event)
     return { developer: await isDeveloper(auth.userId) }
+  }
+  if (parts[0] === 'sites') {
+    const actor = requireAuth(event), query = getQuery(event)
+    const body = method === 'POST' ? await readBody(event).catch(() => null) : null
+    const ownerId = method === 'POST' ? body?.ownerId : query.ownerId
+    await recordSiteRequest(actor.userId, method, parts.join('/'), ownerId, body?.reason)
+    await requireDeveloper(event)
+    if (parts.length === 1 && method === 'GET') return developerSites(query)
+    if (parts.length === 2 && parts[1] === 'retry' && method === 'POST') return repairSiteLookups(ownerId, body?.reason)
+    if (parts.length === 3 && parts[1] === 'pages' && parts[2] === 'reread' && method === 'POST') return rereadAuctionPages(ownerId, body?.reason)
+    throw createError({ statusCode: 404, statusMessage: 'Developer endpoint not found' })
   }
   const { auth, user } = await requireDeveloper(event)
   if (parts.length === 1 && parts[0] === 'accounts' && method === 'GET') return listEnterableAccounts()

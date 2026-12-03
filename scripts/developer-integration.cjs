@@ -258,11 +258,13 @@ async function main() {
     dev.companyToken = await companyToken({ ...dev, plain: dev.token }, companies.dev)
     // Marked data, written by each owner through the ordinary routes: the customer's (CUSTMARK), the developer's own (DEVMARK) and
     // the other customer's (OTHERMARK). A page or answer inside an entry must hold the first and neither of the others.
+    // The calendar opens to the browser's current local month.
+    const paymentDay = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-15'
     const seed = async (who, token, mark) => {
       await ok('/api/transactions', { token, method: 'POST', body: { date: '2026-11-20', amount: AMOUNT[mark], type: '支出', productName: mark + ' transaction', description: mark + ' transaction', notes: mark + ' transaction' } }, 'seed transaction ' + who)
       await ok('/api/invoices', { token, method: 'POST', body: { from: { name: mark + ' issuer' }, to: { name: mark + ' client' }, items: [{ description: mark + ' invoice line', quantity: 1, unitPrice: 1000 }] } }, 'seed invoice ' + who)
       await ok('/api/budgets', { token, method: 'POST', body: { name: mark + ' budget', amount: 50000, currency: 'JPY' } }, 'seed budget ' + who)
-      await ok('/api/payments', { token, method: 'POST', body: { title: mark + ' payment', amount: 2200, currency: 'JPY', dueDate: '2026-11-28', type: 'expense', category: 'Synthetic' } }, 'seed payment ' + who)
+      await ok('/api/payments', { token, method: 'POST', body: { title: mark + ' payment', amount: 2200, currency: 'JPY', dueDate: paymentDay, type: 'expense', category: 'Synthetic' } }, 'seed payment ' + who)
       await ok('/api/finance-intake/records', { token, method: 'POST', body: { values: { description: mark + ' intake order', merchant: mark + ' shop' } } }, 'seed intake ' + who)
       // A Navi turn needs a paired worker that is seen (OMF answers 409 otherwise); the worker never answers, so the question stays.
       const card = (await ok('/api/finance/accounts', { token, method: 'POST', body: { name: 'Synthetic ' + who + ' Amex', provider: 'amex', primaryCard: '12345', cardIdentifiers: ['12345'], otpRecipient: who + '@example.invalid', otpMailbox: who + '@example.invalid' } }, 'card account ' + who)).account

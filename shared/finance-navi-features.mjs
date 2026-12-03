@@ -81,7 +81,7 @@ const ownerRealmTools=Object.freeze({
  'mapping-drafts':['get_draft','save_draft_fields','apply_referenced_proposal','approve_draft','get_research','start_purchase_research'],
  learning:['set_memory_status'],
  connections:['get_card_sync_status','queue_card_sync','set_card_auto_sync'],
- intake:['list_intake_records','get_intake_record','create_intake_record','patch_intake_record','set_intake_archived','read_intake_sheet','preview_intake_import','apply_intake_import','list_intake_batches','list_intake_templates','save_intake_template','get_intake_research','start_intake_research','confirm_intake_research'],
+ intake:['list_intake_records','get_intake_record','create_intake_record','patch_intake_record','set_intake_archived','read_intake_sheet','preview_intake_import','apply_intake_import','list_intake_batches','list_intake_templates','save_intake_template','get_intake_research','start_intake_research','confirm_intake_research','correct_intake_party'],
  'intake-payments':['list_card_payment_matches','get_card_payment_match','get_record_payment_matches','confirm_card_allocation','release_card_allocation','reconfirm_card_allocation'],
  'purchase-workflow':['get_workflow_status','review_workflow_step'],
  // Saved research evaluations (plan omf-navi-evaluation-reads-20261025): reads only; case editing and running stay on the page.
