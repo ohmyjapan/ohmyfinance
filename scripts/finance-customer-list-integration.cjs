@@ -80,14 +80,14 @@ async function withApp(uri, work) {
       await pause(100)
     }
     assert.ok(healthy, 'isolated built app is ready')
-    const token = ownerId => jwt.sign({ userId: ownerId, email: ownerId + '@example.invalid', sv: 0 }, secret)
+    const token = ownerId => jwt.sign({ userId: ownerId, email: ownerId + '@example.invalid', sv: 0 }, secret, { expiresIn: '1h' })
     const api = async (auth, route, body) => {
       const r = await fetch(origin + '/api/' + route, { method: body === undefined ? 'GET' : 'POST',
         headers: { authorization: 'Bearer ' + auth, 'content-type': 'application/json' }, body: JSON.stringify(body) })
       assert.equal(r.status, 200, route + ' HTTP ' + r.status)
       return r.json()
     }
-    return await work({ api, token, origin })
+    return await work({ api, token, origin, dir })
   } finally {
     if (server) { server.kill(); await closed }
     await fs.rm(dir, { recursive: true, force: true })
@@ -166,6 +166,51 @@ async function checkOrderShapes(ownerId, uri, app) {
   for (const company of ['Invented company 11', 'Invented delivery company']) assert.ok(detail.customerList.text.includes(company))
   assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1, 'one row query for stores and hosts')
   assert.equal(detail.sellers[0].company, undefined)
+}
+
+async function checkSearch(ownerId, uri, app) {
+  const recordId = await storeOrder(ownerId)
+  await storeOrder(ownerId, String(oid()), 17)
+  await loadEntries(ownerId, [11])
+  const company = 'Invented company 11'
+  const read = await naviReads(app, ownerId, recordId, company)
+  const part = read.one.customerList
+  assert.ok(part.text.includes(company))
+  assert.deepEqual(read.context.customerList, part)
+  const browser = await require('puppeteer-core').launch({ executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
+    headless: true, pipe: true, userDataDir: path.join(app.dir, 'browser'), args: ['--disable-extensions', '--no-first-run'] })
+  const failures = []
+  try {
+    const page = await browser.newPage()
+    await page.setRequestInterception(true)
+    page.on('request', req => {
+      const url = new URL(req.url())
+      if (url.origin === app.origin || ['blob:', 'data:'].includes(url.protocol)) req.continue()
+      else req.abort()
+    })
+    await page.goto(app.origin + '/login', { waitUntil: 'networkidle2' })
+    await page.evaluate(session => localStorage.setItem('ohmyfinance_session', JSON.stringify(session)), {
+      sessionId: randomUUID(), tokens: { accessToken: app.token(ownerId) }, user: { _id: ownerId, email: ownerId + '@example.invalid' }, organizations: []
+    })
+    for (const width of [390, 1365]) {
+      await page.setViewport({ width, height: 900 })
+      await page.goto(app.origin + '/intake', { waitUntil: 'networkidle2' })
+      const row = '[data-record="' + recordId + '"]'
+      await page.waitForSelector(row, { visible: true })
+      if (!(await page.$eval(row + ' [data-order-parties]', el => el.innerText)).includes(part.shortText)) failures.push('list line at ' + width)
+      await page.type('input[type=search]', company)
+      const found = await page.$$eval('[data-record]', els => els.map(el => el.dataset.record))
+      if (found.length !== 1 || found[0] !== recordId) failures.push('list search at ' + width)
+      await page.goto(app.origin + '/intake/' + recordId, { waitUntil: 'networkidle2' })
+      await page.waitForSelector('[data-order-parties]', { visible: true })
+      const visible = await page.$$eval('[data-order-parties] p', (nodes, text) =>
+        nodes.some(el => el.innerText === text && el.offsetWidth > 0 && el.getBoundingClientRect().right <= innerWidth + 1), part.text)
+      if (!visible) failures.push('detail paragraph at ' + width)
+    }
+  } finally { await browser.close() }
+  if (read.list.records.length !== 1 || read.list.records[0].id !== recordId) failures.push('Navi company search')
+  else assert.deepEqual(read.list.records[0].customerList, part)
+  assert.deepEqual(failures, [], 'list:24 missing list display or search')
 }
 async function checkHeaders(ownerId) {
   const marker = 'EXTRA-COLUMN-INVENTED-DATA'
@@ -339,7 +384,7 @@ async function main() {
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
     const checks = [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
-      [22, checkAnchors], [23, checkOrderShapes]].filter(([id]) => !selected || selected.includes(String(id)))
+      [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch]].filter(([id]) => !selected || selected.includes(String(id)))
     async function run(app) {
       for (const [id, check] of checks) {
         const ownerId = fixedId(id)
@@ -353,7 +398,7 @@ async function main() {
         }
       }
     }
-    if (checks.some(([id]) => [4, 18, 19, 23].includes(id))) await withApp(uri, run)
+    if (checks.some(([id]) => [4, 18, 19, 23, 24].includes(id))) await withApp(uri, run)
     else await run()
   } finally {
     await mongoose.disconnect()
