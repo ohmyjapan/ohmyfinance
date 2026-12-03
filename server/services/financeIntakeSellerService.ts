@@ -8,7 +8,7 @@ import { intakeLookupKey, ordinaryLookupState, queueIntakeLookup } from './finan
 import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 import { sellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
-import { addOrderCustomerLists } from './financeCustomerListService'
+import { addOrderCustomerLists, runCustomerListPass } from './financeCustomerListService'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
@@ -244,6 +244,10 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
     catch (error: any) { console.error('[Finance] intake tax pages failed', error?.name || 'Error') }
     try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
+    for (const account of accounts) {
+      try { await runCustomerListPass(String(account.ownerId), intakeLookupKey) }
+      catch (error: any) { console.error('[Finance] intake customer list pass failed', error?.name || 'Error') }
+    }
   }
   lastPassAt = started
 }
@@ -304,7 +308,7 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     })
     return { website, sellers }
   })
-  return addOrderCustomerLists(ownerId, records, blocks, (record, link, party) => {
+  return addOrderCustomerLists(ownerId, records, blocks, intakeLookupKey, (record, link, party) => {
     const site = websites.get(websiteHost(link))
     return { site, mainSite: websites.get(websiteHost(record.values?.merchantUrl)), seller: sellersByKey.get(party.lookupKey || ''),
       own: sellerTarget(record, link, site).kind === 'own',

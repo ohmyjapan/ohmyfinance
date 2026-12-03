@@ -234,6 +234,8 @@ async function checkNumberJob(ownerId, uri) {
   await storeOrder(ownerId)
   await storeOrder(ownerId, String(oid()), 12)
   await storeOrder(ownerId, String(oid()), '13 extra')
+  const imported = new Date(Date.now() - 60000)
+  await collection('financeintakerecords').updateMany(scope, { $set: { createdAt: imported, updatedAt: imported } })
   await service(20).loadCustomerList({ ownerId, bytes: workbook([headers, ...cells]), filename: 'invented.xlsx', source: 'command', apply: true })
   await collection('users').updateOne({ _id: scope.ownerId }, { $set: { twoFactorEnabled: true } })
   await collection('platformdevelopers').insertOne({ userId: scope.ownerId, addedAt: new Date() })

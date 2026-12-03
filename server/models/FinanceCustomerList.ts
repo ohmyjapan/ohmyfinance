@@ -7,7 +7,7 @@ const load = new Schema({
   source: { type: String, enum: ['command', 'route'], required: true },
   filename: { type: String, required: true }, size: { type: Number, required: true },
   hash: { type: String, required: true }, counts: { type: counts, required: true },
-  finishedAt: Date
+  finishedAt: Date, numberScan: String
 }, { timestamps: true })
 load.index({ ownerId: 1, finishedAt: -1, _id: -1 })
 

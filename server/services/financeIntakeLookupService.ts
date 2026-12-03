@@ -21,7 +21,7 @@ type LookupInput = {
 const expired = () => createError({ statusCode: 409, statusMessage: 'Lookup lease expired' })
 const release = { lease: '', leaseUntil: '', agentId: '' }
 
-export function intakeLookupKey(ownerId: string, type: LookupType, host: string, identity = '') {
+export function intakeLookupKey(ownerId: string, type: LookupType | 'number', host: string, identity = '') {
   return digest(JSON.stringify([String(ownerId), type, host, identity]))
 }
 

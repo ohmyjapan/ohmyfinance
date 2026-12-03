@@ -13,7 +13,7 @@ const membership = new Schema({
 const lookup = new Schema({
   key: { type: String, required: true, unique: true },
   ownerId: { type: oid, required: true },
-  type: { type: String, enum: ['website', 'seller'], required: true },
+  type: { type: String, enum: ['website', 'seller', 'number'], required: true },
   host: { type: String, required: true },
   identity: String,
   newestOrderAt: { type: Date, required: true },
