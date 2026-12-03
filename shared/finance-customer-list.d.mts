@@ -1,5 +1,5 @@
 import type { WorkSheet } from 'xlsx'
-import type { SellerBusinessKind } from './finance-intake-sellers.mjs'
+import type { DisplayRow, OrderPartyBlock, SellerBusinessKind } from './finance-intake-sellers.mjs'
 
 export class CustomerListError extends Error {
   statusCode: number
@@ -46,3 +46,8 @@ export function orderStoreName(order: { values?: { merchant?: string } }, kinds:
 export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine
 export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string):
   { day: string, lines: CustomerListLine[], text: string, shortText: string }
+export type StandingContext = { business: SellerBusinessKind, own: boolean, site?: DisplayRow, seller?: DisplayRow, mainSite?: DisplayRow }
+export function listPageNumber(line: CustomerListLine): string
+export function applyListStanding<T extends { website: OrderPartyBlock, sellers: OrderPartyBlock[] }>(parties: T,
+  list: ReturnType<typeof orderCustomerList>, context: StandingContext, purchaseDate?: string,
+  pages?: Map<string, DisplayRow['taxPage']>): T & { customerList: ReturnType<typeof orderCustomerList> }

@@ -1,6 +1,7 @@
 import { utils } from 'xlsx'
 import { normalizeMerchant } from './finance-draft.mjs'
 import { tNumberPattern } from './finance-company-public-research.mjs'
+import { block, taxLine } from './finance-intake-sellers.mjs'
 
 const nameColumns = ['カード', '楽天銀行', 'PAYPAY銀行', '代引き']
 const headers = ['会社名', 'T番号', 'T番号7', ...nameColumns]
@@ -116,6 +117,52 @@ export function orderCustomerList(index, storeName, host, day) {
     const delivery = exactListMatch(index, ['代引き'], host)
     if (delivery.state !== 'absent') lines.push(customerListLine(delivery, 'delivery', host, day))
   }
+  return listAnswer(day, lines)
+}
+
+function listAnswer(day, lines) {
   return { day, lines, text: lines.map(line => line.text).join(' ／ ') || 'お客様の表: このお支払い方法の明細はOMFにありません',
     shortText: lines.map(line => line.shortText).filter(Boolean).join(' ／ ') }
+}
+
+export function listPageNumber(line) {
+  return line.company && ['store', 'confirmed'].includes(line.source) && !line.prefix &&
+    line.number && !invalidCheckDigit(line.number) ? line.number : ''
+}
+
+function standingBlock(original, row, line, registryLine) {
+  if (row?.correction || row?.shown?.state === 'private' || original.company) return original
+  return block({ ...original, company: line.company, number: line.number || '', registryLine,
+    notes: [...(original.notes || []), 'お客様の表より'] })
+}
+
+export function applyListStanding(original, customerList, context, purchaseDate, pages = new Map()) {
+  let { website, sellers } = original
+  const oneSeller = sellers.length === 1 && !sellers[0].saved
+  const lines = customerList.lines.map(line => {
+    if (!line.company) return line
+    const delivery = line.source === 'delivery'
+    const target = delivery ? website : sellers.length === 1 ? sellers[0] : null
+    const exact = !line.prefix && ['store', 'confirmed', 'delivery'].includes(line.source)
+    const notes = []
+    if (target?.company && target.number && line.number) {
+      notes.push(target.number === line.number ? '調査結果と同じ登録番号です' : '調査結果と登録番号が異なります')
+    }
+    const site = context.site?.correction?.company ? context.site.correction : context.site?.shown
+    const operator = !delivery && !context.own && site?.company &&
+      ((line.number && line.number === site.number) || normalizeMerchant(line.company) === normalizeMerchant(site.company))
+    if (operator) notes.push('サイト運営会社と同じです')
+    const number = listPageNumber(line)
+    const registry = line.status === '無' ? 'お客様の表では適格請求書発行事業者の登録なし' :
+      line.number ? taxLine(pages.get(line.number), purchaseDate) : 'お客様の表に登録番号の記載なし'
+    if (number) notes.push(taxLine(pages.get(number), purchaseDate))
+    if (oneSeller && exact && (!line.number || !invalidCheckDigit(line.number))) {
+      if (delivery) website = standingBlock(website, context.mainSite, line, registry)
+      else if (context.business === 'business' && !operator && !context.seller?.correction) {
+        sellers = [standingBlock(target, context.own ? context.site : context.seller, line, registry)]
+      }
+    }
+    return notes.length ? { ...line, text: [line.text, ...notes].join(' · ') } : line
+  })
+  return { ...original, website, sellers, customerList: listAnswer(customerList.day, lines) }
 }

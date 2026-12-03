@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
-import { CustomerListError, indexCustomerListRows, orderCustomerList, orderStoreName, readCustomerListSheet, type ListMatchRow } from '../../shared/finance-customer-list.mjs'
+import { CustomerListError, applyListStanding, indexCustomerListRows, orderCustomerList, orderStoreName, readCustomerListSheet, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
 import { normalizeMerchant } from '../../shared/finance-draft.mjs'
-import { orderAddresses, websiteHost, type SellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
+import { orderAddresses, websiteHost, type OrderPartyBlock } from '../../shared/finance-intake-sellers.mjs'
 import { CustomerListLoad as Loads, CustomerListRow as Rows } from '../models/FinanceCustomerList'
 import { IntakeLookupAccount } from '../models/FinanceIntakeLookup'
 
@@ -22,14 +22,16 @@ export function currentCustomerList(ownerId: string) {
   return Loads.findOne({ ownerId, finishedAt: { $type: 'date' } }).sort({ finishedAt: -1, _id: -1 }).lean().exec()
 }
 
-export async function addOrderCustomerLists<T>(ownerId: string, records: any[], blocks: T[],
-  businessKind: (record: any, address: string) => SellerBusinessKind) {
+export async function addOrderCustomerLists<T extends { website: OrderPartyBlock, sellers: OrderPartyBlock[] }>(
+  ownerId: string, records: any[], blocks: T[],
+  partyContext: (record: any, address: string, seller: OrderPartyBlock & { lookupKey?: string }) => StandingContext) {
   let load = await currentCustomerList(ownerId)
   if (!load || !records.length) return blocks
-  const orders = records.map(record => ({
-    store: orderStoreName(record, orderAddresses(record).map(address => businessKind(record, address))),
-    host: websiteHost(record.values?.merchantUrl)
-  }))
+  const orders = records.map((record, i) => {
+    const contexts = orderAddresses(record).map((address, j) => partyContext(record, address, blocks[i].sellers[j]))
+    return { store: orderStoreName(record, contexts.map(c => c.business)),
+      host: websiteHost(record.values?.merchantUrl), context: contexts[0] }
+  })
   const stores = [...new Set(orders.map(o => normalizeMerchant(o.store)).filter(Boolean))]
   const hosts = [...new Set(orders.map(o => o.host).filter(Boolean))]
   const names = []
@@ -45,7 +47,8 @@ export async function addOrderCustomerLists<T>(ownerId: string, records: any[], 
     if (!load._id.equals(newest?._id)) { load = newest; continue }
     const index = indexCustomerListRows(rows)
     const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
-    return blocks.map((block, i) => ({ ...block, customerList: orderCustomerList(index, orders[i].store, orders[i].host, day) }))
+    return blocks.map((block, i) => applyListStanding(block, orderCustomerList(index, orders[i].store, orders[i].host, day),
+      orders[i].context, records[i].values?.purchaseDate))
   }
   return blocks
 }

@@ -304,8 +304,12 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     })
     return { website, sellers }
   })
-  return addOrderCustomerLists(ownerId, records, blocks, (record, link) =>
-    sellerBusinessKind(record, link, websites.get(websiteHost(link)), byPage.get(auctionPageKey(ownerId, auctionId(link)))))
+  return addOrderCustomerLists(ownerId, records, blocks, (record, link, party) => {
+    const site = websites.get(websiteHost(link))
+    return { site, mainSite: websites.get(websiteHost(record.values?.merchantUrl)), seller: sellersByKey.get(party.lookupKey || ''),
+      own: sellerTarget(record, link, site).kind === 'own',
+      business: sellerBusinessKind(record, link, site, byPage.get(auctionPageKey(ownerId, auctionId(link)))) }
+  })
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{24}$/i.test(value)

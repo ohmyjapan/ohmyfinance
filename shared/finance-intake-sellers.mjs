@@ -228,7 +228,7 @@ export function capturedTaxPage(number, sources) {
   return null
 }
 
-function taxLine(page, purchaseDate) {
+export function taxLine(page, purchaseDate) {
   if (!page) return '国税庁公表サイトを確認中'
   if (page.state === 'unread') return '国税庁公表サイトを読めませんでした'
   if (page.state === 'unrecognised') return '国税庁公表サイトのページを読み取れませんでした'
@@ -279,7 +279,7 @@ function presented(row, role, purchaseDate) {
   return { status: role === 'website' ? '運営会社を調査中' : '調査中' }
 }
 
-function block(fields) {
+export function block(fields) {
   const { host, merchant, shopName, company, number, status, registryLine, registrySource, notes = [], sources = [], saved } = fields
   const shortText = (saved ? [saved.company, saved.number] : [host && (shopName || host), company, number, status]).filter(Boolean).join(' · ')
   const text = [saved?.text, merchant, host, shopName, company, number, status, registryLine, ...notes, ...sources, registrySource].filter(Boolean).join(' · ')

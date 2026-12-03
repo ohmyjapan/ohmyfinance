@@ -49,6 +49,8 @@ export const websiteKinds: readonly WebsiteKind[]
 export function websiteHost(address: unknown): string
 export function readTaxPage(text: string): TaxReading
 export function taxPageAddress(number: string): string
+export function taxLine(page?: TaxPage | null, purchaseDate?: string): string
+export function block<T extends Partial<OrderPartyBlock>>(fields: T): T & OrderPartyBlock
 export function capturedTaxPage(number: string, sources: (Source & { capturedAt: string })[]): TaxPage | null
 export function auctionId(address: string): string
 export function auctionSellerIdentity(sellerId: string): string
