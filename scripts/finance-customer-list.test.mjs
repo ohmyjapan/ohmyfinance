@@ -208,3 +208,63 @@ test('list:16 the marketplace company stays on the list line for a separate sell
   assert.deepEqual(delivered.answer.sellers, delivered.before.sellers, 'list:16 the delivery host identifies the operator too')
   assert.ok(delivered.answer.customerList.lines[0].text.includes('サイト運営会社と同じです'))
 })
+
+const fitLabel = 'Invented paired label', fitCard = 'invented-card'
+const baseOrder = { id: 'p', values: { amount: '124', purchaseDate: '2032-02-28', orderId: 'invented-auction' },
+  extra: { 決済方法: fitLabel, ファイルの種類: 'オークション送金リスト' } }
+const expense = { key: 'invented-expense', line: 2, kind: 'expense', purchaseDate: '2032-02-29', amount: 124, description: 'Sample 12' }
+const importWith = (...rows) => ({ accountId: fitCard, period: { start: '2032-02-01', end: '2032-04-01' }, rows })
+function fitCases(orders = [baseOrder], batches = [importWith(expense)], pairs = new Map([[fitLabel, fitCard]]), paid = [], claimed = []) {
+  assert.equal(typeof list.chooseOrderFits, 'function', 'list:10 no rule for finding one eligible line for one order')
+  return list.chooseOrderFits(orders, pairs, batches, new Set(paid), new Set(claimed))
+}
+
+test('list:10 one free expense matches one live order on its day or the next', () => {
+  const key = 'card:' + fitCard + ':' + expense.key
+  const answer = fitCases().get('p')
+  assert.deepEqual([answer.state, answer.paymentKey, answer.name, answer.date, answer.amount], ['one', key, 'Sample 12', '2032-02-29', 124])
+  for (const purchaseDate of ['2032-02-27', '2032-03-01']) {
+    assert.equal(fitCases(undefined, [importWith({ ...expense, purchaseDate })]).get('p').state, 'none')
+  }
+  assert.equal(fitCases(undefined, [importWith(expense), importWith(expense)]).get('p').state, 'one')
+  const extra = { ...expense, key: 'second', line: 3, purchaseDate: '2032-02-28' }
+  assert.equal(fitCases(undefined, [importWith(expense, extra)]).get('p').state, 'several')
+  const competing = { ...baseOrder, id: 'second', values: { ...baseOrder.values, purchaseDate: expense.purchaseDate } }
+  for (const fit of fitCases([baseOrder, competing]).values()) assert.equal(fit.state, 'several')
+  assert.equal(fitCases([baseOrder, { ...competing, archived: true }]).get('p').state, 'one')
+  assert.equal(fitCases([{ ...baseOrder, archived: true }]).size, 0)
+  assert.equal(fitCases(undefined, undefined, undefined, ['p']).size, 0)
+  assert.equal(fitCases(undefined, undefined, undefined, [], [key]).get('p').state, 'none')
+  assert.equal(fitCases(undefined, [importWith({ ...expense, kind: 'repayment' })]).get('p').state, 'none')
+  assert.equal(fitCases(undefined, [{ ...importWith(expense), sourceStatus: 'pending' }]).get('p').state, 'waiting')
+})
+
+test('list:11 only the named, paired card supplies a fit', () => {
+  assert.equal(fitCases(undefined, undefined, new Map()).size, 0)
+  assert.equal(fitCases(undefined, [{ ...importWith(expense), accountId: 'other' }]).get('p').state, 'waiting')
+})
+
+test('list:13 a paid-under auction inherits only its own file kind’s paying auction', () => {
+  const child = { id: 'child', values: { amount: '', purchaseDate: baseOrder.values.purchaseDate },
+    extra: { ファイルの種類: baseOrder.extra.ファイルの種類, まとめ払い先: baseOrder.values.orderId } }
+  const other = { ...baseOrder, id: 'other', extra: { ファイルの種類: 'Invented other file kind' } }
+  const fits = fitCases([child, other, baseOrder])
+  assert.equal(fits.get('child').paymentKey, fits.get('p').paymentKey)
+  assert.equal(fits.get('child').paidUnder, true)
+  assert.equal(fitCases([child, other]).has('child'), false)
+})
+
+test('list:7 a statement can match its longest list name followed by a space', () => {
+  const short = entry({ name: 'Sample', foldedName: 'sample', company: 'Invented short name' })
+  const read = (name, rows = [entry(), short]) => list.orderCustomerList(list.indexCustomerListRows(rows), '', '', loadDay, [{ name, columns }]).lines[0]
+  const prefix = read('Sample 12   next')
+  assert.equal(prefix.company, 'Invented Studio', 'list:7 longest spaced prefix')
+  assert.equal(prefix.prefix, true)
+  assert.ok(prefix.text.includes('明細名の先頭が表の明細名と一致（未確認）'))
+  assert.ok(prefix.text.includes('Sample 12   next'), 'display the full payment snapshot')
+  assert.equal(list.listPageNumber(prefix), '')
+  assert.equal(read('Sample 12only', [entry()]).company, undefined, 'list:7 prefix without a space')
+  assert.ok(read('Sample 12only', [entry()]).text.includes('お客様の表にこの明細名はありません'))
+  assert.equal(read('Sample 12').prefix, undefined)
+  assert.equal(list.orderCustomerList(list.indexCustomerListRows([entry()]), 'Sample 12 next', '', loadDay).lines[0].company, undefined)
+})
