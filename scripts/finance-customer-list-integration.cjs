@@ -769,9 +769,22 @@ async function checkStoredFits(ownerId, uri, app) {
   const beforeFit = (await s.read()).sellers
   assert.match(beforeFit[0].status, /制限時間/)
   await s.pair()
-  await s.batch([s.line])
-  await s.batch([s.line])
+  const { buildSourceReferences } = await import('../shared/finance-import-overlap.mjs')
+  const forecastRow = { ...s.line, cardIdentifier: '4567', provider: 'aplus', pendingPaymentMonth: '2030-03' }
+  const forecast = { ...s.scope, accountId: s.card, _id: oid(), hash: 'a'.repeat(64), sourceStatus: 'pending',
+    provider: 'aplus', rows: [forecastRow] }
+  const billedRow = { ...forecastRow, key: 'invented-billed', pendingPaymentMonth: '', statementMonth: '2030-03' }
+  const statement = { ...s.scope, accountId: s.card, _id: oid(), hash: 'b'.repeat(64), provider: 'aplus', rows: [billedRow] }
+  const sourceReferences = buildSourceReferences(statement, [forecast])
+  assert.equal(sourceReferences.groups[0]?.match, 'pending_purchase')
+  await s.batch(forecast.rows, forecast)
+  await s.batch(statement.rows, { ...statement, sourceReferences })
+  await s.step()
   const paymentKey = 'card:' + s.card + ':' + s.line.key
+  assert.ok(await collection('financecustomerlistfits').findOne({ ...s.scope, orderId: oid(s.id), state: 'one', paymentKey }),
+    'list:10 the pass must find the billed statement under the forecast key')
+  await s.batch([s.line])
+  await s.batch([s.line])
   const allocation = { status: 'released', target: { kind: 'intake', recordId: s.id } }
   await s.payments.insertOne({ ...s.scope, paymentKey, kind: 'card', source: { accountId: String(s.card) }, description: s.name,
     updatedAt: new Date(), allocations: [allocation] })

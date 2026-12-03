@@ -55,9 +55,8 @@ export async function showCustomerListPairs(ownerId: string) {
 }
 
 function cardImports(ownerId: string, cardIds: string[]) {
-  // activeImportRows verifies sourceReferences against the stored import rows.
-  return FinanceImport.find({ ownerId, accountId: { $in: cardIds }, sourceStatus: { $ne: 'pending' } })
-    .sort({ createdAt: -1, _id: -1 }).select('accountId hash period sourceStatus sourceReferences rows').lean<ListCardImport[]>()
+  return FinanceImport.find({ ownerId, accountId: { $in: cardIds } })
+    .sort({ createdAt: -1, _id: -1 }).select('accountId provider hash period sourceStatus sourceReferences rows').lean<ListCardImport[]>()
 }
 
 export async function setCustomerListPair(ownerId: string, label: string, cardAccountId: string, apply: boolean) {
@@ -200,7 +199,7 @@ function pairedImportChanges(ownerId: Types.ObjectId) {
   return Pairs.aggregate<{ label: string, cardAccountId: Types.ObjectId, latest: unknown[] }>([
     { $match: { ownerId } }, { $sort: { label: 1 } },
     { $lookup: { from: FinanceImport.collection.name, localField: 'cardAccountId', foreignField: 'accountId', as: 'latest',
-      pipeline: [{ $match: { ownerId, sourceStatus: { $ne: 'pending' } } }, { $sort: { updatedAt: -1, _id: -1 } },
+      pipeline: [{ $match: { ownerId } }, { $sort: { updatedAt: -1, _id: -1 } },
         { $limit: 1 }, { $project: { updatedAt: 1 } }] } },
     { $project: { _id: 0, label: 1, cardAccountId: 1, latest: 1 } }
   ])

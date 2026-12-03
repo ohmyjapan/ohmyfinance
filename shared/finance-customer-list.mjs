@@ -2,7 +2,7 @@ import { utils } from 'xlsx'
 import { normalizeMerchant } from './finance-draft.mjs'
 import { tNumberPattern } from './finance-company-public-research.mjs'
 import { block, taxLine, websiteHost } from './finance-intake-sellers.mjs'
-import { activeImportRows } from './finance-import-overlap.mjs'
+import { activeImportRows, sourceReferenceGroups } from './finance-import-overlap.mjs'
 import { isPending } from './finance-pending.mjs'
 import { money, purchaseDay } from './finance-payment-match.mjs'
 
@@ -96,13 +96,28 @@ export function orderStoreName(order, kinds) {
 // Batches arrive newest first, as in payment matching. An overlapping import
 // keeps the same card payment key. Only its active expense lines are candidates.
 export function cardExpenseLines(batches) {
+  const forecasts = new Map()
+  for (const batch of batches.filter(isPending)) {
+    forecasts.set(String(batch._id), { card: String(batch.accountId), hash: batch.hash,
+      keys: new Map(activeImportRows(batch).map(row => [row.line, row.key])) })
+  }
   const lines = new Map()
   for (const batch of batches) {
     if (isPending(batch)) continue
     const cardAccountId = String(batch.accountId)
-    for (const row of activeImportRows(batch)) {
-      if (!row.key || row.kind !== 'expense' || !purchaseDay(row.purchaseDate)) continue
-      const paymentKey = 'card:' + cardAccountId + ':' + row.key
+    // Bound statement rows are inactive unless they bill a specific forecast row.
+    const boundKeys = new Map()
+    for (const group of sourceReferenceGroups(batch)) {
+      const target = group.targets[0], forecast = forecasts.get(target.importId)
+      const billed = group.state === 'existing_import' && forecast?.card === cardAccountId && forecast.hash === target.sourceHash
+      for (const [i, line] of group.lines.entries()) {
+        boundKeys.set(line, billed ? forecast.keys.get(target.lines[i]) : undefined)
+      }
+    }
+    for (const row of batch.rows) {
+      const key = boundKeys.has(row.line) ? boundKeys.get(row.line) : row.key
+      if (!key || row.kind !== 'expense' || !purchaseDay(row.purchaseDate)) continue
+      const paymentKey = 'card:' + cardAccountId + ':' + key
       if (!lines.has(paymentKey)) lines.set(paymentKey, { paymentKey, cardAccountId,
         kind: 'card', name: row.description, date: row.purchaseDate, amount: row.amount })
     }

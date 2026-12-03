@@ -239,6 +239,24 @@ test('list:10 one free expense matches one live order on its day or the next', (
   assert.equal(fitCases(undefined, [{ ...importWith(expense), sourceStatus: 'pending' }]).get('p').state, 'waiting')
 })
 
+test('list:10 a billed forecast fits by statement values under the original payment key', () => {
+  const forecastRow = { ...expense, key: 'forecast-key', line: 5, purchaseDate: '2032-02-01', amount: 84, description: 'Invented forecast' }
+  const forecast = { ...importWith(forecastRow, { ...expense, key: 'still-unbilled', line: 6 }),
+    _id: 'a'.repeat(24), hash: 'b'.repeat(64), sourceStatus: 'pending' }
+  const statement = { ...importWith(expense), _id: 'c'.repeat(24), hash: 'd'.repeat(64) }
+  statement.sourceReferences = { version: 4, sourceHash: statement.hash, groups: [{
+    match: 'pending_resolution', state: 'existing_import', fingerprint: 'resolution:' + forecast._id + ':5',
+    lines: [expense.line], targets: [{ importId: forecast._id, sourceHash: forecast.hash, lines: [forecastRow.line] }]
+  }] }
+  const key = 'card:' + fitCard + ':' + forecastRow.key
+  const fit = fitCases(undefined, [statement, forecast]).get('p')
+  assert.deepEqual([fit.state, fit.paymentKey, fit.name, fit.date, fit.amount],
+    ['one', key, expense.description, expense.purchaseDate, expense.amount], 'list:10 billed forecast must fit with statement values')
+  assert.equal(fitCases(undefined, [statement, forecast], undefined, [], [key]).get('p').state, 'none')
+  const other = importWith({ ...expense, key: 'other-billed-line' })
+  assert.equal(fitCases(undefined, [other, statement, forecast]).get('p').state, 'several')
+})
+
 test('list:11 only the named, paired card supplies a fit', () => {
   assert.equal(fitCases(undefined, undefined, new Map()).size, 0)
   assert.equal(fitCases(undefined, [{ ...importWith(expense), accountId: 'other' }]).get('p').state, 'waiting')
