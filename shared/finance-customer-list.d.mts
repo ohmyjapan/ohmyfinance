@@ -1,4 +1,5 @@
 import type { WorkSheet } from 'xlsx'
+import type { SellerBusinessKind } from './finance-intake-sellers.mjs'
 
 export class CustomerListError extends Error {
   statusCode: number
@@ -25,3 +26,21 @@ export interface CustomerListCounts {
 }
 export function readCustomerListSheet(sheet: WorkSheet): { rows: CustomerListRow[], counts: CustomerListCounts }
 export function usableListNumber(row: Pick<CustomerListRow, 'number' | 'invalidNumber'>): string
+export type ListMatchRow = Omit<CustomerListRow, 'numberCell'>
+type NameIndex = Map<ListColumn, Map<string, ListMatchRow[]>>
+export type ListMatch = { state: 'absent' } | { state: 'conflict', count: number } | { state: 'matched', row: ListMatchRow }
+export type ListSource = 'store' | 'delivery'
+export interface CustomerListLine {
+  source: ListSource
+  name: string
+  day: string
+  company?: string
+  number?: string
+  status?: string
+  text: string
+  shortText?: string
+}
+export function indexCustomerListRows(rows: ListMatchRow[]): NameIndex
+export function exactListMatch(index: NameIndex, columns: ListColumn[], name: string): ListMatch
+export function orderStoreName(order: { values?: { merchant?: string } }, kinds: SellerBusinessKind[]): string
+export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine

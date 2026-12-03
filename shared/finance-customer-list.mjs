@@ -63,3 +63,48 @@ export function readCustomerListSheet(sheet) {
   counts.kept = rows.length
   return { rows, counts }
 }
+
+// Index the batch once. An order only visits the rows for its names.
+export function indexCustomerListRows(rows) {
+  const index = new Map(nameColumns.map(column => [column, new Map()]))
+  for (const row of rows) {
+    const names = index.get(row.column)
+    if (!names.has(row.foldedName)) names.set(row.foldedName, [])
+    names.get(row.foldedName).push(row)
+  }
+  return index
+}
+
+export function exactListMatch(index, columns, name) {
+  const folded = normalizeMerchant(name)
+  const rows = columns.flatMap(column => index.get(column).get(folded) || [])
+  if (!rows.length) return { state: 'absent' }
+  const first = rows.reduce((a, b) => a.sourceRow <= b.sourceRow ? a : b)
+  const agree = rows.every(row => row.status === first.status && row.number === first.number &&
+    (first.number || normalizeMerchant(row.company) === normalizeMerchant(first.company)))
+  return agree ? { state: 'matched', row: first } : { state: 'conflict', count: rows.length }
+}
+
+export function orderStoreName(order, kinds) {
+  return kinds.length && kinds.every(kind => kind === 'business') ? order.values?.merchant || '' : ''
+}
+
+export function customerListLine(match, source, name, day) {
+  const basis = source === 'delivery' ? '購入サイトと表の代引きのホストが一致' : '店舗名がお客様の表の明細名と一致'
+  const details = { source, name, day }
+  if (match.state !== 'matched') {
+    const message = match.state === 'conflict' ? 'お客様の表に同じ明細名が ' + match.count + ' 行あり、内容が異なります' :
+      'お客様の表にこの明細名はありません'
+    return { ...details, text: message + '（' + name + ' ・ 表の更新日 ' + day + '）' }
+  }
+  const { row } = match
+  const parts = [row.company, row.number]
+  if (row.status === '無') parts.push('適格請求書発行事業者の登録なし（無）')
+  else if (row.status === '対象外') parts.push('対象外')
+  else if (!row.number) parts.push('登録番号の記載なし')
+  if (row.invalidNumber) parts.push('登録番号の形式が正しくありません')
+  const shortText = 'お客様の表: ' + parts.filter(Boolean).join(' · ')
+  const label = source === 'delivery' ? '代引き' : '明細名'
+  return { ...details, company: row.company, number: row.number, status: row.status, shortText,
+    text: shortText + '（' + label + ': ' + row.name + ' ・ 表の更新日 ' + day + '） · ' + basis }
+}

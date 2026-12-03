@@ -88,6 +88,22 @@ export function sellerTarget(order, address, website) {
   return { kind: 'item', identity: url.origin + url.pathname + url.search }
 }
 
+export function sellerBusinessKind(order, address, website, auctionPage) {
+  const target = sellerTarget(order, address, website)
+  if (['file-private', 'private', 'site-private'].includes(target.kind)) return 'private'
+  if (target.kind === 'seller-id') return 'business'
+  if (target.kind === 'auction') {
+    if (auctionPage?.state === 'store') return 'business'
+    if (auctionPage?.state === 'private') return 'private'
+    return 'unsettled'
+  }
+  if (target.kind !== 'item' && target.kind !== 'own') return 'unsettled'
+  const url = httpsAddress(address)
+  if (rulings.some(([host, start, kind]) => kind === 'item' && url.host === host && url.pathname.startsWith(start))) return 'business'
+  const kind = website?.correction?.kind || (website?.state !== 'failed' && website?.kind)
+  return kind === '自社販売' || kind === '出店者が販売' ? 'business' : 'unsettled'
+}
+
 export const workerFailures = ['interpreter_failed', 'delivery_failed', 'timed_out', 'worker_lost']
 export const retryableWorkerFailure = code => workerFailures.includes(code)
 const validationFailures = ['result_refused', 'evidence_invalid', 'output_invalid', 'search_review_failed',

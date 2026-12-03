@@ -59,6 +59,9 @@ export function sellerTarget(order: Order, address: string, website?: DisplayRow
   { kind: 'item' | 'seller-id', identity: string } |
   { kind: 'no-address' | 'unknown' | 'auction' | 'file-private' | 'private' | 'own' | 'site-private' | 'waiting-site' }
 export function retryableWorkerFailure(code: string): boolean
+export type SellerBusinessKind = 'business' | 'private' | 'unsettled'
+export function sellerBusinessKind(order: Order, address: string, website?: DisplayRow | null,
+  auctionPage?: { state?: string } | null): SellerBusinessKind
 export const workerFailures: readonly string[]
 export function failureText(code: string): string
 export function sortLookupResult(input: { type: 'website' | 'seller', host: string, report: Report, sources: Source[], day: string,
