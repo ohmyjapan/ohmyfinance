@@ -116,6 +116,60 @@ function orderAmount(order) {
 
 function amountDayKey(card, date, amount) { return JSON.stringify([card, date, amount]) }
 
+function daysAfter(date, days) {
+  return new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10)
+}
+
+export function chooseOrderFits(orders, pairs, batches, confirmedOrderIds, claimedPaymentKeys) {
+  const buckets = new Map(), periods = new Map()
+  for (const line of cardExpenseLines(batches)) {
+    if (claimedPaymentKeys.has(line.paymentKey)) continue
+    const key = amountDayKey(line.cardAccountId, line.date, line.amount)
+    const bucket = buckets.get(key) || { lines: 0, orders: 0, line }
+    bucket.lines++
+    buckets.set(key, bucket)
+  }
+  for (const batch of batches) {
+    if (isPending(batch) || !batch.period?.end) continue
+    const card = String(batch.accountId), coverage = periods.get(card) || { end: '', ranges: [] }
+    coverage.ranges.push(batch.period)
+    if (batch.period.end > coverage.end) coverage.end = batch.period.end
+    periods.set(card, coverage)
+  }
+  const fits = new Map(), candidates = new Map(), paying = new Map(), children = []
+  for (const order of orders) {
+    const id = String(order._id ?? order.id)
+    if (order.archived || confirmedOrderIds.has(id)) continue
+    const amount = orderAmount(order), kind = order.extra?.ファイルの種類
+    if (amount === null && order.extra?.まとめ払い先 && kind === 'オークション送金リスト') {
+      children.push([id, JSON.stringify([kind, order.extra.まとめ払い先])])
+      continue
+    }
+    const card = pairs.get(order.extra?.決済方法), day = purchaseDay(order.values?.purchaseDate)
+    if (!card || !day || amount === null) continue
+    if (kind && order.values?.orderId) paying.set(JSON.stringify([kind, order.values.orderId]), id)
+    const possible = [day, daysAfter(day, 1)].map(date => buckets.get(amountDayKey(card, date, amount))).filter(Boolean)
+    if (possible.length) {
+      for (const bucket of possible) bucket.orders++
+      candidates.set(id, possible)
+    } else {
+      const coverage = periods.get(card)
+      const reached = coverage && coverage.end >= daysAfter(day, 31) && coverage.ranges.some(p => p.start <= day && day <= p.end)
+      fits.set(id, { state: reached ? 'none' : 'waiting', cardAccountId: card })
+    }
+  }
+  for (const [id, possible] of candidates) {
+    const [bucket] = possible
+    fits.set(id, possible.length === 1 && bucket.lines === 1 && bucket.orders === 1 ?
+      { state: 'one', ...bucket.line } : { state: 'several', cardAccountId: bucket.line.cardAccountId })
+  }
+  for (const [id, key] of children) {
+    const parent = fits.get(paying.get(key))
+    if (parent) fits.set(id, { ...parent, paidUnder: true })
+  }
+  return fits
+}
+
 export function pairingCounts(orders, cards, batches, pairs) {
   const counts = new Map()
   for (const line of cardExpenseLines(batches)) {
@@ -140,7 +194,7 @@ export function pairingCounts(orders, cards, batches, pairs) {
 export function customerListLine(match, source, name, day) {
   const basis = { delivery: '購入サイトと表の代引きのホストが一致', confirmed: '確定した支払いの明細',
     store: '店舗名がお客様の表の明細名と一致' }[source]
-  const details = { source, name, day }
+  const details = { source, name, day, ...(match.prefix ? { prefix: true } : {}) }
   if (match.state !== 'matched') {
     const message = match.state === 'conflict' ? 'お客様の表に同じ明細名が ' + match.count + ' 行あり、内容が異なります' :
       'お客様の表にこの明細名はありません'
@@ -156,11 +210,31 @@ export function customerListLine(match, source, name, day) {
   const label = source === 'delivery' ? '代引き' : '明細名'
   return { ...details, ...(source === 'confirmed' ? { sourceRow: row.sourceRow } : {}),
     company: row.company, number: row.number, status: row.status, shortText,
-    text: shortText + '（' + label + ': ' + row.name + ' ・ 表の更新日 ' + day + '） · ' + basis }
+    text: shortText + '（' + label + ': ' + (source === 'confirmed' ? name : row.name) + ' ・ 表の更新日 ' + day + '） · ' + basis +
+      (match.prefix ? ' · 明細名の先頭が表の明細名と一致（未確認）' : '') }
+}
+
+export function statementNames(name) {
+  const folded = normalizeMerchant(name), names = [folded]
+  for (let cut = folded.length - 1; cut > 0; cut--) {
+    if (folded[cut] === ' ') names.push(folded.slice(0, cut))
+  }
+  return names
+}
+
+function statementMatch(index, columns, name) {
+  const [exact, ...prefixes] = statementNames(name)
+  const match = exactListMatch(index, columns, exact)
+  if (match.state !== 'absent') return match
+  for (const prefix of prefixes) {
+    const found = exactListMatch(index, columns, prefix)
+    if (found.state !== 'absent') return { ...found, prefix: true }
+  }
+  return match
 }
 
 export function orderCustomerList(index, storeName, host, day, payments = []) {
-  const lines = payments.map(({ name, columns }) => customerListLine(exactListMatch(index, columns, name), 'confirmed', name, day))
+  const lines = payments.map(({ name, columns }) => customerListLine(statementMatch(index, columns, name), 'confirmed', name, day))
   if (!lines.length && storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
   if (host) {
     const delivery = exactListMatch(index, ['代引き'], host)

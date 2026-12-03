@@ -244,6 +244,17 @@ test('list:11 only the named, paired card supplies a fit', () => {
   assert.equal(fitCases(undefined, [{ ...importWith(expense), accountId: 'other' }]).get('p').state, 'waiting')
 })
 
+test('list:12 a closed period must contain the day and statements must reach 31 days past it', () => {
+  const batch = (start, end) => ({ ...importWith(), period: { start, end } })
+  const first = batch('2032-02-28', '2032-03-09')
+  for (const [batches, state] of [
+    [[], 'waiting'], [[first], 'waiting'], [[first, batch('2032-03-10', '2032-03-29')], 'waiting'],
+    [[first, batch('2032-03-10', '2032-03-30')], 'none'],
+    [[batch('2032-03-01', '2032-04-30')], 'waiting'],
+    [[first, { ...batch('2032-03-10', '2032-04-30'), sourceStatus: 'pending' }], 'waiting']
+  ]) assert.equal(fitCases(undefined, batches).get('p').state, state)
+})
+
 test('list:13 a paid-under auction inherits only its own file kind’s paying auction', () => {
   const child = { id: 'child', values: { amount: '', purchaseDate: baseOrder.values.purchaseDate },
     extra: { ファイルの種類: baseOrder.extra.ファイルの種類, まとめ払い先: baseOrder.values.orderId } }

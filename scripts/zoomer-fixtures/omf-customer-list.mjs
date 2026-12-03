@@ -69,7 +69,8 @@ export default {
       const rules = await readFile(rulesFile, 'utf8')
       for (const [anchor, replacement, failureText] of [
         ["['store', 'confirmed', 'delivery'].includes(line.source)", "['store', 'confirmed', 'delivery', 'fit'].includes(line.source)", 'list:15 fit stood as seller'],
-        ["context.business === 'business'", "context.business !== 'unsettled'", 'list:15 private seller replaced']
+        ["context.business === 'business'", "context.business !== 'unsettled'", 'list:15 private seller replaced'],
+        ["if (folded[cut] === ' ') names.push", "if (true) names.push", 'list:7 prefix without a space']
       ]) {
         if (rules.split(anchor).length !== 2) throw Error('expected one standing rule: ' + anchor)
         await writeFile(rulesFile, rules.replace(anchor, replacement))

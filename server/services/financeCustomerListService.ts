@@ -4,7 +4,7 @@ import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
 import { CustomerListError, applyListStanding, exactListMatch, indexCustomerListRows, orderCustomerList, orderStoreName,
-  readCustomerListSheet, usableListNumber, pairingCounts, type FitOrder, type ListCardImport,
+  readCustomerListSheet, usableListNumber, pairingCounts, statementNames, type FitOrder, type ListCardImport,
   type ListColumn, type ListStatement, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
 import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 import { auctionId, orderAddresses, sellerBusinessKind, taxPageAddress, websiteHost, type DisplayRow, type OrderPartyBlock } from '../../shared/finance-intake-sellers.mjs'
@@ -107,7 +107,7 @@ function nameQueries(stores: string[], hosts: string[], statements: Iterable<Lis
   for (const store of stores) add('カード', normalizeMerchant(store))
   for (const host of hosts) add('代引き', host)
   for (const group of statements) for (const statement of group) {
-    for (const column of statement.columns) add(column, normalizeMerchant(statement.name))
+    for (const name of statementNames(statement.name)) for (const column of statement.columns) add(column, name)
   }
   return Array.from(names, ([column, bucket]) => ({ column, foldedName: { $in: [...bucket] } }))
 }

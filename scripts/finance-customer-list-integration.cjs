@@ -249,7 +249,7 @@ async function checkConfirmed(ownerId, uri) {
     assert.match(absent.customerList.text, /お客様の表にこの明細名はありません/)
     assert.ok(!absent.sellers[0].company)
     const before = await snapshot()
-    await service(9).runCustomerListPass(ownerId, (owner, kind, host, value) => [owner, kind, host, value].join('/'))
+    await service(9).runCustomerListPass(ownerId, require('../server/services/financeIntakeLookupService').intakeLookupKey)
     assert.ok(await collection('financeintakelookups').findOne({ ...scope, type: 'number', 'shown.number': number }),
       'list:20 an exact confirmed number gets a registry row even when it cannot stand')
     assert.deepEqual(await snapshot(), before, 'list:9 pass changed a confirmed payment')
@@ -622,7 +622,8 @@ async function main() {
     const uri = mongo.getUri('customer_list_checks')
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
-    const checks = [[9, checkConfirmed], [10, checkPairing], [20, checkNumberJob], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+    // The queue-priority test owns the first worker claim in this disposable database.
+    const checks = [[20, checkNumberJob], [9, checkConfirmed], [10, checkPairing], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
     async function run(groups, app) {
