@@ -1,4 +1,4 @@
-import XLSX from 'xlsx'
+import { utils } from 'xlsx'
 import { normalizeMerchant } from './finance-draft.mjs'
 import { tNumberPattern } from './finance-company-public-research.mjs'
 
@@ -24,10 +24,10 @@ function deliveryHost(name) {
 }
 
 export function readCustomerListSheet(sheet) {
-  const range = XLSX.utils.decode_range(sheet?.['!fullref'] || sheet?.['!ref'] || 'A1')
+  const range = utils.decode_range(sheet?.['!fullref'] || sheet?.['!ref'] || 'A1')
   const columns = new Map()
   for (let c = range.s.c; c <= range.e.c; c++) {
-    const letter = XLSX.utils.encode_col(c)
+    const letter = utils.encode_col(c)
     const header = String(sheet?.[letter + '1']?.v ?? '').trim()
     if (headers.includes(header) && !columns.has(header)) columns.set(header, letter)
   }
