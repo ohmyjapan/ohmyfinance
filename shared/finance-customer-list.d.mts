@@ -45,6 +45,12 @@ export interface CustomerListLine {
 export function indexCustomerListRows(rows: ListMatchRow[]): NameIndex
 export function exactListMatch(index: NameIndex, columns: ListColumn[], name: string): ListMatch
 export function orderStoreName(order: { values?: { merchant?: string } }, kinds: SellerBusinessKind[]): string
+export type FitOrder = { values?: { purchaseDate?: string, amount?: string | number }, extra?: { 決済方法?: string } }
+export type ListCardImport = { accountId: unknown, rows: unknown[], sourceStatus?: string }
+export type CardExpense = { paymentKey: string, cardAccountId: string, kind: 'card', name: string, date: string, amount: number }
+export function cardExpenseLines(batches: ListCardImport[]): CardExpense[]
+export function pairingCounts(orders: FitOrder[], cardIds: string[], batches: ListCardImport[], pairs: Map<string, string>):
+  { label: string, cardAccountId: string, sameDayOrders: number, paired: boolean }[]
 export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine
 export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string, payments?: ListStatement[]):
   { day: string, lines: CustomerListLine[], text: string, shortText: string }

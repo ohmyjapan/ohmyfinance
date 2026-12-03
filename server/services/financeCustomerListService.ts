@@ -4,10 +4,12 @@ import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
 import { CustomerListError, applyListStanding, exactListMatch, indexCustomerListRows, orderCustomerList, orderStoreName,
-  readCustomerListSheet, usableListNumber, type ListColumn, type ListStatement, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
+  readCustomerListSheet, usableListNumber, pairingCounts, type FitOrder, type ListCardImport,
+  type ListColumn, type ListStatement, type ListMatchRow, type StandingContext } from '../../shared/finance-customer-list.mjs'
 import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 import { auctionId, orderAddresses, sellerBusinessKind, taxPageAddress, websiteHost, type DisplayRow, type OrderPartyBlock } from '../../shared/finance-intake-sellers.mjs'
-import { CustomerListLoad as Loads, CustomerListRow as Rows } from '../models/FinanceCustomerList'
+import { CustomerListLoad as Loads, CustomerListRow as Rows, CustomerListPair as Pairs } from '../models/FinanceCustomerList'
+import { FinancialAccount, FinanceImport } from '../models/Finance'
 import { IntakeAuctionPage, IntakeLookup, IntakeLookupAccount } from '../models/FinanceIntakeLookup'
 import { IntakeRecord } from '../models/FinanceIntake'
 import { BankAccount, PaymentMatch } from '../models/FinancePaymentMatch'
@@ -23,6 +25,35 @@ export async function requireListAccount(ownerId: string) {
 
 export function currentCustomerList(ownerId: string) {
   return Loads.findOne({ ownerId, finishedAt: { $type: 'date' } }).sort({ finishedAt: -1, _id: -1 }).lean().exec()
+}
+
+export async function showCustomerListPairs(ownerId: string) {
+  await requireListAccount(ownerId)
+  const [cards, orders, pairs] = await Promise.all([
+    FinancialAccount.find({ ownerId }).sort({ _id: 1 }).select('_id').lean(),
+    IntakeRecord.find({ ownerId, archived: { $ne: true } }).select('values.purchaseDate values.amount extra.決済方法').lean<FitOrder[]>(),
+    Pairs.find({ ownerId }).select('label cardAccountId').lean()
+  ])
+  const ids = cards.map(c => String(c._id))
+  const batches = await cardImports(ownerId, ids)
+  return pairingCounts(orders, ids, batches, new Map(pairs.map(p => [p.label, String(p.cardAccountId)])))
+}
+
+function cardImports(ownerId: string, cardIds: string[]) {
+  // activeImportRows verifies sourceReferences against the stored import rows.
+  return FinanceImport.find({ ownerId, accountId: { $in: cardIds }, sourceStatus: { $ne: 'pending' } })
+    .sort({ createdAt: -1, _id: -1 }).select('accountId hash period sourceStatus sourceReferences rows').lean<ListCardImport[]>()
+}
+
+export async function setCustomerListPair(ownerId: string, label: string, cardAccountId: string, apply: boolean) {
+  await requireListAccount(ownerId)
+  if (!/^[a-f\d]{24}$/i.test(cardAccountId) || !await FinancialAccount.exists({ ownerId, _id: cardAccountId })) {
+    throw new CustomerListError('Card account not found', 404)
+  }
+  if (apply) {
+    await Pairs.init()
+    await Pairs.updateOne({ ownerId, label }, { $set: { cardAccountId } }, { upsert: true })
+  }
 }
 
 type PublishedLoad = NonNullable<Awaited<ReturnType<typeof currentCustomerList>>>

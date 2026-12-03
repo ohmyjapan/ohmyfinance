@@ -2,6 +2,9 @@ import { utils } from 'xlsx'
 import { normalizeMerchant } from './finance-draft.mjs'
 import { tNumberPattern } from './finance-company-public-research.mjs'
 import { block, taxLine, websiteHost } from './finance-intake-sellers.mjs'
+import { activeImportRows } from './finance-import-overlap.mjs'
+import { isPending } from './finance-pending.mjs'
+import { money, purchaseDay } from './finance-payment-match.mjs'
 
 const nameColumns = ['カード', '楽天銀行', 'PAYPAY銀行', '代引き']
 const headers = ['会社名', 'T番号', 'T番号7', ...nameColumns]
@@ -88,6 +91,50 @@ export function exactListMatch(index, columns, name) {
 
 export function orderStoreName(order, kinds) {
   return kinds.length && kinds.every(kind => kind === 'business') ? order.values?.merchant || '' : ''
+}
+
+// Batches arrive newest first, as in payment matching. An overlapping import
+// keeps the same card payment key. Only its active expense lines are candidates.
+export function cardExpenseLines(batches) {
+  const lines = new Map()
+  for (const batch of batches) {
+    if (isPending(batch)) continue
+    const cardAccountId = String(batch.accountId)
+    for (const row of activeImportRows(batch)) {
+      if (!row.key || row.kind !== 'expense' || !purchaseDay(row.purchaseDate)) continue
+      const paymentKey = 'card:' + cardAccountId + ':' + row.key
+      if (!lines.has(paymentKey)) lines.set(paymentKey, { paymentKey, cardAccountId,
+        kind: 'card', name: row.description, date: row.purchaseDate, amount: row.amount })
+    }
+  }
+  return [...lines.values()]
+}
+
+function orderAmount(order) {
+  try { return money(order.values?.amount) } catch { return null }
+}
+
+function amountDayKey(card, date, amount) { return JSON.stringify([card, date, amount]) }
+
+export function pairingCounts(orders, cards, batches, pairs) {
+  const counts = new Map()
+  for (const line of cardExpenseLines(batches)) {
+    const key = amountDayKey(line.cardAccountId, line.date, line.amount)
+    counts.set(key, (counts.get(key) || 0) + 1)
+  }
+  const byLabel = new Map()
+  for (const order of orders) {
+    const label = order.extra?.決済方法
+    if (!label) continue
+    if (!byLabel.has(label)) byLabel.set(label, new Map())
+    const result = byLabel.get(label)
+    const date = purchaseDay(order.values?.purchaseDate), amount = orderAmount(order)
+    if (!date || amount === null) continue
+    for (const card of cards) if (counts.get(amountDayKey(card, date, amount)) === 1) result.set(card, (result.get(card) || 0) + 1)
+  }
+  for (const label of pairs.keys()) if (!byLabel.has(label)) byLabel.set(label, new Map())
+  return [...byLabel.keys()].sort().flatMap(label => cards.map(cardAccountId => ({ label, cardAccountId,
+    sameDayOrders: byLabel.get(label).get(cardAccountId) || 0, paired: pairs.get(label) === cardAccountId })))
 }
 
 export function customerListLine(match, source, name, day) {

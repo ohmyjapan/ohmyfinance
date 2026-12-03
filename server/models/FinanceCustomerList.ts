@@ -18,6 +18,13 @@ const row = new Schema({
 })
 row.index({ ownerId: 1, loadId: 1, column: 1, foldedName: 1, sourceRow: 1 })
 
+const pair = new Schema({
+  ownerId: { type: oid, required: true }, label: { type: String, required: true }, cardAccountId: { type: oid, required: true }
+}, { timestamps: true })
+pair.index({ ownerId: 1, label: 1 }, { unique: true })
+export const CustomerListPair: mongoose.Model<mongoose.InferSchemaType<typeof pair>> = mongoose.models.FinanceCustomerListPair ||
+  mongoose.model('FinanceCustomerListPair', pair, 'financecustomerlistpairs')
+
 export const CustomerListLoad: mongoose.Model<mongoose.InferSchemaType<typeof load>> = mongoose.models.FinanceCustomerListLoad ||
   mongoose.model('FinanceCustomerListLoad', load, 'financecustomerlistloads')
 export const CustomerListRow: mongoose.Model<mongoose.InferSchemaType<typeof row>> = mongoose.models.FinanceCustomerListRow ||
