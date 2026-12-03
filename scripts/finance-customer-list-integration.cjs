@@ -4,7 +4,12 @@ const assert = require('node:assert/strict')
 const { existsSync } = require('node:fs')
 const fs = require('node:fs/promises')
 const os = require('node:os')
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
+const { once } = require('node:events')
+const { createServer } = require('node:net')
+const { randomBytes, randomUUID, createHash } = require('node:crypto')
+const { setTimeout: pause } = require('node:timers/promises')
+const jwt = require('jsonwebtoken')
 const { promisify } = require('node:util')
 const path = require('node:path')
 const mongoose = require('mongoose')
@@ -27,6 +32,140 @@ function service(check) {
 function loadEntries(ownerId, entries) {
   return service(4).loadCustomerList({ ownerId, bytes: workbook([headers, ...entries.map(row)]),
     filename: 'invented.xlsx', source: 'command', apply: true })
+}
+
+const collection = name => mongoose.connection.db.collection(name)
+const oid = value => new mongoose.Types.ObjectId(value)
+const fixedId = n => n.toString(16).padStart(24, '0')
+async function listAccount(ownerId) {
+  const email = ownerId + '@example.invalid'
+  await collection('users').insertOne({ _id: oid(ownerId), email, name: 'Invented', isActive: true, isEmailVerified: true, sessionVersion: 0 })
+  const { IntakeLookupAccount } = require('../server/models/FinanceIntakeLookup')
+  await IntakeLookupAccount.create({ ownerId, key: 'account:' + ownerId })
+}
+
+// Use a fixed seed for test 19 so its four complete JSON answers can be compared
+// with the answers recorded from the unchanged Build 2 order readers.
+async function storeOrder(ownerId, id = String(oid()), entry = 11) {
+  const when = new Date('2030-02-03T01:02:03.000Z')
+  await collection('financeintakerecords').insertOne({ _id: oid(id), ownerId: oid(ownerId), key: 'invented-' + id,
+    values: { merchant: 'Invented entry ' + entry, merchantUrl: 'https://jp.mercari.com/shops/product/invented',
+      purchaseDate: '2030-02-02', purchaseState: 'purchased', amount: '31', description: 'Invented order' },
+    extra: { '決済方法': 'Invented card' }, revision: 1, createdAt: when, updatedAt: when })
+  return id
+}
+
+async function withApp(uri, work) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'customer-list-app-'))
+  const secret = randomBytes(32).toString('hex')
+  let server, closed
+  try {
+    const listener = createServer().listen(0, '127.0.0.1')
+    await once(listener, 'listening')
+    const port = listener.address().port
+    await new Promise(resolve => listener.close(resolve))
+    const origin = 'http://127.0.0.1:' + port
+    server = spawn(process.execPath, ['.output/server/index.mjs'], {
+      cwd: process.env.OMF_CUSTOMER_LIST_APP_ROOT || path.resolve(__dirname, '..'), windowsHide: true, stdio: 'ignore',
+      env: { ...process.env, MONGO_URI: uri, MONGODB_URI: uri, NUXT_MONGO_URI: uri, NODE_ENV: 'production',
+        HOST: '127.0.0.1', PORT: String(port), NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port), BASE_URL: origin,
+        OMF_DATA_DIR: dir, JWT_SECRET: secret, OMF_INTAKE_SELLER_PASS_MS: '0', OMF_SYNC_SCHEDULE_MS: '0',
+        SLACK_BOT_TOKEN: '', SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '', OMF_GMAIL_CLIENT_ID: '', OMF_GMAIL_CLIENT_SECRET: '' }
+    })
+    closed = once(server, 'exit')
+    let healthy = false
+    for (let i = 0; i < 150 && server.exitCode === null; i++) {
+      const data = await fetch(origin + '/api/health', { signal: AbortSignal.timeout(1000) }).then(r => r.json()).catch(() => null)
+      if (data?.database?.connected) { assert.equal(data.database.name, mongoose.connection.name); healthy = true; break }
+      await pause(100)
+    }
+    assert.ok(healthy, 'isolated built app is ready')
+    const token = ownerId => jwt.sign({ userId: ownerId, email: ownerId + '@example.invalid', sv: 0 }, secret)
+    const api = async (auth, route, body) => {
+      const r = await fetch(origin + '/api/' + route, { method: body === undefined ? 'GET' : 'POST',
+        headers: { authorization: 'Bearer ' + auth, 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      assert.equal(r.status, 200, route + ' HTTP ' + r.status)
+      return r.json()
+    }
+    return await work({ api, token, origin })
+  } finally {
+    if (server) { server.kill(); await closed }
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function naviReads(app, ownerId, recordId, search = '') {
+  const call = (route, body) => app.api(app.token(ownerId), route, body)
+  const card = await call('finance/accounts', { name: 'Invented card', primaryCard: '52431', cardIdentifiers: ['52431'],
+    otpRecipient: 'invented@example.invalid', otpMailbox: 'mail@example.invalid' })
+  const agent = await call('finance-chat/agents', { accountIds: [card.account._id], workspaceEnabled: true })
+  const worker = (route, body) => app.api(agent.token, 'finance-chat/worker/' + route, body)
+  await worker('heartbeat', {})
+  const workspace = await call('finance-chat/workspace')
+  await call('finance-chat/workspace', { requestId: randomUUID(), chatRevision: workspace.conversation?.revision || 0,
+    text: 'この受付を確認してください', context: { page: 'intake', recordId } })
+  const { job } = await worker('workspace-claim', {})
+  const act = async (name, args, slot) => (await worker('workspace/' + job.id + '/actions', { lease: job.lease, name, args, slot })).result
+  return { context: job.context.facts.intakeRecord, one: await act('get_intake_record', {}, 1),
+    list: await act('list_intake_records', { search }, 2) }
+}
+
+async function profileListReads(request) {
+  const db = mongoose.connection.db
+  const queries = db.collection('system.profile')
+  await db.command({ profile: 2, filter: { 'command.find': /^financecustomerlist/ } })
+  try {
+    const filter = { 'command.find': /^financecustomerlist/ }
+    const before = await queries.countDocuments(filter)
+    const answer = await request()
+    const reads = await queries.find(filter).sort({ $natural: 1 }).skip(before).toArray()
+    return { answer, reads: reads.map(r => r.command) }
+  } finally { await db.command({ profile: 0 }) }
+}
+
+async function checkAccount(ownerId, uri, app) {
+  const second = String(oid())
+  await listAccount(second)
+  await loadEntries(ownerId, [11])
+  await loadEntries(second, [88])
+  const id = await storeOrder(second)
+  const { answer, reads } = await profileListReads(() => app.api(app.token(second), 'finance-intake/records/' + id + '/seller'))
+  assert.ok(reads.some(r => r.find === 'financecustomerlistrows'), 'list:18 no scoped row read for the displayed order')
+  for (const r of reads) assert.equal(String(r.filter.ownerId), second, 'list:18 customer list read missing its account')
+  assert.ok(answer.customerList.text.includes('お客様の表にこの明細名はありません'))
+  assert.ok(!JSON.stringify(answer).includes('Invented company 11'))
+}
+
+async function checkNoList(ownerId, uri, app) {
+  const recordId = await storeOrder(ownerId, fixedId(1901))
+  const read = route => app.api(app.token(ownerId), route)
+  const { answer: parties, reads } = await profileListReads(() => read('finance-intake/records/' + recordId + '/seller'))
+  const orders = await read('finance-intake/records'), navi = await naviReads(app, ownerId, recordId)
+  const hashes = [parties, orders, navi.one, navi.list].map(value => createHash('sha256').update(JSON.stringify(value)).digest('hex'))
+  console.log('list:19 complete JSON SHA-256', hashes.join(' '))
+  assert.deepEqual(hashes, [
+    '48df9d82d20addb38e0aa704d16ce45791dab47b0b558a6d56ebc9c67c467a82',
+    '774c8e74ffcd4897d1b4ad491ede0c87ea41d708ade80f2f864d1097084dfdcd',
+    '3b0d72a016c95c506d8d97fbb93e942ff828c64bd54fec357b64c823859b42fa',
+    'a06cfdce520b41f5decf036853dbc6b773b0a12b09ccc2f5b8871ccc87718920'
+  ], 'no-list detail, list and both Navi answers preserve the complete Build 2 JSON')
+  assert.deepEqual(Object.keys(parties), ['website', 'sellers'])
+  assert.deepEqual(Object.keys(navi.list.records[0]), ['id', 'revision', 'values', 'archived', 'identityReview', 'website', 'sellers'])
+  assert.deepEqual(reads.map(r => r.find), ['financecustomerlistloads'], 'list:19 check for a finished list once, then stop')
+}
+
+async function checkOrderShapes(ownerId, uri, app) {
+  const id = await storeOrder(ownerId)
+  const read = route => app.api(app.token(ownerId), route)
+  const host = ['irrelevant card name', 'T', 'Invented delivery company', 'T6000000000011', 'https://jp.mercari.com/another']
+  await service(23).loadCustomerList({ ownerId, bytes: workbook([headers, row(11), host]), filename: 'invented.xlsx', source: 'command', apply: true })
+  const detail = await read('finance-intake/records/' + id + '/seller')
+  const { answer, reads } = await profileListReads(() => read('finance-intake/records'))
+  assert.ok(detail.customerList, 'list:23 no list line from the stored order')
+  assert.deepEqual(detail.customerList, answer.records[0].customerList)
+  for (const company of ['Invented company 11', 'Invented delivery company']) assert.ok(detail.customerList.text.includes(company))
+  assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1, 'one row query for stores and hosts')
+  assert.equal(detail.sellers[0].company, undefined)
 }
 async function checkHeaders(ownerId) {
   const marker = 'EXTRA-COLUMN-INVENTED-DATA'
@@ -60,7 +199,7 @@ async function checkHeaders(ownerId) {
   }
 }
 
-async function checkReplace(ownerId) {
+async function checkReplace(ownerId, uri, app) {
   const { currentCustomerList } = service(4)
   const { CustomerListRow: Rows, CustomerListLoad: Loads } = require('../server/models/FinanceCustomerList')
   const lookup = async name => {
@@ -68,6 +207,8 @@ async function checkReplace(ownerId) {
     return Rows.findOne({ ownerId, loadId: load._id, column: 'カード', foldedName: name.toLowerCase() }).lean()
   }
   await loadEntries(ownerId, [10, 11])
+  const orderId = await storeOrder(ownerId)
+  const visible = async () => (await app.api(app.token(ownerId), 'finance-intake/records/' + orderId + '/seller')).customerList?.text || ''
   const original = await currentCustomerList(ownerId)
   assert.equal((await lookup('Invented entry 11')).company, 'Invented company 11')
 
@@ -89,6 +230,7 @@ async function checkReplace(ownerId) {
     await Promise.race([inserted.promise, load.then(() => assert.fail('no separate row insertion before finish'))])
     assert.equal(String((await currentCustomerList(ownerId))._id), String(original._id))
     assert.equal((await lookup('Invented entry 11')).company, 'Invented company 11')
+    assert.match(await visible(), /Invented company 11/, 'list:4 order must still show the old company during a replacement')
     assert.equal(await lookup('Invented entry 100'), null)
     await assert.rejects(loadEntries(ownerId, [12]), /in progress/i, 'concurrent load must retry')
   } finally {
@@ -97,6 +239,7 @@ async function checkReplace(ownerId) {
   }
   assert.deepEqual(batches, [1000, 2])
   assert.equal(await lookup('Invented entry 11'), null)
+  assert.match(await visible(), /お客様の表にこの明細名はありません/, 'list:4 removed store name must leave the order')
   assert.equal((await lookup('Invented entry 100')).company, 'Invented company 100')
   assert.equal(await Rows.countDocuments({ ownerId, loadId: { $in: [original._id, abandoned._id] } }), 0)
   assert.equal(await Loads.countDocuments({ ownerId, finishedAt: { $type: 'date' } }), 2)
@@ -190,24 +333,28 @@ async function checkAnchors() {
 }
 
 async function main() {
-  const mongo = await MongoMemoryServer.create({ instance: { ip: '127.0.0.1', dbName: 'customer_list_checks' } })
+  const mongo = await MongoMemoryServer.create({ instance: { ip: '127.0.0.1', dbName: 'customer_list_checks' }, spawn: { windowsHide: true } })
   try {
-    await mongoose.connect(mongo.getUri())
-    const { IntakeLookupAccount } = require('../server/models/FinanceIntakeLookup')
+    const uri = mongo.getUri('customer_list_checks')
+    await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
-    for (const [id, check] of [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [22, checkAnchors]]) {
-      if (selected && !selected.includes(String(id))) continue
-      const ownerId = new mongoose.Types.ObjectId()
-      await mongoose.connection.db.collection('users').insertOne({ _id: ownerId, email: 'test' + id + '@example.invalid' })
-      await IntakeLookupAccount.create({ ownerId, key: 'account:' + ownerId })
-      try {
-        await check(ownerId.toString(), mongo.getUri())
-        console.log('PASS list:' + id)
-      } catch (err) {
-        console.error('FAIL list:' + id, err)
-        process.exitCode = 1
+    const checks = [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+      [22, checkAnchors], [23, checkOrderShapes]].filter(([id]) => !selected || selected.includes(String(id)))
+    async function run(app) {
+      for (const [id, check] of checks) {
+        const ownerId = fixedId(id)
+        await listAccount(ownerId)
+        try {
+          await check(ownerId, uri, app)
+          console.log('PASS list:' + id)
+        } catch (err) {
+          console.error('FAIL list:' + id, err)
+          process.exitCode = 1
+        }
       }
     }
+    if (checks.some(([id]) => [4, 18, 19, 23].includes(id))) await withApp(uri, run)
+    else await run()
   } finally {
     await mongoose.disconnect()
     await mongo.stop()
