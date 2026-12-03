@@ -14,7 +14,8 @@ const unit = 'scripts/finance-customer-list.test.mjs'
 const files = [service, integration, unit, 'shared/finance-customer-list.mjs', 'shared/finance-customer-list.d.mts',
   'server/models/FinanceCustomerList.ts', 'scripts/manage-customer-list.ts', 'shared/finance-intake-sellers.mjs',
   'shared/finance-intake-sellers.d.mts', 'server/services/financeIntakeSellerService.ts', 'server/services/financeIntakeActionService.ts',
-  'pages/intake/index.vue', 'pages/intake/[id].vue']
+  'pages/intake/index.vue', 'pages/intake/[id].vue', 'server/services/financeIntakeLookupService.ts',
+  'server/models/FinanceIntakeLookup.ts', 'pages/developer/index.vue']
 export const timeoutMs = 300000
 
 function run(cwd, args, checks = '', appRoot = root) {
@@ -38,7 +39,7 @@ export default {
       notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
       const control = await run(root, [integration])
       notes.push(control.text.trim())
-      if (control.code !== 0 || [3, 4, 5, 18, 19, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+      if (control.code !== 0 || [3, 4, 5, 18, 19, 20, 22, 23, 24].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
         throw Error('integration control did not complete')
       }
       executed = true
@@ -46,7 +47,7 @@ export default {
       await symlink(path.join(root, 'node_modules'), modules, process.platform === 'win32' ? 'junction' : 'dir')
       linked = true
       for (const file of [...files, 'shared/amex.mjs', 'shared/finance-draft.mjs', 'shared/finance-company-public-research.mjs',
-        'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'server/models/FinanceIntakeLookup.ts', 'server/models/User.ts']) {
+        'shared/finance-intake.mjs', 'shared/finance-intake-filetypes.mjs', 'server/models/FinanceIntake.ts', 'server/models/User.ts']) {
         await mkdir(path.dirname(path.join(dir, file)), { recursive: true })
         await cp(path.join(root, file), path.join(dir, file))
       }
@@ -60,6 +61,22 @@ export default {
       if (mutant.code !== 1 || !failure) throw Error('short load accepted: named assertion did not fail: ' + mutant.text)
       notes.push('short load accepted: ' + failure)
       await writeFile(target, original)
+
+      const rulesFile = path.join(dir, 'shared/finance-customer-list.mjs')
+      const rules = await readFile(rulesFile, 'utf8')
+      for (const [anchor, replacement, failureText] of [
+        ["['store', 'confirmed', 'delivery'].includes(line.source)", "['store', 'confirmed', 'delivery', 'fit'].includes(line.source)", 'list:15 fit stood as seller'],
+        ["context.business === 'business'", "context.business !== 'unsettled'", 'list:15 private seller replaced']
+      ]) {
+        if (rules.split(anchor).length !== 2) throw Error('expected one standing rule: ' + anchor)
+        await writeFile(rulesFile, rules.replace(anchor, replacement))
+        const broken = await run(dir, ['--test', '--test-reporter=tap', unit])
+        if (broken.code !== 1 || !broken.text.includes('ERR_ASSERTION') || !broken.text.includes(failureText)) {
+          throw Error('standing defect did not trigger ' + failureText + ': ' + broken.text)
+        }
+        notes.push('defect detected: ' + failureText)
+      }
+      await writeFile(rulesFile, rules)
 
       const output = path.join(dir, '.output')
       await cp(path.join(root, '.output'), output, { recursive: true, dereference: true })

@@ -166,7 +166,8 @@ test('list:15 only an exact, eligible list company stands in the existing block'
     { source: 'fit' }, { source: 'confirmed', prefix: true },
     { changes: { invalidNumber: true, number: 'T5000000000011' } }]) {
     const { answer, before } = standingExample(example)
-    assert.deepEqual(answer.sellers, before.sellers, example.address ? 'list:15 private seller replaced' : JSON.stringify(example))
+    const label = example.address ? 'list:15 private seller replaced' : example.source === 'fit' ? 'list:15 fit stood as seller' : JSON.stringify(example)
+    assert.deepEqual(answer.sellers, before.sellers, label)
   }
   for (const [number, expected] of [[inventedNumber, '調査結果と同じ登録番号です'],
     ['T4000000000013', '調査結果と登録番号が異なります'], ['', '']]) {
