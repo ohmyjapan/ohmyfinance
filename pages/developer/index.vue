@@ -154,7 +154,7 @@
               <ul v-else class="divide-y divide-gray-200 dark:divide-white/10">
                 <li v-for="row in sites.rows" :key="row.id" :data-lookup-id="row.id" class="space-y-2 py-3">
                   <div class="flex flex-wrap items-start justify-between gap-2">
-                    <div class="min-w-0 break-words"><p class="font-medium text-gray-900 dark:text-gray-100">{{ row.type === 'website' ? '購入サイト' : '販売者' }} · {{ row.merchant || row.host }}</p>
+                    <div class="min-w-0 break-words"><p class="font-medium text-gray-900 dark:text-gray-100">{{ row.type === 'website' ? '購入サイト' : row.type === 'number' ? '登録番号の確認' : '販売者' }} · {{ row.merchant || row.host }}</p>
                       <p class="text-xs">{{ accountName(row.ownerId) }} · {{ row.state === 'failed' ? failureText(row.failure) : lookupStates[row.state] }}<span v-if="row.kind"> · {{ row.kind }}</span></p></div>
                     <button type="button" class="rounded py-1 text-sm text-primary-main underline dark:text-primary-light" :disabled="sitesBusy" :aria-expanded="detail?.id === row.id" @click="openSite(row)">{{ detail?.id === row.id ? '閉じる' : '調査内容' }}</button>
                   </div>

@@ -279,7 +279,8 @@ async function checkNumberJob(ownerId, uri) {
     assert.equal((await claim())?.id, String(numberRow._id))
     const navi = await naviReads(app, ownerId, id)
     const args = { block: 'seller', change: 'company', company: 'Invented customer correction' }
-    await assert.rejects(navi.act('correct_intake_party', { ...args, lookupKey: numberRow.key, revision: numberRow.revision }, 3),
+    const fresh = await rows.findOne({ ...scope, _id: numberRow._id })
+    await assert.rejects(navi.act('correct_intake_party', { ...args, lookupKey: fresh.key, revision: fresh.revision }, 3),
       /HTTP 409/, 'a correction can target only a displayed party')
     const displayed = navi.one.sellers[0]
     await navi.act('correct_intake_party', { ...args, lookupKey: displayed.lookupKey, revision: displayed.revision }, 4)
