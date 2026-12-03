@@ -129,7 +129,7 @@ test('list:17 status and invalid registration sentences keep the sheet’s own m
 // the service. Give even private sellers a matching statement to test precedence.
 function standingExample({ site = { state: 'ready', kind: '出店者が販売' },
   seller = { state: 'failed', failure: 'timed_out' }, address = 'https://fictional.example.invalid/item',
-  saved = {}, count = 1, changes = {}, source = 'store', prefix = false, pages = new Map() } = {}) {
+  saved = {}, count = 1, changes = {}, source = 'store', prefix = false, pages = new Map(), delivery = false } = {}) {
   const order = { values: { merchantUrl: address, merchant: 'Sample 12', purchaseDate: loadDay, ...saved } }
   const original = { website: { ...parties.websiteBlock(address, site, loadDay), lookupKey: 'site', revision: 3 },
     sellers: Array.from({ length: count }, () => ({ ...parties.sellerBlock(order, address, site, seller),
@@ -138,7 +138,8 @@ function standingExample({ site = { state: 'ready', kind: '出店者が販売' }
   const context = { business: parties.sellerBusinessKind(order, address, site),
     own: parties.sellerTarget(order, address, site).kind === 'own', site, seller, mainSite: site }
   const before = structuredClone(original)
-  const answer = list.applyListStanding(original, { day: loadDay, lines: [line] }, context, loadDay, pages)
+  const lines = delivery ? [line, { ...line, name: new URL(address).hostname, source: 'delivery' }] : [line]
+  const answer = list.applyListStanding(original, { day: loadDay, lines }, context, loadDay, pages)
   assert.deepEqual(original, before)
   assert.ok(answer.customerList.text.includes(line.company))
   return { answer, before }
@@ -189,6 +190,9 @@ test('list:15 only an exact, eligible list company stands in the existing block'
   assert.equal(delivery.answer.website.company, 'Invented Studio')
   assert.equal(delivery.answer.website.status, delivery.before.website.status)
   assert.deepEqual(delivery.answer.sellers, delivery.before.sellers)
+  const waitingSite = standingExample({ site: null, address: 'https://jp.mercari.com/shops/product/invented',
+    seller: { shown: { state: 'found', company: 'Invented lookup result' } } })
+  assert.deepEqual(waitingSite.answer.sellers, waitingSite.before.sellers, 'list:15 keep a found seller while the site row is missing')
 })
 
 test('list:16 the marketplace company stays on the list line for a separate seller', () => {
@@ -199,4 +203,8 @@ test('list:16 the marketplace company stays on the list line for a separate sell
     assert.deepEqual(answer.sellers, before.sellers)
     assert.ok(answer.customerList.text.includes('サイト運営会社と同じです'))
   }
+  const delivered = standingExample({ delivery: true })
+  assert.equal(delivered.answer.website.company, 'Invented Studio')
+  assert.deepEqual(delivered.answer.sellers, delivered.before.sellers, 'list:16 the delivery host identifies the operator too')
+  assert.ok(delivered.answer.customerList.lines[0].text.includes('サイト運営会社と同じです'))
 })

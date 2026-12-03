@@ -1,7 +1,7 @@
 import { utils } from 'xlsx'
 import { normalizeMerchant } from './finance-draft.mjs'
 import { tNumberPattern } from './finance-company-public-research.mjs'
-import { block, taxLine } from './finance-intake-sellers.mjs'
+import { block, taxLine, websiteHost } from './finance-intake-sellers.mjs'
 
 const nameColumns = ['カード', '楽天銀行', 'PAYPAY銀行', '代引き']
 const headers = ['会社名', 'T番号', 'T番号7', ...nameColumns]
@@ -130,37 +130,38 @@ export function listPageNumber(line) {
     line.number && !invalidCheckDigit(line.number) ? line.number : ''
 }
 
-function standingBlock(original, row, line, registryLine) {
-  if (row?.correction || row?.shown?.state === 'private' || original.company) return original
+function standingBlock(original, row, line, purchaseDate, pages) {
+  if (!line?.company || line.prefix || !['store', 'confirmed', 'delivery'].includes(line.source)) return original
+  if (line.number && invalidCheckDigit(line.number)) return original
+  if (row?.correction || row?.shown?.state === 'private' || row?.shown?.company || original.company) return original
+  const registryLine = line.status === '無' ? 'お客様の表では適格請求書発行事業者の登録なし' :
+    line.number ? taxLine(pages.get(line.number), purchaseDate) : 'お客様の表に登録番号の記載なし'
   return block({ ...original, company: line.company, number: line.number || '', registryLine,
     notes: [...(original.notes || []), 'お客様の表より'] })
 }
 
 export function applyListStanding(original, customerList, context, purchaseDate, pages = new Map()) {
-  let { website, sellers } = original
+  let sellers = original.sellers
   const oneSeller = sellers.length === 1 && !sellers[0].saved
+  const deliveryLine = customerList.lines.find(line => line.source === 'delivery')
+  const website = oneSeller ? standingBlock(original.website, context.mainSite, deliveryLine, purchaseDate, pages) : original.website
+  const sellerSite = website.host === websiteHost(sellers[0]?.address) ? website :
+    context.site?.correction?.company ? context.site.correction : context.site?.shown
   const lines = customerList.lines.map(line => {
     if (!line.company) return line
     const delivery = line.source === 'delivery'
-    const target = delivery ? website : sellers.length === 1 ? sellers[0] : null
-    const exact = !line.prefix && ['store', 'confirmed', 'delivery'].includes(line.source)
+    const target = delivery ? original.website : sellers.length === 1 ? original.sellers[0] : null
     const notes = []
     if (target?.company && target.number && line.number) {
       notes.push(target.number === line.number ? '調査結果と同じ登録番号です' : '調査結果と登録番号が異なります')
     }
-    const site = context.site?.correction?.company ? context.site.correction : context.site?.shown
-    const operator = !delivery && !context.own && site?.company &&
-      ((line.number && line.number === site.number) || normalizeMerchant(line.company) === normalizeMerchant(site.company))
+    const operator = !delivery && !context.own && sellerSite?.company &&
+      ((line.number && line.number === sellerSite.number) || normalizeMerchant(line.company) === normalizeMerchant(sellerSite.company))
     if (operator) notes.push('サイト運営会社と同じです')
     const number = listPageNumber(line)
-    const registry = line.status === '無' ? 'お客様の表では適格請求書発行事業者の登録なし' :
-      line.number ? taxLine(pages.get(line.number), purchaseDate) : 'お客様の表に登録番号の記載なし'
     if (number) notes.push(taxLine(pages.get(number), purchaseDate))
-    if (oneSeller && exact && (!line.number || !invalidCheckDigit(line.number))) {
-      if (delivery) website = standingBlock(website, context.mainSite, line, registry)
-      else if (context.business === 'business' && !operator && !context.seller?.correction) {
-        sellers = [standingBlock(target, context.own ? context.site : context.seller, line, registry)]
-      }
+    if (!delivery && oneSeller && context.business === 'business' && !operator && !context.seller?.correction) {
+      sellers = [standingBlock(target, context.own ? context.site : context.seller, line, purchaseDate, pages)]
     }
     return notes.length ? { ...line, text: [line.text, ...notes].join(' · ') } : line
   })
