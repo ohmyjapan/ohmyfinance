@@ -1,5 +1,10 @@
 import type { WorkSheet } from 'xlsx'
 
+export class CustomerListError extends Error {
+  statusCode: number
+  constructor(message: string, statusCode?: number)
+}
+
 export type ListColumn = 'カード' | '楽天銀行' | 'PAYPAY銀行' | '代引き'
 export interface CustomerListRow {
   sourceRow: number

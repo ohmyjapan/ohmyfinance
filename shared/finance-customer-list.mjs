@@ -5,6 +5,14 @@ import { tNumberPattern } from './finance-company-public-research.mjs'
 const nameColumns = ['カード', '楽天銀行', 'PAYPAY銀行', '代引き']
 const headers = ['会社名', 'T番号', 'T番号7', ...nameColumns]
 
+// Only these errors may be returned to an uploader or printed by the command.
+export class CustomerListError extends Error {
+  constructor(message, statusCode = 400) {
+    super(message)
+    this.statusCode = statusCode
+  }
+}
+
 function invalidCheckDigit(number) {
   // Japanese corporate numbers put the check digit before the twelve base digits.
   let sum = 0
@@ -32,8 +40,8 @@ export function readCustomerListSheet(sheet) {
     if (headers.includes(header) && !columns.has(header)) columns.set(header, letter)
   }
   const missing = headers.filter(header => !columns.has(header))
-  if (missing.length) throw Error('Missing list headers: ' + missing.join(', '))
-  if (range.e.r > 50000) throw Error('Customer list exceeds 50000 data rows')
+  if (missing.length) throw new CustomerListError('Missing list headers: ' + missing.join(', '))
+  if (range.e.r > 50000) throw new CustomerListError('Customer list exceeds 50000 data rows', 413)
 
   const rows = []
   const counts = { read: 0, kept: 0, noName: 0, noCompany: 0 }

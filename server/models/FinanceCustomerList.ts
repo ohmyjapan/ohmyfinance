@@ -18,7 +18,7 @@ const row = new Schema({
 })
 row.index({ ownerId: 1, loadId: 1, column: 1, foldedName: 1, sourceRow: 1 })
 
-export const CustomerListLoad: mongoose.Model<any> = mongoose.models.FinanceCustomerListLoad ||
+export const CustomerListLoad: mongoose.Model<mongoose.InferSchemaType<typeof load>> = mongoose.models.FinanceCustomerListLoad ||
   mongoose.model('FinanceCustomerListLoad', load, 'financecustomerlistloads')
-export const CustomerListRow: mongoose.Model<any> = mongoose.models.FinanceCustomerListRow ||
+export const CustomerListRow: mongoose.Model<mongoose.InferSchemaType<typeof row>> = mongoose.models.FinanceCustomerListRow ||
   mongoose.model('FinanceCustomerListRow', row, 'financecustomerlistrows')
