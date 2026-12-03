@@ -66,6 +66,7 @@
               <p v-if="block.registrySource" class="text-xs text-gray-500 dark:text-gray-400">{{ block.registrySource }}</p>
             </div>
           </div>
+          <p v-if="parties.customerList" class="break-words pt-3 text-sm text-gray-700 dark:text-gray-300">{{ parties.customerList.text }}</p>
         </div>
       </section>
 

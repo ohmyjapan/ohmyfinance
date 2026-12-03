@@ -79,6 +79,7 @@
                 <div v-if="row.website" class="mt-2 space-y-0.5 break-words text-xs text-gray-700 dark:text-gray-300" data-order-parties>
                   <p>サイト: {{ row.website.shortText }}</p>
                   <p>販売者: {{ row.sellers[0]?.shortText }}<span v-if="row.sellers.length > 1"> · ほか {{ row.sellers.length - 1 }} 件</span></p>
+                  <p v-if="row.customerList?.shortText">{{ row.customerList.shortText }}</p>
                 </div>
               </div>
               <p class="text-right text-sm tabular-nums text-gray-900 dark:text-gray-100">{{ amountOf(row.values) }}</p>
@@ -131,7 +132,7 @@ const filteredRows = computed(() => {
   const q = search.value.trim().toLowerCase()
   return records.value.filter(r => filter.value === 'all' || filter.value === 'archived' ? true : filter.value === 'review' ? r.identityReview : r.values.purchaseState === filter.value)
     .filter(r => !q || [...Object.values(r.values as Record<string, string>), ...Object.values((r.extra || {}) as Record<string, string>),
-      r.website?.text, ...(r.sellers || []).map((seller: any) => seller.text)].join(' ').toLowerCase().includes(q))
+      r.website?.text, ...(r.sellers || []).map((seller: any) => seller.text), ...(r.customerList ? [r.customerList.text] : [])].join(' ').toLowerCase().includes(q))
 })
 const amountOf = (v: Record<string, string>) => v.amount === '' ? '—' : v.currency === 'JPY' && Number.isFinite(Number(v.amount)) ? '¥' + Number(v.amount).toLocaleString('ja-JP') : v.amount + ' ' + v.currency
 const stateClass = (s: string) => s === 'purchased' ? 'bg-green-100 text-green-800 dark:bg-green-500/10 dark:text-green-300' : s === 'cancelled' || s === 'refunded' ? 'bg-gray-100 text-gray-600 dark:bg-white/10 dark:text-gray-300' : 'bg-primary-main/10 text-primary-main dark:text-primary-light'

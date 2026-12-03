@@ -102,9 +102,11 @@ export const intakeActions: any[] = [
       const result = await intake.listRecords(scope.ownerId, { archived: args.archived === true })
       const query = String(args.search || '').normalize('NFKC').toLowerCase(), limit = Math.min(args.limit || 50, 100)
       const records = result.records.filter((r: any) => !query || [...Object.values(r.values || {}), r.website?.text || '',
-        ...(r.sellers || []).map((s: any) => s.text)].some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
+        ...(r.sellers || []).map((s: any) => s.text), ...(r.customerList ? [r.customerList.text] : [])]
+        .some(v => String(v).normalize('NFKC').toLowerCase().includes(query)))
       return { records: records.slice(0, limit).map((r: any) => ({ id: r.id, revision: r.revision, values: r.values, archived: r.archived, identityReview: r.identityReview,
-        ...(r.website ? { website: r.website, sellers: r.sellers } : {}) })), counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
+        ...(r.website ? { website: r.website, sellers: r.sellers } : {}), ...(r.customerList ? { customerList: r.customerList } : {}) })),
+        counts: result.counts, matchingLoadedRecords: records.length, truncated: records.length > limit, nativePopulationLimit: 5000 }
     }),
   read('get_intake_record', 'Read one owned intake record, its exact saved values, original-file provenance, revisions, history and attachments. A company/T number here is not a ledger entry or proof of tax charged.', recordArgs,
     (scope: any, args: any) => intake.readRecord(scope.ownerId, required(args.recordId, '受付')).then(async record =>
