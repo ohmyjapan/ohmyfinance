@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { digest } from '../../shared/amex.mjs'
-import { CustomerListError, readCustomerListSheet } from '../../shared/finance-customer-list.mjs'
+import { CustomerListError, indexCustomerListRows, orderCustomerList, orderStoreName, readCustomerListSheet, type ListMatchRow } from '../../shared/finance-customer-list.mjs'
+import { normalizeMerchant } from '../../shared/finance-draft.mjs'
+import { orderAddresses, websiteHost, type SellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
 import { CustomerListLoad as Loads, CustomerListRow as Rows } from '../models/FinanceCustomerList'
 import { IntakeLookupAccount } from '../models/FinanceIntakeLookup'
 
@@ -18,6 +20,34 @@ export async function requireListAccount(ownerId: string) {
 
 export function currentCustomerList(ownerId: string) {
   return Loads.findOne({ ownerId, finishedAt: { $type: 'date' } }).sort({ finishedAt: -1, _id: -1 }).lean().exec()
+}
+
+export async function addOrderCustomerLists<T>(ownerId: string, records: any[], blocks: T[],
+  businessKind: (record: any, address: string) => SellerBusinessKind) {
+  let load = await currentCustomerList(ownerId)
+  if (!load || !records.length) return blocks
+  const orders = records.map(record => ({
+    store: orderStoreName(record, orderAddresses(record).map(address => businessKind(record, address))),
+    host: websiteHost(record.values?.merchantUrl)
+  }))
+  const stores = [...new Set(orders.map(o => normalizeMerchant(o.store)).filter(Boolean))]
+  const hosts = [...new Set(orders.map(o => o.host).filter(Boolean))]
+  const names = []
+  if (stores.length) names.push({ column: 'カード', foldedName: { $in: stores } })
+  if (hosts.length) names.push({ column: '代引き', foldedName: { $in: hosts } })
+
+  while (load) {
+    const rows = names.length ? await Rows.find({ ownerId, loadId: load._id, $or: names })
+      .select('column name foldedName sourceRow company status number invalidNumber -_id').lean<ListMatchRow[]>() : []
+    // A replacement may have published and cleaned up between the two reads.
+    // Repeat against the new load so its rows and its displayed day agree.
+    const newest = await currentCustomerList(ownerId)
+    if (!load._id.equals(newest?._id)) { load = newest; continue }
+    const index = indexCustomerListRows(rows)
+    const day = new Date(load.finishedAt!.getTime() + 9 * 3600000).toISOString().slice(0, 10)
+    return blocks.map((block, i) => ({ ...block, customerList: orderCustomerList(index, orders[i].store, orders[i].host, day) }))
+  }
+  return blocks
 }
 
 async function lockReader() {

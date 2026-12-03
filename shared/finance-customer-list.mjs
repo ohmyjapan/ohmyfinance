@@ -108,3 +108,14 @@ export function customerListLine(match, source, name, day) {
   return { ...details, company: row.company, number: row.number, status: row.status, shortText,
     text: shortText + '（' + label + ': ' + row.name + ' ・ 表の更新日 ' + day + '） · ' + basis }
 }
+
+export function orderCustomerList(index, storeName, host, day) {
+  const lines = []
+  if (storeName) lines.push(customerListLine(exactListMatch(index, ['カード'], storeName), 'store', storeName, day))
+  if (host) {
+    const delivery = exactListMatch(index, ['代引き'], host)
+    if (delivery.state !== 'absent') lines.push(customerListLine(delivery, 'delivery', host, day))
+  }
+  return { day, lines, text: lines.map(line => line.text).join(' ／ ') || 'お客様の表: このお支払い方法の明細はOMFにありません',
+    shortText: lines.map(line => line.shortText).filter(Boolean).join(' ／ ') }
+}

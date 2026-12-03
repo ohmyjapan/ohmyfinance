@@ -44,3 +44,5 @@ export function indexCustomerListRows(rows: ListMatchRow[]): NameIndex
 export function exactListMatch(index: NameIndex, columns: ListColumn[], name: string): ListMatch
 export function orderStoreName(order: { values?: { merchant?: string } }, kinds: SellerBusinessKind[]): string
 export function customerListLine(match: ListMatch, source: ListSource, name: string, day: string): CustomerListLine
+export function orderCustomerList(index: NameIndex, storeName: string, host: string, day: string):
+  { day: string, lines: CustomerListLine[], text: string, shortText: string }

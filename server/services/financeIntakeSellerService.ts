@@ -7,6 +7,8 @@ import { createError } from 'h3'
 import { intakeLookupKey, ordinaryLookupState, queueIntakeLookup } from './financeIntakeLookupService'
 import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
+import { sellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
+import { addOrderCustomerLists } from './financeCustomerListService'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
@@ -285,7 +287,7 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped taxPage taxJobNumber').lean() : []
   const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
   const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
-  return records.map(record => {
+  const blocks = records.map(record => {
     const address = record.values?.merchantUrl || ''
     const mainHost = websiteHost(address), siteRow = websites.get(mainHost)
     const website = { ...websiteBlock(address, siteRow, record.values?.purchaseDate),
@@ -302,6 +304,8 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     })
     return { website, sellers }
   })
+  return addOrderCustomerLists(ownerId, records, blocks, (record, link) =>
+    sellerBusinessKind(record, link, websites.get(websiteHost(link)), byPage.get(auctionPageKey(ownerId, auctionId(link)))))
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{24}$/i.test(value)
