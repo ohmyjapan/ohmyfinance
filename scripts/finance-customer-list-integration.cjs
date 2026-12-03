@@ -536,6 +536,124 @@ async function checkPairing(ownerId, uri) {
   assert.equal(await collection('financecustomerlistpairs').countDocuments(scope), 1)
 }
 
+const waiting = '明細との照合前です', noFit = '金額と日付が一致する明細はありません'
+const noCard = 'このお支払い方法の明細はOMFにありません', several = '金額と日付が一致する明細が複数あります'
+const fitBasis = '金額と日付が一致する明細（未確認）'
+async function paymentScenario(ownerId, app) {
+  const scope = { ownerId: oid(ownerId) }, card = oid(), label = 'Invented card'
+  const id = await storeOrder(ownerId), now = new Date()
+  const records = collection('financeintakerecords'), payments = collection('financepayments')
+  await records.updateOne({ ...scope, _id: oid(id) }, { $set: { updatedAt: now } })
+  const name = 'Invented fit statement', number = 'T4000000000013'
+  await service(12).loadCustomerList({ ownerId, bytes: workbook([headers, [name, 'T', 'Invented fit company', number]]),
+    filename: 'invented.xlsx', source: 'command', apply: true })
+  const pair = async (cardAccountId = card) => collection('financecustomerlistpairs').updateOne({ ...scope, label },
+    { $set: { cardAccountId, updatedAt: new Date() } }, { upsert: true })
+  const line = { key: 'invented-fit', line: 2, purchaseDate: '2030-02-03', amount: 31, kind: 'expense', description: name }
+  const batch = async (rows, extra = {}) => collection('financeimports').insertOne({ ...scope, accountId: card, hash: String(oid()),
+    period: { start: '2030-02-01', end: '2030-03-20' }, updatedAt: new Date(), rows, ...extra })
+  const pass = () => service(12).runCustomerListPass(ownerId, require('../server/services/financeIntakeLookupService').intakeLookupKey)
+  const read = record => app.api(app.token(ownerId), 'finance-intake/records/' + (record || id) + '/seller')
+  const list = async () => (await app.api(app.token(ownerId), 'finance-intake/records')).records
+  const snapshot = () => payments.find(scope).sort({ _id: 1 }).toArray()
+  const step = async () => {
+    const before = await snapshot()
+    await pass()
+    assert.deepEqual(await snapshot(), before, 'list:10 pass wrote an allocation')
+  }
+  return { id, number, name, card, label, line, records, payments, scope, pair, batch, pass, step, read, list }
+}
+
+async function checkStoredFits(ownerId, uri, app) {
+  await checkPairing(ownerId, uri)
+  // Keep the command's count examples apart from the bidirectional fit cases.
+  const account = String(oid())
+  await listAccount(account)
+  const s = await paymentScenario(account, app)
+  await s.pair()
+  await s.batch([s.line])
+  await s.batch([s.line])
+  const paymentKey = 'card:' + s.card + ':' + s.line.key
+  const allocation = { status: 'released', target: { kind: 'intake', recordId: s.id } }
+  await s.payments.insertOne({ ...s.scope, paymentKey, kind: 'card', source: { accountId: String(s.card) }, description: s.name,
+    updatedAt: new Date(), allocations: [allocation] })
+  await s.step()
+  const first = await s.read()
+  assert.ok(first.customerList.text.includes(fitBasis), 'list:10 missing stored fit on the order')
+  assert.ok(first.customerList.text.includes('Invented fit company'))
+  assert.deepEqual((await s.list()).find(r => r.id === s.id).customerList, first.customerList, 'list:23 both shapes give the same fit')
+  assert.ok(!first.sellers[0].company)
+  const stored = await collection('financecustomerlistfits').findOne({ ...s.scope, orderId: oid(s.id), state: 'one' })
+  assert.deepEqual([stored?.paymentKey, stored?.kind, stored?.name, stored?.date, stored?.amount], [paymentKey, 'card', s.name, s.line.purchaseDate, 31])
+  assert.equal(await collection('financeintakelookups').countDocuments({ ...s.scope, type: 'number' }), 0, 'list:20 fit number never queued')
+  const rival = await storeOrder(account)
+  await s.step()
+  for (const id of [s.id, rival]) assert.ok((await s.read(id)).customerList.text.includes(several))
+  await s.records.updateOne({ ...s.scope, _id: oid(rival) }, { $set: { archived: true }, $currentDate: { updatedAt: true } })
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(fitBasis))
+  const pay = fields => s.payments.updateOne({ ...s.scope, paymentKey }, { $set: fields, $inc: { revision: 1 }, $currentDate: { updatedAt: true } })
+  await pay({ 'allocations.0.status': 'linked', 'allocations.0.target.recordId': rival })
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(noFit), 'a line already allocated elsewhere cannot fit')
+  await pay({ 'allocations.0.target.recordId': s.id, description: s.name + ' extra' })
+  const confirmed = await s.read()
+  assert.ok(confirmed.customerList.text.includes('明細名の先頭が表の明細名と一致（未確認）'))
+  assert.equal(confirmed.customerList.lines[0].source, 'confirmed', 'confirmed payment supersedes a stored fit immediately')
+  assert.ok(!confirmed.sellers[0].company)
+  await s.step()
+  assert.equal(await collection('financeintakelookups').countDocuments({ ...s.scope, type: 'number' }), 0, 'list:20 prefix number never queued')
+}
+
+async function checkFitCard(ownerId, uri, app) {
+  const s = await paymentScenario(ownerId, app)
+  await s.batch([s.line])
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(noCard), 'list:11 an unpaired order names its missing statement')
+  await s.pair(oid())
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(waiting), 'list:11 another card cannot fit')
+  await s.pair()
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(fitBasis), 'changing the pairing revisits the order')
+}
+
+async function checkFitPeriod(ownerId, uri, app) {
+  const s = await paymentScenario(ownerId, app)
+  await s.pair()
+  assert.ok((await s.read()).customerList.text.includes(waiting), 'list:12 paired order before first pass')
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(waiting))
+  await s.batch([], { period: { start: '2030-02-01', end: '2030-02-12' } })
+  await s.batch([s.line], { sourceStatus: 'pending' })
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(waiting))
+  await s.batch([{ ...s.line, kind: 'repayment' }, { ...s.line, key: 'two-days', purchaseDate: '2030-02-04' }],
+    { period: { start: '2030-02-13', end: '2030-03-05' } })
+  await s.step()
+  assert.ok((await s.read()).customerList.text.includes(noFit), 'list:12 a covered day with no eligible expense')
+  const counted = []
+  mongoose.set('debug', (name, method) => counted.push(name + '.' + method))
+  try { await s.pass() } finally { mongoose.set('debug', false) }
+  assert.equal(counted.length, 4, 'list:12 unchanged step must stop at four questions: ' + counted.join(', '))
+  console.log('list:12 unchanged pass:', counted.join(', '))
+}
+
+async function checkPaidUnder(ownerId, uri, app) {
+  const s = await paymentScenario(ownerId, app)
+  const kind = 'オークション送金リスト'
+  await s.records.updateOne({ ...s.scope, _id: oid(s.id) }, { $set: { 'extra.ファイルの種類': kind, 'values.orderId': 'invented-paying' } })
+  const child = await storeOrder(ownerId)
+  await s.records.updateOne({ ...s.scope, _id: oid(child) }, { $set: { extra: { 'ファイルの種類': kind, 'まとめ払い先': 'invented-paying' }, 'values.amount': '' } })
+  await s.pair()
+  await s.batch([s.line])
+  await s.step()
+  const detail = await s.read(child)
+  assert.ok(detail.customerList.text.includes('まとめ払い先の明細'), 'list:13 child shows the paying auction basis')
+  assert.ok(detail.customerList.text.includes(s.name))
+  assert.deepEqual((await s.list()).find(r => r.id === child).customerList, detail.customerList)
+}
+
 async function checkShortLoad(ownerId, uri) {
   const { currentCustomerList } = service(5)
   await loadEntries(ownerId, [1, 2, 3, 4])
@@ -623,7 +741,8 @@ async function main() {
     await mongoose.connect(uri)
     const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
     // The queue-priority test owns the first worker claim in this disposable database.
-    const checks = [[20, checkNumberJob], [9, checkConfirmed], [10, checkPairing], [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
+    const checks = [[20, checkNumberJob], [9, checkConfirmed], [10, checkStoredFits], [11, checkFitCard], [12, checkFitPeriod], [13, checkPaidUnder],
+      [3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [18, checkAccount], [19, checkNoList],
       [22, checkAnchors], [23, checkOrderShapes], [24, checkSearch], [5000, measureOrderList]]
       .filter(([id]) => selected ? selected.includes(String(id)) : id !== 5000)
     async function run(groups, app) {
@@ -641,7 +760,7 @@ async function main() {
     }
     await run(checks.filter(([id]) => [9, 20].includes(id)))
     const remaining = checks.filter(([id]) => ![9, 20].includes(id))
-    if (remaining.some(([id]) => [4, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
+    if (remaining.some(([id]) => [4, 10, 11, 12, 13, 18, 19, 23, 24, 5000].includes(id))) await withApp(uri, app => run(remaining, app))
     else await run(remaining)
   } finally {
     await mongoose.disconnect()
