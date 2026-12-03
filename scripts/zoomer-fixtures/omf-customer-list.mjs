@@ -1,0 +1,69 @@
+// Run through the hub with --run-fixture omf-customer-list.mjs --cwd <OMF worktree>.
+// Run the controls on an owned MongoDB, then restore each defect in a disposable
+// copy and require its named assertion. No account or file from outside the test is used.
+import { execFile } from 'node:child_process'
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../../', import.meta.url))
+const service = 'server/services/financeCustomerListService.ts'
+const integration = 'scripts/finance-customer-list-integration.cjs'
+const unit = 'scripts/finance-customer-list.test.mjs'
+const files = [service, integration, unit, 'shared/finance-customer-list.mjs', 'shared/finance-customer-list.d.mts',
+  'server/models/FinanceCustomerList.ts', 'scripts/manage-customer-list.ts']
+export const timeoutMs = 300000
+
+function run(cwd, args, checks = '') {
+  return new Promise(resolve => execFile(process.execPath, args, { cwd, windowsHide: true, timeout: 120000,
+    env: { ...process.env, MONGO_URI: '', MONGODB_URI: '', NUXT_MONGO_URI: '', OMF_CUSTOMER_LIST_CHECKS: checks }
+  }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, text: stdout + stderr })))
+}
+
+export default {
+  name: 'omf-customer-list',
+  covers: files,
+  async run() {
+    const notes = []
+    let executed = false
+    const dir = await mkdtemp(path.join(tmpdir(), 'omf-customer-list-fixture-'))
+    const modules = path.join(dir, 'node_modules')
+    let linked = false
+    try {
+      const pure = await run(root, ['--test', '--test-reporter=tap', unit])
+      if (pure.code !== 0 || !/# pass [1-9]/.test(pure.text) || !/# skipped 0/.test(pure.text)) throw Error('unit control: ' + pure.text)
+      notes.push('unit control: ' + pure.text.match(/# pass \d+/)[0])
+      const control = await run(root, [integration])
+      notes.push(control.text.trim())
+      if (control.code !== 0 || [3, 4, 5, 22].some(id => !control.text.split(/\r?\n/).includes('PASS list:' + id))) {
+        throw Error('integration control did not complete')
+      }
+      executed = true
+      // Use the installed dependencies. Unlink the junction before removing the copy.
+      await symlink(path.join(root, 'node_modules'), modules, process.platform === 'win32' ? 'junction' : 'dir')
+      linked = true
+      for (const file of [...files, 'shared/amex.mjs', 'shared/finance-draft.mjs', 'shared/finance-company-public-research.mjs',
+        'server/models/FinanceIntakeLookup.ts', 'server/models/User.ts']) {
+        await mkdir(path.dirname(path.join(dir, file)), { recursive: true })
+        await cp(path.join(root, file), path.join(dir, file))
+      }
+      const target = path.join(dir, service)
+      const original = await readFile(target, 'utf8')
+      const anchor = 'if (tooSmall && !smaller)'
+      if (original.split(anchor).length !== 2) throw Error('short-load guard must occur once')
+      await writeFile(target, original.replace(anchor, 'if (false)'))
+      const mutant = await run(dir, [integration], '5')
+      const failure = mutant.text.split(/\r?\n/).find(line => line.startsWith('FAIL list:5') && line.includes('list:5 short load accepted'))
+      if (mutant.code !== 1 || !failure) throw Error('short load accepted: named assertion did not fail: ' + mutant.text)
+      notes.push('short load accepted: ' + failure)
+      return { pass: true, databaseCoverage: { executed, ownedProcess: executed }, message: notes.join('\n') }
+    } catch (error) {
+      notes.push(error.message)
+      return { pass: false, databaseCoverage: { executed, ownedProcess: executed }, message: notes.join('\n') }
+    } finally {
+      if (linked) await unlink(modules)
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }
+}

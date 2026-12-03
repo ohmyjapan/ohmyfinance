@@ -139,13 +139,63 @@ async function checkShortLoad(ownerId, uri) {
   } finally { await fs.rm(dir, { recursive: true, force: true }) }
 }
 
+// Read the literals out of the unchanged fixture source. Each defect keeps its own
+// target (compiled chunks or shared seller module), including the regex anchors.
+async function checkAnchors() {
+  const ts = require('typescript')
+  const root = path.resolve(__dirname, '..')
+  const built = path.join(root, '.output/server/chunks')
+  const chunks = []
+  for (const name of await fs.readdir(built, { recursive: true })) {
+    if (name.endsWith('.mjs')) chunks.push(await fs.readFile(path.join(built, name), 'utf8'))
+  }
+  assert.ok(chunks.length, 'build the app before the anchor check')
+  const shared = [await fs.readFile(path.join(root, 'shared/finance-intake-sellers.mjs'), 'utf8')]
+  for (const [fixture, expected] of [['omf-intake-lookups', 50], ['omf-navi-intake', 3]]) {
+    const source = await fs.readFile(path.join(root, 'scripts/zoomer-fixtures', fixture + '.mjs'), 'utf8')
+    const tree = ts.createSourceFile('fixture.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+    let checked = 0
+    function once(label, literal, files) {
+      let anchor = literal.text
+      if (ts.isRegularExpressionLiteral(literal)) {
+        const end = anchor.lastIndexOf('/')
+        anchor = new RegExp(anchor.slice(1, end), anchor.slice(end + 1))
+      } else assert.ok(ts.isStringLiteral(literal), 'unknown anchor expression for ' + label)
+      const count = files.reduce((n, text) => n + (typeof anchor === 'string'
+        ? text.split(anchor).length - 1 : (text.match(anchor) || []).length), 0)
+      assert.equal(count, 1, fixture + ' / ' + label + ' / ' + String(anchor) + ' occurs ' + count + ' times')
+      checked++
+    }
+    function walk(node) {
+      if (ts.isObjectLiteralExpression(node)) {
+        const property = key => node.properties.find(p => p.name?.text === key)?.initializer
+        if (property('anchor')) once(property('name').text, property('anchor'), chunks)
+      }
+      if (ts.isForOfStatement(node) && ts.isArrayLiteralExpression(node.expression)) {
+        const binding = node.initializer.declarations?.[0]?.name
+        const names = binding?.elements?.map(e => e.name?.text) || []
+        if (names.includes('anchor')) {
+          for (const tuple of node.expression.elements) {
+            once(tuple.elements[names.indexOf('name')].text, tuple.elements[names.indexOf('anchor')],
+              fixture === 'omf-intake-lookups' ? shared : chunks)
+          }
+        }
+      }
+      ts.forEachChild(node, walk)
+    }
+    walk(tree)
+    assert.equal(checked, expected, fixture + ' anchor inventory')
+    console.log('PASS list:22 ' + fixture + ' all ' + checked + ' fixture anchors occur exactly once')
+  }
+}
+
 async function main() {
   const mongo = await MongoMemoryServer.create({ instance: { ip: '127.0.0.1', dbName: 'customer_list_checks' } })
   try {
     await mongoose.connect(mongo.getUri())
     const { IntakeLookupAccount } = require('../server/models/FinanceIntakeLookup')
-    const selected = process.env.OMF_CUSTOMER_LIST_CHECKS?.split(',')
-    for (const [id, check] of [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad]]) {
+    const selected = process.env.OMF_CUSTOMER_LIST_CHECKS ? process.env.OMF_CUSTOMER_LIST_CHECKS.split(',') : null
+    for (const [id, check] of [[3, checkHeaders], [4, checkReplace], [5, checkShortLoad], [22, checkAnchors]]) {
       if (selected && !selected.includes(String(id))) continue
       const ownerId = new mongoose.Types.ObjectId()
       await mongoose.connection.db.collection('users').insertOne({ _id: ownerId, email: 'test' + id + '@example.invalid' })
