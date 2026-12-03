@@ -272,6 +272,7 @@ test('list:7 a statement can match its longest list name followed by a space', (
   assert.equal(prefix.company, 'Invented Studio', 'list:7 longest spaced prefix')
   assert.equal(prefix.prefix, true)
   assert.ok(prefix.text.includes('明細名の先頭が表の明細名と一致（未確認）'))
+  assert.ok(prefix.shortText.includes('未確認'), 'list:7 mark a prefix unconfirmed on the compact order list')
   assert.ok(prefix.text.includes('Sample 12   next'), 'display the full payment snapshot')
   assert.equal(list.listPageNumber(prefix), '')
   assert.equal(read('Sample 12only', [entry()]).company, undefined, 'list:7 prefix without a space')

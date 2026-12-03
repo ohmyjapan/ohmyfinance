@@ -200,6 +200,10 @@ async function checkOrderShapes(ownerId, uri, app) {
   const read = route => app.api(app.token(ownerId), route)
   const host = ['irrelevant card name', 'T', 'Invented delivery company', 'T6000000000011', 'https://jp.mercari.com/another']
   await service(23).loadCustomerList({ ownerId, bytes: workbook([headers, row(11), host]), filename: 'invented.xlsx', source: 'command', apply: true })
+  const registryHost = 'www.invoice-kohyo.nta.go.jp'
+  const numberKey = require('../server/services/financeIntakeLookupService').intakeLookupKey(ownerId, 'number', registryHost, host[3])
+  await collection('financeintakelookups').insertOne({ ownerId: oid(ownerId), key: numberKey, type: 'number', host: registryHost,
+    shown: { number: host[3] }, taxPage: { number: host[3], state: 'absent', day: '2030-02-03' }, state: 'ready' })
   const detail = await read('finance-intake/records/' + id + '/seller')
   const { answer, reads } = await profileListReads(() => read('finance-intake/records'))
   assert.ok(detail.customerList, 'list:23 no list line from the stored order')
@@ -208,6 +212,7 @@ async function checkOrderShapes(ownerId, uri, app) {
   assert.equal(reads.filter(r => r.find === 'financecustomerlistrows').length, 1, 'one row query for stores and hosts')
   assert.equal(detail.sellers[0].company, 'Invented company 11', 'list:23 store match stands in the seller block')
   assert.equal(detail.website.company, 'Invented delivery company')
+  assert.match(detail.website.registryLine, /この番号はありません/, 'list:23 delivery block keeps its existing registry result')
   assert.deepEqual(answer.records[0].sellers, detail.sellers)
 }
 
@@ -643,6 +648,7 @@ async function checkStoredFits(ownerId, uri, app) {
   const first = await s.read()
   assert.ok(first.customerList.text.includes(fitBasis), 'list:10 missing stored fit on the order')
   assert.ok(first.customerList.text.includes('Invented fit company'))
+  assert.match(first.customerList.shortText, /未確認/, 'list:10 the compact order list marks a fit unconfirmed')
   assert.deepEqual((await s.list()).find(r => r.id === s.id).customerList, first.customerList, 'list:23 both shapes give the same fit')
   assert.ok(!first.sellers[0].company)
   assert.deepEqual(first.sellers, beforeFit)
