@@ -175,6 +175,30 @@ test('intake research tools preserve extracted PDF evidence without requesting a
   } finally { await rm(directory,{recursive:true,force:true}); }
 });
 
+// Plan omf-known-number-no-lookup-20261204 leg 16: only a PDF the page reader fetched from a public address is marked.
+// A mail attachment also has an https address, so the mark, not the address, tells the server which document is public.
+test('intake research tools mark a PDF read from a public page and leave a mail attachment unmarked', async t => {
+  const ResearchTools = await researchToolsClass(), directory = await mkdtemp(path.join(os.tmpdir(),'omf-intake-tools-'));
+  const bytes = Buffer.from('%PDF-1.4\nfictional fixture'), config = {baseUrl:'https://omf.example.invalid',token:'fictional-worker-token'};
+  const address = 'https://merchant.example.invalid/docs/invoice.pdf';
+  t.mock.method(globalThis,'fetch',async () => Response.json({success:true}));
+  const tools = new ResearchTools(config,{id:'fictional-intake',mode:'intake',lease:'fictional-lease',sources:[]},directory,{
+    get:async url => ({bytes,mimeType:'application/pdf',url}),
+    extract:async () => ({pages:[{page:1,text:'Fictional company T1234567890123'}],records:[]})
+  });
+  tools.gmail = {users:{messages:{attachments:{get:async () => ({data:{data:bytes.toString('base64url')}})}}}};
+  tools.attachments.set('fictional-message:fictional-attachment',{messageId:'fictional-message',attachmentId:'fictional-attachment',mimeType:'application/pdf',name:'receipt.pdf'});
+  try {
+    const page = await tools.call('read_page',{url:address});
+    assert.deepEqual([page.kind,page.url,page.publicPage],['document',address,true],'intake-tools:public-pdf-marked');
+    const attachment = await tools.call('read_attachment',{messageId:'fictional-message',attachmentId:'fictional-attachment'});
+    assert.equal(attachment.kind,'document');assert.match(attachment.url,/^https:\/\/mail\.google\.com\//);
+    assert.ok(!('publicPage' in attachment),'intake-tools:attachment-unmarked');
+    const saved = JSON.parse(await readFile(path.join(directory,'evidence.json'),'utf8')).sources;
+    assert.deepEqual(saved.map(source => source.publicPage),[true,undefined],'the mark is written to the evidence file the worker reads');
+  } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
 test('intake research tools send progress to the intake route with the lease', async t => {
   const ResearchTools = await researchToolsClass(), calls = [];
   t.mock.method(globalThis,'fetch',async (url,options) => {calls.push({url,options});return Response.json({success:true});});

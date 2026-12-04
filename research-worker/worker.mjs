@@ -58,7 +58,8 @@ export class ResearchWorker {
    await fs.writeFile(path.join(dir,'interpreter.json'),String(output));
    const raw=JSON.parse(output);for(const model of Object.keys(raw.modelUsage||{}))models.add(model);if(raw.is_error)throw Error('Research interpreter error');
    let evidence;try{evidence=JSON.parse(await fs.readFile(path.join(dir,'evidence.json'),'utf8'))}catch{evidence={sources:job.sources,registry:null}}
-   stage='evidence_invalid';sources=validateSources(evidence.sources);stage='output_invalid';let report=raw.structured_output||JSON.parse(raw.result||'{}');
+   // validateSources keeps the known fields only. Put the public-PDF mark of read_page back on the validated documents.
+   stage='evidence_invalid';sources=validateSources(evidence.sources);const publicPages=new Set(evidence.sources.filter(s=>s.kind==='document'&&s.publicPage===true).map(s=>s.id));sources=sources.map(s=>s.kind==='document'&&publicPages.has(s.id)?{...s,publicPage:true}:s);stage='output_invalid';let report=raw.structured_output||JSON.parse(raw.result||'{}');
    const noTools=(schema,prompt)=>['-p','--model',accountantModel,'--effort',accountantEffort,'--output-format','json','--json-schema',JSON.stringify(schema),'--tools','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources','','--settings','{"disableAllHooks":true}','--no-session-persistence','--max-turns','3','--system-prompt',prompt];
    const check=async(attempt)=>{
     stage='output_invalid';validateReport(report,job.context,sources);

@@ -25,8 +25,22 @@ export interface DisplayRow {
   correction?: Identity & { day?: string, at?: Date, private?: boolean, business?: boolean, reread?: boolean, kind?: string }
   finishedAt?: Date
   taxJobNumber?: string
+  siteRetried?: boolean
+  // Set by withKnown on a row that stands for an entry of the store of known numbers.
+  known?: { pool: KnownPool, day?: string, own: boolean }
+}
+export type KnownPool = 'confirmed' | 'list'
+export interface KnownEntry extends Identity {
+  pool: KnownPool
+  kind?: string
+  sources?: string[]
+  day?: string
+  own?: boolean
+  taxPage?: TaxPage
 }
 export interface OrderPartyBlock extends Identity {
+  // Present only on a block answered from the store of known numbers.
+  pool?: KnownPool
   host?: string
   merchant?: string
   shopName?: string
@@ -66,8 +80,10 @@ export function sellerBusinessKind(order: Order, address: string, website?: Disp
   auctionPage?: { state?: string } | null): SellerBusinessKind
 export const workerFailures: readonly string[]
 export function failureText(code: string): string
+export function sameSite(lookupHost: string, pageHost: string): boolean
 export function sortLookupResult(input: { type: 'website' | 'seller', host: string, report: Report, sources: Source[], day: string,
   website?: Identity | null }): { kind: WebsiteKind | SellerKind | '', shown: LookupDisplay }
+export function withKnown<T extends DisplayRow>(row: T | null | undefined, entry?: KnownEntry | null): T | DisplayRow | null | undefined
 export function websiteBlock(address: string, row?: DisplayRow | null, purchaseDate?: string): OrderPartyBlock
 export function sellerBlock(order: Order, address: string, website?: DisplayRow | null, seller?: DisplayRow | null,
   auctionPage?: { state?: string, reason?: string, day?: string, retryable?: boolean } | null): OrderPartyBlock

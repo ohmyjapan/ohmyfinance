@@ -52,6 +52,34 @@ test('lookups:23 read the current registration fields in captured tax-office tex
   }
 })
 
+// The tax office prints the number with a space between its characters. A number proved only by
+// that line stays on the order; the company name and the site kind are still read letter for letter.
+test('known numbers: a number quoted from the spaced tax-office line is kept on the order', async () => {
+  const { sortLookupResult, taxPageAddress } = await rules()
+  const number = 'T1234567800001', name = '株式会社架空小径', spaced = [...number].join(' ')
+  const taxText = ['登録番号で検索', name + 'の情報', '最新情報', '登録番号', spaced, '氏名又は名称', name,
+    '登録年月日', '令和5年10月1日', '本店又は主たる事務所の所在地', '架空市', '最終更新年月日', '令和6年2月29日', '履歴情報'].join('\n')
+  const sources = [
+    { id: 'shop', kind: 'web', url, text: name + ' が販売します。' },
+    { id: 'registry', kind: 'web', url: taxPageAddress(number), text: taxText, capturedAt: '2024-12-15T00:00:00Z' }
+  ]
+  const shown = (invoiceNumber, quote, legalName = name) => sortLookupResult({ type: 'seller', host: new URL(url).host, sources, day,
+    report: { supplier: { legalName, invoiceNumber, citations: [{ sourceId: 'shop', quote: legalName }, { sourceId: 'registry', quote }] } } }).shown
+  assert.deepEqual([shown(number, spaced).company, shown(number, spaced).number], [name, number], 'number quoted from the spaced line')
+  assert.deepEqual(shown(number, spaced).sources, [url], 'the tax office is credited separately')
+  assert.equal(shown(number, '登録番号\n' + spaced + '\n氏名又は名称').number, number, 'a quote of several lines')
+  // The same line does not prove another number, and a quote that is not on the page proves nothing.
+  assert.deepEqual([shown('T1234567800002', spaced).company, shown('T1234567800002', spaced).number], [name, ''], 'a spaced different number')
+  assert.equal(shown(number, spaced + ' 9').number, '', 'quote not on the captured page')
+  assert.equal(shown(number, '登録番号').number, '', 'number in no quote')
+  // The company name stays letter for letter: a page that prints the name spaced does not prove it.
+  const spacedName = [...name].join(' ')
+  const onlySpaced = sortLookupResult({ type: 'seller', host: new URL(url).host, day,
+    sources: [{ id: 'shop', kind: 'web', url, text: spacedName }, sources[1]],
+    report: { supplier: { legalName: name, invoiceNumber: number, citations: [{ sourceId: 'shop', quote: spacedName }, { sourceId: 'registry', quote: spaced }] } } }).shown
+  assert.equal(onlySpaced.state, 'no-company')
+})
+
 test('lookups:21 canonical auction address and case-sensitive ID', async () => {
   const { auctionId } = await rules()
   for (const suffix of ['', '/', '?variant=2', '/?variant=2#detail', '#detail']) assert.equal(auctionId(auction + suffix), 'Test1')
@@ -143,9 +171,16 @@ test('lookups:15 website and seller display states', async () => {
 test('lookups:15 kinds and failure reasons', async () => {
   const { sellerTarget, failureText } = await rules()
   for (const [kind, decision] of [['自社販売', 'own'], ['出店者が販売', 'item'], ['個人が出品', 'site-private'],
-    ['出店者と個人', 'item'], ['', 'item']]) {
+    ['出店者と個人', 'item'], ['', 'waiting-site']]) {
     assert.equal(sellerTarget(record(), url, { state: 'ready', kind }).kind, decision, kind)
   }
+  // A site without a kind never fans out to one lookup per product page, whatever its state.
+  for (const website of [{ state: 'failed', failure: 'page_unreadable', shown: { state: 'failed', failure: 'page_unreadable' } },
+    { state: 'ready', shown: { state: 'found', company: '株式会社架空空色', number: 'T1234567800001' } },
+    { state: 'ready', shown: { state: 'no-company', day } }, { state: 'queued' }]) {
+    assert.equal(sellerTarget(record(), url, website).kind, 'waiting-site', website.state + ' site without a kind')
+  }
+  assert.equal(sellerTarget(record(), 'https://jp.mercari.com/shops/product/Invented', { state: 'failed' }).kind, 'item', 'a ruled marketplace keeps its rule')
   for (const [codes, reason] of [
     [['interpreter_failed', 'delivery_failed'], '調査担当を実行できませんでした'],
     [['timed_out', 'worker_lost'], '制限時間を過ぎました'],
@@ -155,4 +190,89 @@ test('lookups:15 kinds and failure reasons', async () => {
     [['page_unreadable'], 'ページを読めませんでした']
   ]) for (const code of codes) assert.equal(failureText(code), '調査できませんでした（' + reason + '）', code)
   assert.equal(failureText('invented-unknown'), '調査できませんでした')
+})
+
+test('known numbers: the seller line of a site without a kind says why its items wait', async () => {
+  const { sellerBlock } = await rules()
+  const found = { state: 'ready', shown: { state: 'found', day, company: '株式会社架空空色', number: 'T1234567800001' } }
+  const line = website => sellerBlock(record(), url, website, null, null)
+  assert.equal(line({ state: 'failed', failure: 'page_unreadable', shown: { state: 'failed', failure: 'page_unreadable' } }).status,
+    '調査できませんでした（ページを読めませんでした）')
+  assert.deepEqual(line({ state: 'failed', failure: 'worker_lost' }).notes, ['次回の定期処理でもう一度調べます'])
+  assert.deepEqual([line(found).status, line(found).notes], ['販売者の種別を確認できませんでした', ['次回の定期処理でもう一度調べます']])
+  assert.deepEqual(line({ ...found, siteRetried: true }).notes, [], 'no second retry is promised')
+  // The tax-office page of a found number is read as a follow-up job on the same row.
+  assert.equal(line({ ...found, state: 'queued', taxJobNumber: 'T1234567800001' }).status, '販売者の種別を確認できませんでした')
+  assert.equal(line({ ...found, state: 'queued', siteRetried: true }).status, 'サイトを調査中', 'the retry itself is a search')
+  assert.equal(line({ state: 'working' }).status, 'サイトを調査中')
+  assert.equal(line(found).company, undefined, 'the site company is not offered as the seller')
+})
+
+test('known numbers: a stored entry stands in unless the row holds its own answer', async () => {
+  const { withKnown, websiteBlock, sellerBlock, sellerTarget } = await rules()
+  const entry = { pool: 'confirmed', company: '株式会社架空空色', number: 'T1234567800001', kind: '自社販売', sources: [url], day, own: false }
+  assert.equal(withKnown(undefined, undefined), undefined)
+  const queued = { state: 'queued' }
+  assert.equal(withKnown(queued, null), queued, 'no entry leaves the row as it is')
+  for (const row of [undefined, queued, { state: 'working' }, { state: 'failed', failure: 'page_unreadable', shown: { state: 'failed', failure: 'page_unreadable' } },
+    { state: 'ready', shown: { state: 'no-company', day } }]) {
+    const block = websiteBlock(url, withKnown(row, entry))
+    assert.deepEqual([block.company, block.number, block.pool, block.sources], [entry.company, entry.number, 'confirmed', [url]], row?.state || 'no row')
+    assert.deepEqual(block.notes, ['保存済みの番号（調査日 ' + day + '）'])
+    assert.equal(sellerTarget(record(), url, withKnown(row, entry)).kind, 'own')
+  }
+  const corrected = { state: 'ready', correction: { company: '訂正商会', number: '', day } }
+  const privateRuling = { state: 'ready', shown: { state: 'private', day } }
+  const foundElsewhere = { state: 'ready', kind: '出店者が販売', shown: { state: 'found', day, company: '別の架空会社', number: 'T1234567800002' } }
+  for (const row of [corrected, privateRuling, foundElsewhere, { state: 'queued', correction: { kind: '個人が出品' } }]) {
+    assert.equal(withKnown(row, entry), row, 'the account’s own answer wins')
+    assert.equal(websiteBlock(url, withKnown(row, entry)).pool, undefined)
+  }
+  // A winning row without a kind takes the stored kind only when both show the same number.
+  const kindless = { state: 'ready', shown: { state: 'found', day, company: entry.company, number: entry.number } }
+  assert.equal(withKnown(kindless, entry).kind, '自社販売')
+  assert.equal(withKnown(kindless, entry).known, undefined)
+  assert.equal(withKnown({ ...kindless, shown: { ...kindless.shown, number: 'T1234567800002' } }, entry).kind, undefined)
+  // The list wording depends on whose list answered; a list site was never searched.
+  const listed = { ...entry, pool: 'list' }
+  assert.deepEqual(websiteBlock(url, withKnown(undefined, { ...listed, own: true })).notes, ['お客様の表より'])
+  assert.deepEqual(websiteBlock(url, withKnown(undefined, listed)).notes, ['保存済みの番号（銀行・カードの表）'])
+  assert.deepEqual(sellerBlock(record(), url, withKnown(undefined, listed), null, null).notes, ['保存済みの番号（銀行・カードの表）'])
+  assert.deepEqual(sellerBlock(record(), url, withKnown(undefined, entry), null, null).notes,
+    ['保存済みの番号（調査日 ' + day + '）', 'サイトの調査結果: 自社販売'])
+  // A block that is not backed by the store keeps exactly its fields.
+  const own = { state: 'ready', kind: '自社販売', shown: { state: 'found', day, company: entry.company, number: entry.number, sources: [url] } }
+  assert.ok(!('pool' in websiteBlock(url, own)))
+  // A stored seller stands in for a waiting seller row, with the tax-office page the account read.
+  const taxPage = { state: 'registered', number: entry.number, name: entry.company, registered: '2023-10-01', updated: '2024-02-29', day: '2024-12-15', url }
+  const seller = sellerBlock(record(), url, site, withKnown(queued, { ...entry, kind: '事業者', taxPage }), null)
+  assert.deepEqual([seller.company, seller.pool], [entry.company, 'confirmed'])
+  assert.match(seller.registryLine, /登録あり/)
+})
+
+test('known numbers: a site kind may be quoted from the same site only', async () => {
+  const { sameSite, sortLookupResult } = await rules()
+  for (const [lookup, page, same] of [
+    ['shop.example.invalid', 'shop.example.invalid', true],
+    ['shop.mall.example.invalid', 'mall.example.invalid', true], ['mall.example.invalid', 'help.mall.example.invalid', true],
+    ['shop.mall.example.invalid', 'www.mall.example.invalid', true],
+    ['shop.mall.example.invalid', 'other.mall.example.invalid', false], ['shop.example.invalid', 'elsewhere.example.invalid', false],
+    ['mall.co.jp', 'help.mall.co.jp', true], ['shop.mall.co.jp', 'www.mall.co.jp', true],
+    ['one.co.jp', 'two.co.jp', false], ['one.co.jp', 'www.co.jp', false], ['one.co.jp', 'co.jp', false],
+    ['one.example', 'example', false], ['', 'shop.example.invalid', false]
+  ]) assert.equal(sameSite(lookup, page), same, lookup + ' / ' + page)
+  const result = pageHost => sortLookupResult({ type: 'website', host: 'shop.mall.example.invalid', day, sources: [
+    { id: 'guide', kind: 'web', url: 'https://' + pageHost + '/guide', text: '各店舗が販売します。' }
+  ], report: { findings: [{ field: 'companyInfo', basis: 'reasoned', value: '出店者が販売', citations: [{ sourceId: 'guide', quote: '各店舗が販売します。' }] }] } }).kind
+  assert.equal(result('mall.example.invalid'), '出店者が販売')
+  assert.equal(result('www.mall.example.invalid'), '出店者が販売')
+  assert.equal(result('other.mall.example.invalid'), '')
+  // A PDF the worker read from a public address can carry the number; the page still carries the name.
+  const number = 'T1234567800001', name = '株式会社架空空色', pdf = 'https://shop.mall.example.invalid/docs/invoice.pdf'
+  const { shown } = sortLookupResult({ type: 'website', host: 'shop.mall.example.invalid', day, sources: [
+    { id: 'page', kind: 'web', url: 'https://shop.mall.example.invalid/company', text: name },
+    { id: 'pdf', kind: 'document', url: pdf, text: '登録番号 ' + number }
+  ], report: { supplier: { legalName: name, shopName: '', invoiceNumber: number,
+    citations: [{ sourceId: 'page', quote: name }, { sourceId: 'pdf', quote: number }] } } })
+  assert.deepEqual([shown.company, shown.number, shown.sources.includes(pdf)], [name, number, true])
 })

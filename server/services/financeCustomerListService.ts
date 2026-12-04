@@ -77,6 +77,37 @@ async function matchingRows(ownerId: string, load: PublishedLoad, names: NameQue
     .select('column name foldedName sourceRow company status number invalidNumber -_id').lean<ListMatchRow[]>() : []
 }
 
+// The site rows (代引き) of every listed account's current list, read for the one store of
+// known numbers. A host answers only when all of its rows agree and carry a company and
+// a usable number. The list section of an order still reads the account's own list above.
+export type KnownListAnswer = { company: string, number: string, loadIds: Types.ObjectId[], sourceRow: number, day: string }
+export async function listKnownAnswers(hosts: string[]) {
+  const answers = new Map<string, KnownListAnswer>()
+  if (!hosts.length) return answers
+  const owners = await IntakeLookupAccount.distinct('ownerId', { key: /^account:/ })
+  const loads = owners.length ? await Loads.aggregate<{ _id: Types.ObjectId, loadId: Types.ObjectId, finishedAt: Date }>([
+    { $match: { ownerId: { $in: owners }, finishedAt: { $type: 'date' } } },
+    { $sort: { ownerId: 1, finishedAt: -1, _id: -1 } },
+    { $group: { _id: '$ownerId', loadId: { $first: '$_id' }, finishedAt: { $first: '$finishedAt' } } }
+  ]) : []
+  if (!loads.length) return answers
+  const rows = await Rows.find({ $or: loads.map(load => ({ ownerId: load._id, loadId: load.loadId, column: '代引き', foldedName: { $in: hosts } })) })
+    .select('loadId column name foldedName sourceRow company status number invalidNumber -_id').lean<(ListMatchRow & { loadId: Types.ObjectId })[]>()
+  const index = indexCustomerListRows(rows)
+  const finished = new Map(loads.map(load => [String(load.loadId), load.finishedAt]))
+  for (const host of hosts) {
+    const match = exactListMatch(index, ['代引き'], host)
+    if (match.state !== 'matched' || !match.row.company || ['無', '対象外'].includes(match.row.status)) continue
+    const number = usableListNumber(match.row)
+    if (!number) continue
+    const agreeing = rows.filter(row => row.foldedName === host)
+    const loadIds = [...new Map(agreeing.map(row => [String(row.loadId), row.loadId])).values()]
+    const newest = Math.max(...loadIds.map(id => +finished.get(String(id))!))
+    answers.set(host, { company: match.row.company, number, loadIds, sourceRow: match.row.sourceRow, day: loadDay(new Date(newest)) })
+  }
+  return answers
+}
+
 const registryHost = new URL(taxPageAddress('')).hostname
 type LookupKey = (ownerId: string, type: 'number', host: string, identity: string) => string
 

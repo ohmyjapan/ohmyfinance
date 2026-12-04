@@ -16,6 +16,47 @@ test('a T-number needs a literal captured source, not a model assertion',()=>{
  assert.throws(()=>validateReport(report('invoiceNumber','T1234567890124',s.text),context,[s]));
  assert.throws(()=>validateReport(report('invoiceNumber','T1234567890123','unseen evidence'),context,[s]));
 });
+// The tax office's page prints the number with a space between its characters. The proof may show the
+// same T and the same 13 digits with same-line spaces between them; the answer itself stays unspaced.
+const spacedNumber='T1234567800001',spacedLine=[...spacedNumber].join(' ');
+const supplierReport=(invoiceNumber,quote)=>({summary:'Evidence candidate',question:'',findings:[],supplier:{shopName:'Synthetic shop',legalName:'Synthetic Co',invoiceNumber,citations:[{sourceId:'s1',quote:'Synthetic Co'},{sourceId:'s1',quote}]}});
+const taxPageText=line=>['Synthetic Co','登録番号',line,'氏名又は名称'].join('\n');
+test('a T-number shown with same-line spaces between its characters is literal evidence for the same digits',()=>{
+ for(const [label,line] of [['half-width',spacedLine],['full-width',[...spacedNumber].join('　')],['tab',[...spacedNumber].join('\t')],
+  ['no-break',[...spacedNumber].join(' ')],['grouped','T 1234 5678 0000 1'],['after the T only','T 1234567800001'],['inside a sentence','登録番号 '+spacedLine+' です']]){
+  const s=source('web',taxPageText(line));
+  assert.equal(validateReport(report('invoiceNumber',spacedNumber,line),context,[s]).findings[0].value,spacedNumber,'finding: '+label);
+  assert.equal(validateReport(supplierReport(spacedNumber,line),context,[s]).supplier.invoiceNumber,spacedNumber,'supplier: '+label);
+ }
+ // A date on the next line is not a continuation of the number.
+ const dated=source('web',taxPageText(spacedLine+'\n2023 年 10 月 1 日'));
+ assert.equal(validateReport(supplierReport(spacedNumber,spacedLine+'\n2023 年 10 月 1 日'),context,[dated]).supplier.invoiceNumber,spacedNumber);
+});
+test('a spaced T-number proof still needs the same digits on one line, and the answer itself stays unspaced',()=>{
+ const both=(label,value,quote,text=quote)=>{
+  const s=source('web',taxPageText(text));
+  assert.throws(()=>validateReport(report('invoiceNumber',value,quote),context,[s]),'finding: '+label);
+  assert.throws(()=>validateReport(supplierReport(value,quote),context,[s]),'supplier: '+label);
+ };
+ const digits=spacedNumber.slice(1);
+ for(const [label,quote] of [
+  ['one digit different',[...'T1234567800002'].join(' ')],['number in no quote','登録番号'],
+  ['14th digit after a space',spacedLine+' 9'],['14th digit after a tab',spacedLine+'\t9'],['14th digit touching',spacedLine+'9'],
+  ['line break between digits','T 1 2 3 4 5 6 7\n8 0 0 0 0 1'],['hyphens','T1234-5678-0000-1'],['replacement character','T123456�7800001'],
+  ['control character','T123456\u00017800001'],['zero-width space','T1234​567800001'],['full-width digits','Ｔ'+[...digits].map(d=>String.fromCharCode(d.charCodeAt(0)+0xfee0)).join(' ')],
+  ['small t','t'+[...digits].map(d=>' '+d).join('')],['letter touching the T','XT 1 2 3 4 5 6 7 8 0 0 0 0 1'],['digit touching the T','1T 1 2 3 4 5 6 7 8 0 0 0 0 1'],
+  ['twelve digits','T 1 2 3 4 5 6 7 8 0 0 0 0']
+ ])both(label,spacedNumber,quote);
+ // The quote must still be an exact piece of the captured page.
+ both('quote not on the captured page',spacedNumber,spacedLine,'T 1 2 3 4 5 6 7 8 0 0 0 0 2');
+ // Spaces or a small t in the answer's own number are a bad value, whatever the page shows.
+ both('answer written with spaces',spacedLine,spacedLine);
+ both('answer with a small t','t'+digits,'t'+digits);
+ // The refusal keeps its text: the worker's correction step and the lookup receiver read it.
+ const s=source('web',taxPageText([...'T1234567800002'].join(' ')));
+ assert.throws(()=>validateReport(report('invoiceNumber',spacedNumber,s.text),context,[s]),{message:'Invoice number needs literal evidence',code:'finding_evidence_invalid',target:'invoiceNumber'});
+ assert.throws(()=>validateReport(supplierReport(spacedNumber,[...'T1234567800002'].join(' ')),context,[s]),{message:'Supplier identity needs literal evidence',code:'finding_evidence_invalid',target:'supplier'});
+});
 test('tax percentage requires purchase evidence and cannot be inferred from a registry',()=>{
  for(const kind of ['web','registry','context'])assert.throws(()=>validateReport(report('taxRate',10,'10%'),context,[source(kind,'10%')]));
  assert.equal(validateReport(report('taxRate',10,'税率 10％'),context,[source('document','税率 10％')]).findings[0].value,10);

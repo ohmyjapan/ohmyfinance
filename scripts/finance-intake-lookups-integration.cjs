@@ -152,6 +152,8 @@ async function main() {
     const col = name => mongoose.connection.db.collection(name)
     const rows = col('financeintakelookups'), accounts = col('financeintakelookupaccounts')
     const evidence = col('financeintakelookupevidence')
+    // One store of known numbers serves every account. Each check starts with it empty.
+    const known = col('financeknownnumbers')
     await pause(2 * passMs)
     const initialCollections = await mongoose.connection.db.listCollections({ name: /^financeintake(lookup|auction)/ }).toArray()
     const initialCounts = {}
@@ -230,6 +232,7 @@ async function main() {
       try {
         await rows.deleteMany({})
         await evidence.deleteMany({})
+        await known.deleteMany({})
         await accounts.deleteMany({})
         // Later groups get fresh accounts. Their timer can keep running across groups
         // without an earlier group's orders becoming eligible again.
@@ -466,16 +469,28 @@ async function main() {
         answer.sources.push(taxCapture())
         assert.equal((await post(job, answer)).status, 200)
       }
+      // A third site fails in the first account, so the store of known numbers holds nothing for it.
+      const failing = 'gamma.example.invalid'
+      await create(east, 'https://' + failing + '/items/1')
+      const failedJob = await mustClaim(String((await website(east, failing))._id))
+      assert.equal((await post(failedJob, { failed: true, diagnostic: { code: 'output_invalid' } })).status, 200)
       await importShop(west, hosts)
-      const b = await website(west, hosts[0])
-      await website(west, hosts[2])
+      const waiting = await create(west, 'https://' + failing + '/items/2')
+      const b = await website(west, failing)
       assert.notEqual(String(a._id), String(b._id))
       assert.equal(b.state, 'queued')
-      const record = (await list(west)).records[0]
+      const own = await detail(west, waiting)
+      assert.match(JSON.stringify(own), /運営会社を調査中/, 'second account reads its own waiting website')
+      assert.doesNotMatch(JSON.stringify(own), /調査できませんでした/, 'second account reads its own waiting website')
+      // The two found sites are answered from the one store: the second account searches neither.
+      await pause(2 * passMs)
+      assert.equal(await rows.countDocuments({ ownerId: west._id, type: 'website', host: { $in: hosts } }), 0,
+        'second account searched a site the store already knows')
+      const record = (await list(west)).records.find(r => r.values.merchantUrl.includes(hosts[0]))
       const blocks = await detail(west, record)
-      assert.match(JSON.stringify(blocks), /運営会社を調査中/, 'second account reads its own waiting website')
-      assert.doesNotMatch(JSON.stringify([blocks, record]), new RegExp(legalName + '|' + secretSummary))
-      const ownRecord = (await list(east)).records[0]
+      assert.deepEqual([blocks.website.company, blocks.website.number, blocks.website.pool], [legalName, number, 'confirmed'])
+      assert.doesNotMatch(JSON.stringify([blocks, record, own, await list(west)]), new RegExp(secretSummary))
+      const ownRecord = (await list(east)).records.find(r => r.values.merchantUrl.includes(hosts[0]))
       assert.match(JSON.stringify(await detail(east, ownRecord)), new RegExp(legalName))
       assert.equal(await rows.countDocuments({ ownerId: unlisted._id }), 0, 'unlisted account acquired a lookup')
       const ordinary = (await list(unlisted)).records[0]
@@ -564,9 +579,9 @@ async function main() {
         ['private', { kind: '個人が出品' }, '個人が出品', '個人の出品（サイトの調査結果）'],
         ['market', { kind: '出店者が販売' }, '出店者が販売', '未調査'],
         ['mixed', { kind: '出店者と個人' }, '出店者と個人', '未調査'],
-        ['wrong-kind', { kind: '知らない種別' }, '', '未調査'],
-        ['context', { basisPage: 'context' }, '', '未調査'],
-        ['another', { basisPage: 'elsewhere', shopName: '架空の未掲載名' }, '', '未調査']
+        ['wrong-kind', { kind: '知らない種別' }, '', '販売者の種別を確認できませんでした'],
+        ['context', { basisPage: 'context' }, '', '販売者の種別を確認できませんでした'],
+        ['another', { basisPage: 'elsewhere', shopName: '架空の未掲載名' }, '', '販売者の種別を確認できませんでした']
       ]) {
         const address = urlOf(label), host = new URL(address).hostname
         const rec = await create(east, address)
@@ -584,6 +599,11 @@ async function main() {
         if (sellerText === '未調査') {
           await until(label + ' seller lookup queued', async () => (await detail(east, rec)).sellers[0].status === '調査中')
         } else assert.ok(blocks.sellers[0].text.includes(sellerText), label + ' seller state')
+        // A site that finished without a kind gives its product pages no lookup of their own.
+        if (!expected) {
+          await pause(2 * passMs)
+          assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', host }), 0, label + ' seller lookup queued')
+        }
         if (label === 'own') assert.ok(blocks.sellers[0].text.includes(legalName))
       }
       for (const [label, hasPage, state] of [['empty', true, '運営会社は見つかりませんでした'], ['failed', false, 'ページを読めませんでした']]) {
@@ -631,17 +651,23 @@ async function main() {
       const age = id => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) }, { $set: { finishedAt: yesterday } })
       const readyAgain = id => until('next JST day did not requeue ' + id, async () => (await row(id)).state === 'queued')
       const permanent = []
-      for (const why of ['page_unreadable', 'result_refused']) {
-        const id = await queue(why.replace('_', '-'), 'website', new Date(), east)
+      const failSite = async (id, why) => {
         const j = await mustClaim(id)
         const result = await post(j, { sources: j.sources, report: why === 'result_refused' ? {} : blankReport() })
         assert.equal(result.status, why === 'result_refused' ? 400 : 200)
         assert.equal((await row(id)).failure, why)
         await age(id)
+      }
+      // A site whose search failed for a reason of its own is searched once more on the next JST day, then stays failed.
+      for (const why of ['page_unreadable', 'result_refused']) {
+        const id = await queue(why.replace('_', '-'), 'website', new Date(), east)
+        await failSite(id, why)
+        await until('failed site not searched again on the next JST day: ' + why, async () => (await row(id)).state === 'queued')
+        await failSite(id, why)
         permanent.push(id)
       }
       await pause(2 * passMs)
-      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'page and refusal do not retry')
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'site retried more than once')
       for (const code of ['interpreter_failed', 'timed_out', 'worker_lost', 'delivery_failed']) {
         const id = await queue('retry-' + code.replace('_', '-'), 'website', new Date(), east)
         await fail(id, code)
@@ -669,7 +695,7 @@ async function main() {
         await pause(2 * passMs)
         assert.equal((await row(id)).state, 'failed', 'another delivered result stops repeated failure')
       }
-      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'page and refusal do not retry')
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'site retried more than once')
     })
 
     await check(13, async () => {
@@ -1023,10 +1049,15 @@ async function main() {
         assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'seller', host }), 0)
         const job = await mustClaim(String(site._id))
         assert.equal((await post(job, siteAnswer(job, { kind }))).status, 200)
-        for (const address of [...links, 'https://' + host + '/items/0', 'https://' + host + '/items/1']) {
-          assert.equal((await awaitSeller(east, address)).merchantUrl, address)
-        }
-        assert.equal(await rows.countDocuments({ ownerId: east._id, host, type: 'seller' }), 4)
+        // Only a site whose shops sell for themselves gives each product page a lookup. A site
+        // that finished without a kind keeps its items waiting.
+        if (kind) {
+          for (const address of [...links, 'https://' + host + '/items/0', 'https://' + host + '/items/1']) {
+            assert.equal((await awaitSeller(east, address)).merchantUrl, address)
+          }
+        } else await pause(2 * passMs)
+        assert.equal(await rows.countDocuments({ ownerId: east._id, host, type: 'seller' }), kind ? 4 : 0,
+          'seller lookups of a site whose kind is ' + (kind || 'unknown'))
         // Each iteration is a distinct file import even though the sheet uses the same order number.
         await orders.deleteMany({ ownerId: east._id })
       }
@@ -1088,9 +1119,18 @@ async function main() {
           assert.ok(!JSON.stringify(block).includes(inventedFailure), 'worker failure prose exposed')
         }
       }
-      const otherOrder = await create(west, address(0))
-      await finishWebsite(west, host, { kind: '出店者が販売' })
-      await awaitSeller(west, address(0))
+      // The second account takes the site and its kind from the one store of known numbers. A seller
+      // the first account found without a number is not in the store: the second account searches it
+      // for itself and never reads the first account's row.
+      const shared = address('shared'), sharedCompany = '架空販売株式会社'
+      await create(east, shared, { merchant: legalName })
+      const eastJob = await mustClaim(String((await awaitSeller(east, shared))._id))
+      const sharedPage = captured(shared, sharedCompany + ' 販売の説明')
+      assert.equal((await post(eastJob, { sources: [...eastJob.sources, sharedPage], report: { ...blankReport(),
+        supplier: { shopName: '架空売店', legalName: sharedCompany, invoiceNumber: '', citations: [{ sourceId: sharedPage.id, quote: sharedPage.text }] } } })).status, 200)
+      const otherOrder = await create(west, shared)
+      await awaitSeller(west, shared)
+      assert.equal(await lookup(west, host), null, 'second account searched a site the store already knows')
       assert.equal((await detail(west, otherOrder)).sellers[0].status, '調査中', 'another account read the delivered seller')
       assert.equal((await list(west)).records[0].sellers[0].status, '調査中', 'list read another account seller')
     })

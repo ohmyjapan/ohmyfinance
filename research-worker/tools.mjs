@@ -131,7 +131,8 @@ export class ResearchTools {
   }
   if(name==='read_page'){
    const data=await this.get(args.url,{maxBytes:10*1024*1024});
-   if(data.mimeType==='application/pdf')return this.document(data.bytes,data.mimeType,'仕入れ先のPDF',data.url);
+   // Only this PDF came from a public address. The mark lets a site lookup cite it; other documents stay private.
+   if(data.mimeType==='application/pdf')return this.document(data.bytes,data.mimeType,'仕入れ先のPDF',data.url,{publicPage:true});
    if(!['text/html','text/plain','application/json','application/xhtml+xml'].includes(data.mimeType))throw Error('Unsupported public page');
    const html=data.bytes.toString('utf8'),title=html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]||new URL(data.url).hostname;
    return this.add('web',htmlText(title),htmlText(html),data.url);

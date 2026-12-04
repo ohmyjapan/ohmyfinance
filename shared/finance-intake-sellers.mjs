@@ -2,6 +2,7 @@
 // and Navi share these address rules and customer-visible sentences.
 import { normalizeMerchant } from './finance-draft.mjs'
 import { FILE_TYPE_EXTRA, FILE_KINDS } from './finance-intake-filetypes.mjs'
+import { quoteShowsNumber } from './finance-research.mjs'
 
 export const websiteKinds = ['自社販売', '出店者が販売', '個人が出品', '出店者と個人']
 const sellerKinds = ['事業者', '個人', '特定できない']
@@ -83,7 +84,9 @@ export function sellerTarget(order, address, website) {
     const kind = website?.correction?.kind || website?.kind
     if (kind === '自社販売') return { kind: 'own' }
     if (kind === '個人が出品') return { kind: 'site-private' }
-    if (!kind && !website?.shown && !['failed', 'ready'].includes(website?.state)) return { kind: 'waiting-site' }
+    // Only a site whose shops sell for themselves gets one lookup per product page. A site
+    // without a kind (waiting, failed, or finished without one) keeps its items waiting.
+    if (kind !== '出店者が販売' && kind !== '出店者と個人') return { kind: 'waiting-site' }
   }
   return { kind: 'item', identity: url.origin + url.pathname + url.search }
 }
@@ -118,22 +121,47 @@ export function failureText(code) {
   return reason ? '調査できませんでした（' + reason + '）' : '調査できませんでした'
 }
 
-function quotedPages(citations, pages, value) {
+// `shows` is the test a quote must pass for the value: letter for letter unless the caller says otherwise.
+function quotedPages(citations, pages, value, shows = (quote, text) => quote.includes(text)) {
   return pages.filter(page => citations?.some(c => c.sourceId === page.id && c.quote && page.text.includes(c.quote) &&
-    (!value || c.quote.includes(value))))
+    (!value || shows(c.quote, value))))
+}
+
+// No public-suffix list exists here. Under these second-level country suffixes a site
+// name has three labels (shop.co.jp); everywhere else two.
+const countrySecondLevels = ['co', 'or', 'ne', 'ac', 'go', 'ed', 'gr', 'lg']
+function siteLabels(labels) {
+  const last = labels.length - 1
+  return last >= 1 && labels[last].length === 2 && countrySecondLevels.includes(labels[last - 1]) ? 3 : 2
+}
+
+// A page belongs to the site of a lookup when the hosts are equal, one is a subdomain of
+// the other, or the page is the www host beside the lookup host. Another shop's host on
+// the same platform is a different site.
+export function sameSite(lookupHost, pageHost) {
+  if (!lookupHost || !pageHost) return false
+  if (lookupHost === pageHost) return true
+  const site = lookupHost.split('.'), page = pageHost.split('.')
+  const under = (child, parent) => parent.length >= siteLabels(parent) && child.length > parent.length &&
+    child.slice(-parent.length).join('.') === parent.join('.')
+  if (under(site, page) || under(page, site)) return true
+  const parent = site.slice(1)
+  return page[0] === 'www' && parent.length >= siteLabels(parent) && page.slice(1).join('.') === parent.join('.')
 }
 
 // Called after validateReport. Its citations may legitimately point at the job text.
 // Project only fields supported by captured pages into the row that customers read.
+// The caller passes public sources only: pages, and PDFs the worker read from a public address.
 export function sortLookupResult({ type, host, report, sources, day, website }) {
-  const pages = sources.filter(p => p.kind === 'web' && websiteHost(p.url))
+  const pages = sources.filter(p => (p.kind === 'web' || p.kind === 'document') && websiteHost(p.url))
   const own = p => websiteHost(p.url) === host
+  const site = p => sameSite(host, websiteHost(p.url))
   const finding = report.findings?.find(f => f.field === 'companyInfo' && f.basis === 'reasoned')
   const allowed = type === 'website' ? websiteKinds : sellerKinds
-  const kindPages = type === 'website' ? pages.filter(own) : pages
+  const kindPages = type === 'website' ? pages.filter(site) : pages
   const kind = allowed.includes(finding?.value) && quotedPages(finding.citations, kindPages).length ? finding.value : ''
   const supplier = report.supplier
-  const numbers = supplier?.invoiceNumber ? quotedPages(supplier.citations, pages, supplier.invoiceNumber) : []
+  const numbers = supplier?.invoiceNumber ? quotedPages(supplier.citations, pages, supplier.invoiceNumber, quoteShowsNumber) : []
   const number = numbers.length ? supplier.invoiceNumber : ''
   const names = supplier?.legalName ? quotedPages(supplier.citations, pages, supplier.legalName) : []
   const outsideTaxOffice = p => websiteHost(p.url) !== taxHost
@@ -251,6 +279,33 @@ export function taxLine(page, purchaseDate) {
   return '国税庁公表サイト: ' + status
 }
 
+// The store of known numbers answers before a search. The account's own row still wins
+// when it carries a correction, a company or a private ruling (the test the customer list
+// uses). Otherwise the stored entry stands in as a found site or seller, marked `known`.
+// A winning row without a kind takes the stored kind when both show the same number.
+export function withKnown(row, entry) {
+  if (!entry) return row
+  if (row?.correction || row?.shown?.company || row?.shown?.state === 'private') {
+    const number = row.correction?.company ? row.correction.number : row.shown?.number
+    return !row.kind && entry.kind && number && number === entry.number ? { ...row, kind: entry.kind } : row
+  }
+  return { state: 'ready', kind: entry.kind || '', taxPage: entry.taxPage,
+    shown: { state: 'found', company: entry.company, number: entry.number, sources: entry.sources || [], day: entry.day },
+    known: { pool: entry.pool, day: entry.day, own: entry.own === true } }
+}
+
+function knownNote(known) {
+  if (known.pool === 'list') return known.own ? 'お客様の表より' : '保存済みの番号（銀行・カードの表）'
+  return dated('保存済みの番号', known.day && '調査日 ' + known.day)
+}
+
+function failedLine(row) {
+  const shown = row.shown
+  const failure = row.failure || shown?.failure
+  const notes = retryableWorkerFailure(failure) && !row.retryStopped ? ['次回の定期処理でもう一度調べます'] : []
+  return { status: failureText(failure), notes }
+}
+
 function presented(row, role, purchaseDate) {
   if (!row) return { status: pending }
   const correction = row.correction
@@ -264,19 +319,30 @@ function presented(row, role, purchaseDate) {
     if (page?.state === 'registered' && normalizeMerchant(page.name) !== normalizeMerchant(shown.company)) {
       notes.push('国税庁の登録名は「' + page.name + '」です（ページの記載と一致しません）')
     }
+    // Only a block backed by the store carries `pool` and its note. A block without
+    // `pool` is the web search's own line.
+    if (row.known) notes.push(knownNote(row.known))
     return { company: shown.company, number: shown.number || '', shopName: shown.shopName || '', sources: shown.sources || [],
       notes, registryLine: shown.number ? taxLine(page, purchaseDate) : '登録番号の記載なし',
-      ...(page?.day ? { registrySource: taxSource + '（閲覧日 ' + page.day + '）' } : {}) }
+      ...(page?.day ? { registrySource: taxSource + '（閲覧日 ' + page.day + '）' } : {}),
+      ...(row.known ? { pool: row.known.pool } : {}) }
   }
   if (shown?.state === 'private') return { status: privateAt('販売ページの調査結果', shown.day) }
   if (shown?.state === 'unidentified') return { status: dated('このページでは販売者を特定できません', shown.day) }
   if (shown?.state === 'no-company') return { status: dated(role === 'website' ? '運営会社は見つかりませんでした' : '会社情報は見つかりませんでした', shown.day) }
-  if (row.state === 'failed' || shown?.state === 'failed') {
-    const failure = row.failure || shown?.failure
-    const notes = retryableWorkerFailure(failure) && !row.retryStopped ? ['次回の定期処理でもう一度調べます'] : []
-    return { status: failureText(failure), notes }
-  }
+  if (row.state === 'failed' || shown?.state === 'failed') return failedLine(row)
   return { status: role === 'website' ? '運営会社を調査中' : '調査中' }
+}
+
+// The items of a site without a kind wait for the site. Say why: the site's search
+// failed, or it finished (its tax-office page may still be read) without saying who sells.
+function waitingSite(site) {
+  if (site.state === 'failed' || site.shown?.state === 'failed') return failedLine(site)
+  if (site.shown && (site.state === 'ready' || site.taxJobNumber)) {
+    return { status: '販売者の種別を確認できませんでした',
+      notes: site.known || site.siteRetried ? [] : ['次回の定期処理でもう一度調べます'] }
+  }
+  return { status: 'サイトを調査中' }
 }
 
 export function block(fields) {
@@ -312,10 +378,13 @@ export function sellerBlock(order, address, website, seller, auctionPage) {
   else if (kind === 'file-private') fields = { status: privateAt('ファイルにSTORE表示なし') }
   else if (kind === 'private') fields = { status: '個人の出品' }
   else if (kind === 'site-private') fields = { status: privateAt(website.correction?.kind ? 'お客様の訂正' : 'サイトの調査結果') }
-  else if (kind === 'waiting-site') fields = { status: 'サイトを調査中' }
+  else if (kind === 'waiting-site') fields = waitingSite(website)
   else if (kind === 'own') {
     fields = presented(website, 'website', order.values?.purchaseDate)
-    fields.notes = [...(fields.notes || []), website.correction?.kind ? 'お客様の訂正: 自社販売' : 'サイトの調査結果: 自社販売']
+    // A site answered by a customer list was never searched: its own note already says where the answer came from.
+    if (website.known?.pool !== 'list') {
+      fields.notes = [...(fields.notes || []), website.correction?.kind ? 'お客様の訂正: 自社販売' : 'サイトの調査結果: 自社販売']
+    }
   } else if (kind === 'auction' && auctionPage?.state !== 'store') fields = auctionDisplay(auctionPage)
   else fields = presented(seller, 'seller', order.values?.purchaseDate)
   const merchant = order.values?.merchant || ''

@@ -55,6 +55,17 @@ export function validateSources(input) {
   return {id:s.id,kind:s.kind,text,title,url,hash:s.hash,capturedAt:s.capturedAt,...(s.documentId?{documentId:string(s.documentId,24)}:{})};
  });
 }
+// A registration number may be printed with spaces between its characters, as the tax office's page prints it.
+// The quote shows the number when it holds it letter for letter, or holds the same T and the same 13 digits on one
+// line with only spaces between them: no letter or digit touching the T, and no further digit after the thirteenth.
+const numberSpace='[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u205f\\u3000]';
+const spacedNumber=new RegExp('(?<![0-9A-Za-z])T(?:'+numberSpace+'*[0-9]){13}(?!'+numberSpace+'*[0-9])','g');
+export function quoteShowsNumber(quote,number){
+ if(quote.includes(number))return true;
+ if(!/^T[0-9]{13}$/.test(number))return false;
+ for(const shown of quote.matchAll(spacedNumber))if(shown[0].replace(/[^T0-9]/g,'')===number)return true;
+ return false;
+}
 export function validateReport(raw,context,sources) {
  if(!raw||typeof raw!=='object'||Object.keys(raw).some(k=>!['summary','question','findings','supplier'].includes(k)))throw Error('Invalid research report');
  const summary=string(raw.summary,600),question=string(raw.question,300);
@@ -81,14 +92,14 @@ export function validateReport(raw,context,sources) {
   if(JSON.stringify(validated[f.field])!==JSON.stringify(value))throw Error('Invalid field value');
   if(field.ref&&value&&!context.references[field.ref]?.some(r=>String(r._id)===value))throw Error('Unregistered reference');
   if(f.basis==='literal'&&['productName','companyInfo','receiptNumber','trackingNumber','janCode'].includes(f.field)&&typeof value==='string'&&value&&!proof.some(c=>c.quote.includes(value)))throw evidenceError('Literal field must appear in its quote',f.field);
-  if(f.field==='invoiceNumber'&&(!/^T[0-9]{13}$/.test(value)||!proof.some(c=>c.quote.includes(value))))throw evidenceError('Invoice number needs literal evidence',f.field);
+  if(f.field==='invoiceNumber'&&(!/^T[0-9]{13}$/.test(value)||!proof.some(c=>quoteShowsNumber(c.quote,value))))throw evidenceError('Invoice number needs literal evidence',f.field);
   if(f.field==='taxRate'&&!proof.some(c=>['mail','document'].includes(sources.find(s=>s.id===c.sourceId).kind)&&new RegExp('(?:^|[^0-9.])'+String(value).replace('.','\\.')+'\\s*[%％]').test(c.quote)))throw evidenceError('Tax rate needs a printed purchase percentage',f.field);
   return {field:f.field,value,valueJson:f.valueJson,basis:f.basis,reason,citations:proof};
  });
  let supplier=null;
  if(raw.supplier){
   const p=raw.supplier,proof=citations(p.citations,'supplier'),shopName=string(p.shopName,200),legalName=string(p.legalName,200),invoiceNumber=string(p.invoiceNumber,14);
-  if(!shopName||!legalName||!proof.some(c=>c.quote.includes(legalName))||(invoiceNumber&&(!/^T[0-9]{13}$/.test(invoiceNumber)||!proof.some(c=>c.quote.includes(invoiceNumber)))))throw evidenceError('Supplier identity needs literal evidence','supplier');
+  if(!shopName||!legalName||!proof.some(c=>c.quote.includes(legalName))||(invoiceNumber&&(!/^T[0-9]{13}$/.test(invoiceNumber)||!proof.some(c=>quoteShowsNumber(c.quote,invoiceNumber)))))throw evidenceError('Supplier identity needs literal evidence','supplier');
   supplier={shopName,legalName,invoiceNumber,citations:proof};
  }
  return {summary,question,findings,supplier};

@@ -150,8 +150,11 @@ function checkedResult(row: any, body: any) {
   if (first?.id !== 's0' || first.kind !== 'context' || first.text !== row.firstSource.text || first.hash !== row.firstSource.hash ||
       all.some((s: any) => digest(s.text) !== s.hash || Date.parse(s.capturedAt) > Date.now()) ||
       all.reduce((n: number, s: any) => n + s.text.length, 0) > 400000) throw Error('Invalid captured evidence')
-  const sources = [row.firstSource, ...all.filter((s: any) => s.kind === 'web')]
-  const privateIds = new Set(all.filter((s: any) => s.id !== 's0' && s.kind !== 'web').map((s: any) => s.id))
+  // The worker marks a PDF it read from a public address. validateSources drops the mark, so read it from the body.
+  const marked = new Set(body.sources.filter((s: any) => s?.publicPage === true).map((s: any) => s.id))
+  const isPublic = (s: any) => s.kind === 'web' || (s.kind === 'document' && marked.has(s.id) && s.url.startsWith('https://'))
+  const sources = [row.firstSource, ...all.filter(isPublic)]
+  const privateIds = new Set(all.filter((s: any) => s.id !== 's0' && !isPublic(s)).map((s: any) => s.id))
   const findings = Array.isArray(body.report?.findings) ? body.report.findings : []
   const citedPrivate = [body.report?.supplier, ...findings].some(part =>
     Array.isArray(part?.citations) && part.citations.some((c: any) => privateIds.has(c?.sourceId)))
@@ -226,6 +229,10 @@ export async function finishIntakeLookup(agent: any, id: string, body: any) {
   }
   const update = await IntakeLookup.updateOne(filter(), { $set: fields, $unset: { ...release, taxJobNumber: '', taxResumeLookup: '' }, $inc: { revision: 1 } })
   if (!update.matchedCount) throw expired()
+  // The row already holds the answer. A failed store write costs other accounts one search at most.
+  // The store is loaded here, so this module still loads where only the lookup rows are used.
+  try { await (await import('./financeKnownNumberService')).saveLookupNumber(row, fields) }
+  catch (error: any) { console.error('[Finance] known number store write failed', error?.name || 'Error') }
   if (refused) throw createError({ statusCode: 400, statusMessage: 'Lookup evidence refused' })
   return { success: true }
 }

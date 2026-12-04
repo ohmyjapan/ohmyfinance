@@ -306,7 +306,8 @@ export function applyListStanding(original, customerList, context, purchaseDate,
     const delivery = line.source === 'delivery'
     const target = delivery ? original.website : sellers.length === 1 ? original.sellers[0] : null
     const notes = []
-    if (target?.company && target.number && line.number) {
+    // A block the list itself answered is not a search result to compare the list with.
+    if (target?.company && target.number && line.number && target.pool !== 'list') {
       notes.push(target.number === line.number ? '調査結果と同じ登録番号です' : '調査結果と登録番号が異なります')
     }
     const operator = !delivery && !context.own && sellerSite?.company &&

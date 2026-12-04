@@ -5,10 +5,14 @@ import { FinanceChatAgent } from '../models/FinanceChat'
 import User from '../models/User'
 import { createError } from 'h3'
 import { intakeLookupKey, ordinaryLookupState, queueIntakeLookup } from './financeIntakeLookupService'
-import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, websiteBlock, websiteHost, workerFailures } from '../../shared/finance-intake-sellers.mjs'
+import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, taxPageAddress, websiteBlock, websiteHost, withKnown, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 import { sellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
 import { addOrderCustomerLists, runCustomerListPass } from './financeCustomerListService'
+import { currentListLoads, dropStaleListKnown, ensureNumberRows, feedListKnown, knownChangedSince, knownItemKey, readKnown, setAsideListSite,
+  type KnownAnswer, type KnownItem } from './financeKnownNumberService'
+import { digest } from '../../shared/amex.mjs'
+import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
@@ -30,6 +34,33 @@ function newestCandidate(items: Candidate[], previous?: Date) {
   return newest
 }
 
+const registryHost = new URL(taxPageAddress('')).hostname
+
+// The shop names this account's orders carry for one site. More than one means the
+// site is a mall, and a single list row cannot answer for every shop on it.
+async function namesSeveralShops(ownerId: string, host: string) {
+  const address = '^https://' + host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?::\\d+)?(?:[/?#]|$)'
+  const names: string[] = await IntakeRecord.distinct('values.merchant', { ownerId, 'values.merchantUrl': { $regex: address, $options: 'i' } })
+  return new Set(names.map(name => normalizeMerchant(name)).filter(Boolean)).size > 1
+}
+
+// What the store of known numbers answers for each site, for this account. A site a
+// customer list answers passes the mall rule first; a site set aside answers for nobody.
+async function knownSites(ownerId: string, hosts: string[]) {
+  const sites = new Map<string, KnownAnswer>()
+  const known = await readKnown(ownerId, hosts.map(host => ({ type: 'website' as const, host })))
+  for (const host of hosts) {
+    const entry = known.get(knownItemKey('website', host))
+    if (!entry) continue
+    if (entry.pool === 'list' && await namesSeveralShops(ownerId, host)) {
+      await setAsideListSite(host)
+      continue
+    }
+    sites.set(host, entry)
+  }
+  return sites
+}
+
 async function scanSellers(ownerId: string, orders: any[], websites: Map<string, any>, onlyEnded = false) {
   const sellers = new Map<string, Candidate[]>(), auctions = new Map<string, Candidate[]>()
   const remember = (map: Map<string, Candidate[]>, key: string, candidate: Candidate) => {
@@ -37,10 +68,20 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
     if (items) items.push(candidate)
     else map.set(key, [candidate])
   }
+  // The store answers before the account's own row is read: a site it knows as own
+  // goods gets no seller lookup, and a known mall site gives each shop its own.
+  const ended = onlyEnded ? new Set(websites.keys()) : null
+  const scanned = new Set<string>()
+  for (const order of orders) for (const address of orderAddresses(order)) {
+    const host = websiteHost(address)
+    if (host && (!ended || ended.has(host))) scanned.add(host)
+  }
+  const knownSite = await readKnown(ownerId, [...scanned].map(host => ({ type: 'website' as const, host })))
+  websites = new Map([...scanned].map(host => [host, withKnown(websites.get(host), knownSite.get(knownItemKey('website', host)))]))
   for (const [first, order] of orders.entries()) {
     for (const address of orderAddresses(order)) {
       const host = websiteHost(address)
-      if (onlyEnded && !websites.has(host)) continue
+      if (ended && !ended.has(host)) continue
       const target = sellerTarget(order, address, websites.get(host))
       const candidate = { first, createdAt: order.createdAt, updatedAt: order.updatedAt, host, identity: '', merchantUrl: address, merchant: order.values?.merchant || '' }
       if (target.kind === 'auction') {
@@ -74,8 +115,19 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
     const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } })
       .select('key newestOrderAt state shown.state correction.operationId').lean()
     const seen = new Map(existing.map(row => [row.key, row]))
+    // A seller another account already found is not searched again. The order shows the
+    // stored number, and this account gets the number row that reads its tax-office page.
+    const unsearched = [...sellers].filter(([key]) => !seen.has(key)).map(([, items]) => items[0])
+    const knownSeller = await readKnown(ownerId, unsearched.map(item => ({ type: 'seller' as const, host: item.host, identity: item.identity })))
+    const answered: Candidate[] = [], numbers: string[] = []
     for (const [key, items] of sellers) {
       const prior = seen.get(key)
+      const stored = !prior && knownSeller.get(knownItemKey('seller', items[0].host, items[0].identity))
+      if (stored) {
+        answered.push(...items)
+        numbers.push(stored.number)
+        continue
+      }
       try {
         // A correction can create this row before the site's rule requires any
         // seller lookup. Once withdrawn, the first automatic lookup is still due.
@@ -91,6 +143,11 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
         for (const item of items) failed = Math.min(failed, item.first)
         console.error('[Finance] intake seller row failed', error?.name || 'Error')
       }
+    }
+    try { await ensureNumberRows(ownerId, numbers, intakeLookupKey) }
+    catch (error: any) {
+      for (const item of answered) failed = Math.min(failed, item.first)
+      console.error('[Finance] intake number row failed', error?.name || 'Error')
     }
   }
   return failed
@@ -120,7 +177,18 @@ async function scanAccount(account: any, started: Date) {
     const keys = [...hosts.keys()].map(host => intakeLookupKey(ownerId, 'website', host))
     const existing = await IntakeLookup.find({ ownerId, key: { $in: keys } }).select('host newestOrderAt state kind shown correction').lean()
     const seen = new Map(existing.map(row => [row.host, +row.newestOrderAt]))
+    // Pools 1 and 2 before pool 3. The customer lists feed the store, and a site the
+    // store answers is not searched unless this account already has a row for it.
+    await feedListKnown([...hosts.keys()])
+    const known = await knownSites(ownerId, [...hosts.keys()])
+    // The number row is for an account that shows the stored number. An account whose
+    // own row answers reads the tax-office page through that row.
+    const own = new Map<string, any>(existing.map(row => [row.host, row]))
+    await ensureNumberRows(ownerId, [...known].filter(([host, entry]) => withKnown(own.get(host), entry)?.known)
+      .map(([, entry]) => entry.number), intakeLookupKey)
     for (const [host, { first, newest }] of hosts) {
+      const entry = known.get(host)
+      if (entry && !seen.has(host)) continue
       if ((seen.get(host) ?? -Infinity) >= +newest) continue
       try {
         await queueIntakeLookup({ ownerId, type: 'website', host, identity: '', newestOrderAt: newest,
@@ -221,6 +289,96 @@ async function retryWorkerFailures(ownerIds: any[], now: Date) {
   }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: { revision: 1 } })
 }
 
+// A site whose search failed for a reason of its own, or finished without saying who
+// sells there, keeps its items waiting. It is searched once more on the next JST day.
+async function retrySites(ownerIds: any[], now: Date) {
+  const today = startOfJstDay(now)
+  await IntakeLookup.updateMany({
+    ownerId: { $in: ownerIds }, type: 'website', 'correction.kind': null, siteRetried: { $ne: true }, finishedAt: { $lt: today },
+    $or: [{ state: 'failed', failure: { $nin: workerFailures } }, { state: 'ready', kind: { $in: ['', null] } }]
+  }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now, siteRetried: true }, $inc: { revision: 1 } })
+}
+
+// A newly loaded customer list can answer orders that were already scanned, or stop
+// answering them. Every listed account is replayed once, as the version replay does,
+// and the list entries no current list holds are retired.
+async function followListLoads() {
+  const loads = await currentListLoads()
+  const stamp = digest(JSON.stringify(loads.map(load => String(load.loadId)).sort()))
+  const reset = await IntakeLookupAccount.updateMany({ key: /^account:/, knownListStamp: { $ne: stamp } },
+    { $unset: { cursorId: '', markAt: '' }, $set: { knownListStamp: stamp } })
+  if (reset.modifiedCount) await dropStaleListKnown(loads.map(load => load.loadId))
+}
+
+// Rows the scan itself queued leave the queue once the store answers them. A row the
+// customer re-read or corrected, a retry and a tax-office read are never withdrawn, and
+// a row a worker has claimed stays: state and revision are compared again on the delete.
+async function withdrawAnswered(ownerId: string, hosts: string[], known: Map<string, KnownAnswer>, own: Map<string, any>) {
+  const queued = await IntakeLookup.find({ ownerId, type: { $in: ['website', 'seller'] }, host: { $in: hosts }, state: 'queued',
+    repeat: false, correction: null, correctionOperations: null, taxJobNumber: null }).select('type host identity revision').lean()
+  if (!queued.length) return
+  const knownSeller = await readKnown(ownerId, queued.filter(row => row.type === 'seller')
+    .map(row => ({ type: 'seller' as const, host: row.host, identity: row.identity || '' })))
+  for (const row of queued) {
+    const entry = known.get(row.host), site: any = withKnown(own.get(row.host), entry)
+    const answered = row.type === 'website' ? !!entry?.kind
+      : knownSeller.has(knownItemKey('seller', row.host, row.identity || '')) || (site?.correction?.kind || site?.kind) === '自社販売'
+    if (answered) await IntakeLookup.deleteOne({ _id: row._id, state: 'queued', revision: row.revision })
+  }
+}
+
+// One account follows the sites whose stored answer changed: answered rows leave the
+// queue, a mall site answered from the store still gives each shop its search, and a
+// site whose answer was removed or set aside is searched where the account orders there.
+async function applyKnownChanges(ownerId: string, hosts: string[]) {
+  const changed = new Set(hosts)
+  const known = await knownSites(ownerId, hosts)
+  const rows = await IntakeLookup.find({ ownerId, key: { $in: hosts.map(host => intakeLookupKey(ownerId, 'website', host)) } })
+    .select('host state kind shown correction').lean()
+  const own = new Map<string, any>(rows.map(row => [row.host, row]))
+  await withdrawAnswered(ownerId, hosts, known, own)
+  const targets = new Map<string, any>(hosts.map(host => [host, own.get(host)]))
+  const ordered = new Map<string, Date>()
+  const scan = async (batch: any[]) => {
+    for (const order of batch) for (const address of [order.values?.merchantUrl, ...orderAddresses(order)]) {
+      const host = websiteHost(address)
+      if (changed.has(host) && !(+ordered.get(host)! >= +order.updatedAt)) ordered.set(host, order.updatedAt)
+    }
+    if (await scanSellers(ownerId, batch, targets, true) < batch.length) throw Error('Seller write failed')
+  }
+  let batch: any[] = []
+  for await (const order of IntakeRecord.find({ ownerId }, orderProjection).lean().cursor()) {
+    batch.push(order)
+    if (batch.length === batchSize) { await scan(batch); batch = [] }
+  }
+  if (batch.length) await scan(batch)
+  await ensureNumberRows(ownerId, [...ordered.keys()].filter(host => withKnown(own.get(host), known.get(host))?.known)
+    .map(host => known.get(host)!.number), intakeLookupKey)
+  for (const [host, newest] of ordered) {
+    if (known.has(host) || own.has(host)) continue
+    await queueIntakeLookup({ ownerId, type: 'website', host, identity: '', newestOrderAt: newest,
+      merchant: '', merchantUrl: 'https://' + host + '/' })
+  }
+}
+
+// Each membership remembers the newest store entry it has followed. With no newer
+// entry the pass does nothing here and reads no lookup. An entry written while a pass
+// runs is followed once more by the next pass.
+async function followKnownChanges(started: Date) {
+  const members = await IntakeLookupAccount.find({ key: /^account:/ }).select('ownerId knownSeenAt').lean()
+  if (!members.length) return
+  const changed = await knownChangedSince(new Date(Math.min(...members.map(member => +(member.knownSeenAt || 0)))))
+  for (const member of members) {
+    const mine = changed.filter(entry => +entry.updatedAt > +(member.knownSeenAt || 0))
+    if (!mine.length) continue
+    try {
+      await applyKnownChanges(String(member.ownerId), [...new Set(mine.map(entry => entry.host))])
+      const newest = Math.max(...mine.map(entry => +entry.updatedAt))
+      await IntakeLookupAccount.updateOne({ _id: member._id }, { $set: { knownSeenAt: new Date(Math.min(newest, +started - 1)) } })
+    } catch (error: any) { console.error('[Finance] intake known numbers failed', error?.name || 'Error') }
+  }
+}
+
 export async function runIntakeSellerPass(intervalMs = 60000) {
   const started = new Date()
   await ensureConnection()
@@ -229,6 +387,8 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
   // orders through exactly the same paged, restartable scan as a newly listed account.
   await IntakeLookupAccount.updateMany({ key: /^account:/, sellerScanVersion: { $ne: 3 } },
     { $unset: { cursorId: '', markAt: '' }, $set: { sellerScanVersion: 3 } })
+  try { await followListLoads() }
+  catch (error: any) { console.error('[Finance] intake list loads failed', error?.name || 'Error') }
   const accounts = await IntakeLookupAccount.find({ key: /^account:/ }).select('ownerId markAt cursorId').lean()
   if (accounts.length) {
     await initializeIntake()
@@ -238,12 +398,16 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
       try { await releaseWaitingSellers(String(account.ownerId)) }
       catch (error: any) { console.error('[Finance] intake waiting sellers failed', error?.name || 'Error') }
     }
+    try { await followKnownChanges(started) }
+    catch (error: any) { console.error('[Finance] intake known numbers failed', error?.name || 'Error') }
     try { await readWaitingAuctionPages(accounts.map(account => account.ownerId), intervalMs, started) }
     catch (error: any) { console.error('[Finance] intake auction pages failed', error?.name || 'Error') }
     try { await readTaxCaptures(accounts.map(account => account.ownerId)) }
     catch (error: any) { console.error('[Finance] intake tax pages failed', error?.name || 'Error') }
     try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
+    try { await retrySites(accounts.map(account => account.ownerId), started) }
+    catch (error: any) { console.error('[Finance] intake site retries failed', error?.name || 'Error') }
     for (const account of accounts) {
       try { await runCustomerListPass(String(account.ownerId), intakeLookupKey) }
       catch (error: any) { console.error('[Finance] intake customer list pass failed', error?.name || 'Error') }
@@ -286,25 +450,46 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     .select('key state sellerId sellerKey reason retryable day').lean() : []
   const byPage = new Map(pages.map(page => [page.key, page]))
   for (const page of pages) if (page.sellerKey) sellerKeys.add(page.sellerKey)
-  const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys]
+  // The store of known numbers is read before the account's rows. Its numbers ride in
+  // the one lookup read below as this account's number rows, which hold the tax-office page.
+  const items: KnownItem[] = [...hosts].map(host => ({ type: 'website', host }))
+  for (const record of records) {
+    for (const address of orderAddresses(record)) {
+      const host = websiteHost(address)
+      if (!host) continue
+      const page = byPage.get(auctionPageKey(ownerId, auctionId(address)))
+      for (const identity of new Set([sellerIdentity(record, address), sellerIdentity(record, address, page)])) items.push({ type: 'seller', host, identity })
+    }
+  }
+  const known = await readKnown(ownerId, items)
+  const numberKeys = [...new Set([...known.values()].map(entry => entry.number).filter(Boolean))]
+    .map(number => intakeLookupKey(ownerId, 'number', registryHost, number))
+  const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys, ...numberKeys]
   const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })
-    .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped taxPage taxJobNumber').lean() : []
+    .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped taxPage taxJobNumber siteRetried').lean() : []
   const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
   const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
+  const taxPages = new Map(rows.filter(row => row.type === 'number' && row.taxPage).map(row => [row.taxPage.number, row.taxPage]))
+  // The account's own row wins when it holds an answer; otherwise the stored entry stands in.
+  // lookupKey and revision below always describe the real row, which a correction writes to.
+  const answered = (row: any, entry?: KnownAnswer) => withKnown(row, entry && { ...entry,
+    taxPage: taxPages.get(entry.number) ?? (row?.taxPage?.number === entry.number ? row.taxPage : undefined) })
+  const sites = new Map([...hosts].map(host => [host, answered(websites.get(host), known.get(knownItemKey('website', host)))]))
   const blocks = records.map(record => {
     const address = record.values?.merchantUrl || ''
     const mainHost = websiteHost(address), siteRow = websites.get(mainHost)
-    const website = { ...websiteBlock(address, siteRow, record.values?.purchaseDate),
+    const website = { ...websiteBlock(address, sites.get(mainHost), record.values?.purchaseDate),
       ...(mainHost ? { lookupKey: intakeLookupKey(ownerId, 'website', mainHost), revision: siteRow?.revision ?? -1 } : {}) }
     const sellers = orderAddresses(record).map(link => {
-      const host = websiteHost(link), site = websites.get(host)
+      const host = websiteHost(link), site = sites.get(host)
       const target = sellerTarget(record, link, site)
       const page = target.kind === 'auction' ? byPage.get(auctionPageKey(ownerId, auctionId(link))) : undefined
       const identity = sellerIdentity(record, link, page)
       const key = identity && intakeLookupKey(ownerId, 'seller', host, identity)
-      const seller = sellersByKey.get(key)
-      return { ...sellerBlock(record, link, site, seller, page),
-        ...(key ? { lookupKey: key, revision: seller?.revision ?? -1, address: link, identity } : {}) }
+      const sellerRow = sellersByKey.get(key)
+      const seller = answered(sellerRow, identity ? known.get(knownItemKey('seller', host, identity)) : undefined)
+      return { ...sellerBlock(record, link, site, seller, page as any),
+        ...(key ? { lookupKey: key, revision: sellerRow?.revision ?? -1, address: link, identity } : {}) }
     })
     return { website, sellers }
   })
@@ -328,9 +513,13 @@ export async function correctionMarker(ownerId: string, key: string, operation: 
 const correctionConflict = () => createError({ statusCode: 409, statusMessage: 'Read the current order and lookup revision again' })
 
 async function usesScheduledSeller(ownerId: string, record: any, link: string, identity: string) {
-  const site = await IntakeLookup.findOne({ ownerId, key: intakeLookupKey(ownerId, 'website', websiteHost(link)) })
-    .select('kind correction.kind state shown.state').lean()
-  const automatic = sellerTarget(record, link, site)
+  const host = websiteHost(link)
+  const [site, known] = await Promise.all([
+    IntakeLookup.findOne({ ownerId, key: intakeLookupKey(ownerId, 'website', host) })
+      .select('kind correction state shown.state shown.company shown.number').lean<any>(),
+    readKnown(ownerId, host ? [{ type: 'website', host }] : [])
+  ])
+  const automatic = sellerTarget(record, link, withKnown(site, known.get(knownItemKey('website', host))))
   return 'identity' in automatic || (automatic.kind === 'auction' && identity.startsWith('seller-id:'))
 }
 

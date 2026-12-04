@@ -7,7 +7,9 @@ const mixed = Schema.Types.Mixed
 const membership = new Schema({
   key: { type: String, required: true, unique: true },
   ownerId: { type: oid, required: true },
-  markAt: Date, cursorId: oid, sellerScanVersion: Number
+  markAt: Date, cursorId: oid, sellerScanVersion: Number,
+  // The customer lists the account last scanned against, and the newest stored number it has followed.
+  knownListStamp: String, knownSeenAt: Date
 }, { timestamps: true })
 
 const lookup = new Schema({
@@ -27,7 +29,7 @@ const lookup = new Schema({
   events: { type: [mixed], default: [] },
   failure: { type: String, default: '' },
   report: mixed, finishedAt: Date, queuedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
-  workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean,
+  workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean, siteRetried: Boolean,
   // A new run can be working while orders still display the last published result.
   shown: mixed, kind: String, sellersScannedAt: Date,
   correction: mixed, correctionOperations: { type: [mixed], default: undefined }, sortChangedAt: Date, lookupTaxPage: mixed,

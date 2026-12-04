@@ -15,7 +15,7 @@ export const timeoutMs = 3600000
 const defects = [
   { name: 'any worker claims', check: 1, anchor: /!operator \|\| agent\.researchEnabled !== true/g, replacement: 'agent.researchEnabled !== true' },
   { name: 'oldest order first', check: 1, anchor: /sort: \{ repeat: 1, type: -1, newestOrderAt: -1,/g, replacement: 'sort: { repeat: 1, type: -1, newestOrderAt: 1,' },
-  { name: 'unused private source kept', check: 4, anchor: /\[row\.firstSource, \.\.\.all\.filter\(\(s\) => s\.kind === "web"\)\]/g, replacement: 'all' },
+  { name: 'unused private source kept', check: 4, anchor: /\[row\.firstSource, \.\.\.all\.filter\(isPublic\)\]/g, replacement: 'all' },
   { name: 'unread page accepted as no company', check: 4, anchor: /!report\.supplier && !ownPage \? "page_unreadable" : ""/g, replacement: '""' },
   { name: 'worker ends a refused result', check: 4, anchor: /refused = true;/g, replacement: 'throw createError({ statusCode: 400, statusMessage: "Lookup evidence refused" });' },
   { name: 'unlisted account scanned', check: 8, failure: 'unlisted account acquired a lookup',
@@ -26,7 +26,7 @@ const defects = [
     replacement: 'const rows = keys.length ? await IntakeLookup.find({ type: "website", host: { $in: [...hosts] } }).sort({ newestOrderAt: -1, _id: -1 })' },
   { name: 'mark advances past an unwritten order', check: 9, failure: 'mark passed an unwritten order',
     anchor: 'firstFailure = Math.min(firstFailure, first);', replacement: 'firstFailure = orders.length;' },
-  { name: 'unreadable page retried daily', check: 12, failure: 'page and refusal do not retry',
+  { name: 'unreadable page retried daily', check: 12, failure: 'site retried more than once',
     anchor: 'failure: { $in: workerFailures },', replacement: 'failure: { $in: [...workerFailures, "page_unreadable"] },' },
   { name: 'private address queued', check: 11, failure: 'private address queued for lookup',
     anchor: 'let firstFailure = orders.length;',
@@ -43,8 +43,8 @@ const defects = [
     anchor: 'allowed.includes(finding?.value) && quotedPages(finding.citations, kindPages)',
     replacement: 'finding && quotedPages(finding.citations, kindPages)' },
   { name: 'kind taken from job text', check: 10, failure: 'kind from context',
-    anchor: "const kindPages = type === 'website' ? pages.filter(own) : pages;",
-    replacement: "const kindPages = type === 'website' ? [...pages.filter(own), ...sources.filter(s => s.kind === 'context')] : pages;" },
+    anchor: "const kindPages = type === 'website' ? pages.filter(site) : pages;",
+    replacement: "const kindPages = type === 'website' ? [...pages.filter(site), ...sources.filter(s => s.kind === 'context')] : pages;" },
   { name: 'scan starts at its mark', check: 9, failure: 'pass wrote no website row for late.example.invalid',
     anchor: 'new Date(+account.markAt - overlapMs)', replacement: 'account.markAt' },
   { name: 'list loads captured pages', check: 16, failure: 'list read captured pages',
@@ -54,7 +54,7 @@ const defects = [
     anchor: 'supplier.shopName && pages.some(p => own(p) && p.text.includes(supplier.shopName))',
     replacement: 'supplier.shopName' },
   { name: 'kind taken from another host', check: 10, failure: 'kind from another',
-    anchor: "const kindPages = type === 'website' ? pages.filter(own) : pages;", replacement: 'const kindPages = pages;' },
+    anchor: "const kindPages = type === 'website' ? pages.filter(site) : pages;", replacement: 'const kindPages = pages;' },
   { name: 'worker outage never retried', check: 12, failure: 'next JST day did not requeue',
     anchor: 'finishedAt: { $lt: startOfJstDay(now) }', replacement: 'finishedAt: { $lt: new Date(0) }' },
   { name: 'repeated outage retried despite a delivery', check: 12, failure: 'another delivered result stops repeated failure',
@@ -169,7 +169,7 @@ async function integration(app, check) {
 async function unitDefects(app) {
   await mkdir(path.join(app, 'scripts'), { recursive: true })
   await mkdir(path.join(app, 'shared'), { recursive: true })
-  for (const relative of [unitScript, ruleModule, 'shared/finance-intake-filetypes.mjs', 'shared/finance-intake.mjs', 'shared/finance-draft.mjs']) {
+  for (const relative of [unitScript, ruleModule, 'shared/finance-intake-filetypes.mjs', 'shared/finance-intake.mjs', 'shared/finance-draft.mjs', 'shared/finance-research.mjs']) {
     await cp(path.join(root, relative), path.join(app, relative))
   }
   const unit = () => new Promise(resolve => execFile(process.execPath, ['--test', '--test-reporter=tap', unitScript], {
