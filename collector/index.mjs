@@ -21,6 +21,7 @@ import { RECENT_CAPABILITY } from './statement.mjs';
 import { approveWithOmf, resumeWithOmf, keyService, securityCall, secureOrigin, connectWithOmf, acknowledgeWithOmf, cancelConnectWithOmf, launch } from './omf-authorization.mjs';
 import { AdbSmsSource, smsSourceInput, findAdb } from './sms-source.mjs';
 import { inspectSource, previewLegacyCards, importLegacyCards, legacyReply, standardSource } from './legacy-card-import.mjs';
+import { recordJobFailure } from './failure-log.mjs';
 
 // Saved bank/mail credentials open only during an authorized session. Remembered-PC access renews silently;
 // idle ticks, status and uploads do not open bank/mail credentials. Once v3 activation completes, the DPAPI blob
@@ -739,6 +740,7 @@ async function tickWork() {
     if([401,403].includes(error.status)){reconnectNeeded=true;await endSession('PC disconnected or account access changed');message='Reconnect this PC through OMF to continue automatic syncing.';return;}
     const label=account?account.name:bank?.account?.name;
     message=label ? `${label}: ${error.message}` : (error.code==='legacy' ? error.message : 'OMF connection unavailable. Check the saved address and collector token.');
+    if(account || bank)await recordJobFailure(directory,{kind:account?'card':'bank',provider:account?.provider||bank?.account?.provider||null,accountName:label,jobId:account?.jobId||bank?.job?.jobId||null,reason:error?.message});
     if(account && config)await api(config,'status',{accountId:account._id,jobId:account.jobId,state:'failed',message:'Open the downloader setup screen on the connected PC for details'},undefined,live).catch(()=>{});
     else if(bank && config)await api(config,'bank/status',{jobId:bank.job.jobId,state:'failed',message:'Open the downloader setup screen on the connected PC for details'},undefined,live,{base:BANK_BASE}).catch(()=>{});
   } finally {clearInterval(heartbeat);running=false;activeAction=false;}
