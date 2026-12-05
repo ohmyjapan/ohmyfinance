@@ -5,7 +5,8 @@ const oid = Schema.Types.ObjectId
 const receiptInboxSchema = new Schema({
   ownerId: { type: oid, required: true, index: true },
   organizationId: { type: oid, index: true },
-  accountId: { type: oid, required: true, index: true },
+  // null = owner-wide catch-all receipt (e.g. general "経費" label) matched across all cards
+  accountId: { type: oid, default: null, index: true },
   name: { type: String, required: true },
   mimeType: { type: String, required: true, enum: ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'] },
   size: { type: Number, required: true },

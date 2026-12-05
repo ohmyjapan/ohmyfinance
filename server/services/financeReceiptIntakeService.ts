@@ -7,7 +7,7 @@ import { FinancialAccount, FinanceImport } from '../models/Finance'
 import { FinanceChatAgent } from '../models/FinanceChat'
 import { FinanceDocument, FinanceDraft } from '../models/FinanceDraft'
 import { FinanceReceiptInbox } from '../models/FinanceReceiptIntake'
-import { fail, id, ownedAccount } from './financeService'
+import { fail, id, ownedAccount, ownedImport } from './financeService'
 import { addDocument, readDraft, saveDraft } from './financeDraftService'
 import { activeImportRows } from '../../shared/finance-import-overlap.mjs'
 import {
@@ -118,9 +118,10 @@ export async function ingestForwardedReceipt(payload: any) {
     fail(400, `Attachments must be between 1 and ${MAX_ATTACHMENTS_PER_EMAIL}.`)
   }
 
+  const targetAccountId = payload?.scope === 'all' ? null : account._id
   let pendingCount = await FinanceReceiptInbox.countDocuments({
     ownerId: account.ownerId,
-    accountId: account._id,
+    accountId: targetAccountId,
     status: { $in: ['new', 'extracted'] }
   })
   if (pendingCount >= MAX_PENDING_PER_ACCOUNT) {
@@ -161,7 +162,7 @@ export async function ingestForwardedReceipt(payload: any) {
     }
 
     const hash = sha256Hex(bytes)
-    const existing: any = await FinanceReceiptInbox.findOne({ ownerId: account.ownerId, accountId: account._id, hash }).select('_id').lean()
+    const existing: any = await FinanceReceiptInbox.findOne({ ownerId: account.ownerId, accountId: targetAccountId, hash }).select('_id').lean()
     if (existing) {
       results.push({ filename, status: 'duplicate', id: String(existing._id) })
       continue
@@ -180,7 +181,7 @@ export async function ingestForwardedReceipt(payload: any) {
         _id: inboxId,
         ownerId: account.ownerId,
         ...(account.organizationId ? { organizationId: account.organizationId } : {}),
-        accountId: account._id,
+        accountId: targetAccountId,
         name: filename,
         mimeType,
         size: bytes.length,
@@ -196,7 +197,7 @@ export async function ingestForwardedReceipt(payload: any) {
     } catch (error: any) {
       await unlink(target).catch(() => {})
       if (error?.code === 11000) {
-        const raced: any = await FinanceReceiptInbox.findOne({ ownerId: account.ownerId, accountId: account._id, hash }).select('_id').lean()
+        const raced: any = await FinanceReceiptInbox.findOne({ ownerId: account.ownerId, accountId: targetAccountId, hash }).select('_id').lean()
         results.push({ filename, status: 'duplicate', id: raced ? String(raced._id) : undefined })
       } else {
         throw error
@@ -255,7 +256,7 @@ async function importContextForAccount(ownerId: string, accountId: string, onlyI
 function publicInboxItem(doc: any, matches: any[] = [], connected = false) {
   return {
     id: String(doc._id),
-    accountId: String(doc.accountId),
+    accountId: doc.accountId ? String(doc.accountId) : null,
     name: doc.name,
     mimeType: doc.mimeType,
     size: doc.size,
@@ -281,7 +282,7 @@ function publicInboxItem(doc: any, matches: any[] = [], connected = false) {
 
 export async function listReceiptInbox(ownerId: string, accountId: string, options: { status?: string; importId?: string } = {}) {
   await ownedAccount(ownerId, accountId)
-  const filter: any = { ownerId, accountId: id(accountId) }
+  const filter: any = { ownerId, $or: [{ accountId: id(accountId) }, { accountId: null }] }
   if (options.status && ['new', 'extracted', 'attached', 'ignored'].includes(options.status)) {
     filter.status = options.status
   } else {
@@ -294,11 +295,18 @@ export async function listReceiptInbox(ownerId: string, accountId: string, optio
     FinanceChatAgent.exists({ ownerId, accountIds: id(accountId), documentEnabled: true, enabled: true, revokedAt: null, lastSeenAt: { $gt: new Date(Date.now() - 65000) } }).then(Boolean)
   ])
 
-  const rawItems = docs.map(doc => {
-    const reading = documentDisplayReading(doc)
-    const matches = matchDocumentAcrossImports(reading, ctx.imports, ctx.valuesByImportLine)
-    return { doc, matches }
-  })
+  const rawItems = docs
+    .map(doc => {
+      const reading = documentDisplayReading(doc)
+      const matches = matchDocumentAcrossImports(reading, ctx.imports, ctx.valuesByImportLine)
+      return { doc, reading, matches }
+    })
+    // For catch-all (accountId: null) receipts that finished reading, show them on the card(s) where they have a match
+    .filter(({ doc, reading, matches }) => {
+      if (doc.accountId) return true
+      if (reading.state !== 'ready') return true
+      return matches.some((m: any) => m.matches.length > 0)
+    })
 
   // Count competing unattached inbox claims per (importId, line) so distinct invoices don't all look like sole candidates
   const exactClaimCount = new Map<string, number>()
@@ -344,7 +352,7 @@ export async function downloadReceiptInboxFile(ownerId: string, inboxId: string)
 export async function queueInboxExtraction(ownerId: string, inboxId: string, body: any) {
   const doc: any = await FinanceReceiptInbox.findOne({ _id: id(inboxId), ownerId }).lean()
   if (!doc) fail(404, '受信書類が見つかりません。')
-  await ownedAccount(ownerId, String(doc.accountId))
+  if (doc.accountId) await ownedAccount(ownerId, String(doc.accountId))
   if (body?.hash !== doc.hash) fail(409, '受信書類を再読込してください。')
   if (doc.status === 'ignored') fail(409, '無視済みの書類は読み取りできません。')
   if (['ready', ...LIVE_EXTRACTION_STATES].includes(documentReading(doc).state)) {
@@ -352,7 +360,7 @@ export async function queueInboxExtraction(ownerId: string, inboxId: string, bod
   }
   const connected = await FinanceChatAgent.exists({
     ownerId,
-    accountIds: doc.accountId,
+    ...(doc.accountId ? { accountIds: doc.accountId } : {}),
     documentEnabled: true,
     enabled: true,
     revokedAt: null,
@@ -374,7 +382,7 @@ export async function queueInboxExtraction(ownerId: string, inboxId: string, bod
 
 function workerScope(agent: any) {
   if (!agent.documentEnabled) fail(403, 'Document capability required')
-  return { ownerId: agent.ownerId, accountId: { $in: agent.accountIds } }
+  return { ownerId: agent.ownerId, $or: [{ accountId: { $in: agent.accountIds } }, { accountId: null }] }
 }
 
 const workerJobFilter = (agent: any, inboxId: string, lease: any) => {
@@ -445,7 +453,12 @@ export async function attachReceiptInboxItem(ownerId: string, inboxId: string, b
     fail(409, '書類の読み取り結果が更新されました。再読込して確認してください。')
   }
 
-  const { imports, valuesByImportLine } = await importContextForAccount(ownerId, String(doc.accountId), String(body.importId))
+  let targetAccountId = doc.accountId ? String(doc.accountId) : null
+  if (!targetAccountId) {
+    const batch = await ownedImport(ownerId, String(body.importId))
+    targetAccountId = String(batch.accountId)
+  }
+  const { imports, valuesByImportLine } = await importContextForAccount(ownerId, targetAccountId, String(body.importId))
   const matches = matchDocumentAcrossImports(reading, imports, valuesByImportLine)
   const recordIndex = Number.isSafeInteger(body?.record) ? body.record : 0
   const matched = matches.find((m: any) => m.record === recordIndex)
