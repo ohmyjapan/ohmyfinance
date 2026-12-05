@@ -187,7 +187,8 @@ export async function ingestForwardedReceipt(payload: any) {
         hash,
         kind: 'invoice',
         source,
-        status: 'new'
+        status: 'new',
+        extraction: { state: 'queued', hash, jobId: randomUUID(), attempts: 0, requestedAt: receivedAt }
       })
       storedCount++
       pendingCount++

@@ -170,3 +170,29 @@ test('matchDocumentAcrossImports resolves the right monthly statement and flags 
   ]);
   assert.equal(amb.status, 'ambiguous');
 });
+
+test('documentCycle falls back to /api/receipt-intake/worker/ when no manual document job is queued', async () => {
+  const { createHash } = await import('node:crypto');
+  const { documentCycle } = await import('../teaching-worker/document-worker.mjs');
+  const bytes = Buffer.from('%PDF-1.4 synthetic inbox bytes');
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  const job = { id: 'b'.repeat(24), lease: 'inbox-lease', hash, size: bytes.length, mimeType: 'application/pdf' };
+  const calls = [];
+  const worker = {
+    origin: 'http://127.0.0.1:8080',
+    config: { token: 'synthetic' },
+    log() {},
+    async api() {},
+    async request(url, options) {
+      calls.push({ url, options });
+      if (url.endsWith('/api/finance-documents/worker/claim')) return Response.json({ job: null });
+      if (url.endsWith('/api/receipt-intake/worker/claim')) return Response.json({ job });
+      if (url.includes('/api/receipt-intake/worker/' + job.id + '/file?')) return new Response(bytes);
+      return Response.json({ success: true });
+    }
+  };
+  const ran = await documentCycle(worker, async () => validateDocumentExtraction(makeUsdInvoice()));
+  assert.equal(ran, true);
+  assert.ok(calls.some(c => c.url.endsWith('/api/receipt-intake/worker/claim')));
+  assert.ok(calls.some(c => c.url.endsWith('/api/receipt-intake/worker/' + job.id + '/result')));
+});
