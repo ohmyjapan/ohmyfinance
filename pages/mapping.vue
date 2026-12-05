@@ -65,6 +65,7 @@
         <CustomerMappingReview :import-ids="batches.map(batch => batch.id)" @saved="refreshSupplierRows" />
         <ServiceMappingReview :import-ids="batches.map(batch => batch.id)" @saved="refreshSupplierRows" />
         <DocumentMatches v-for="batch in batches" :key="'docs-'+batch.id" :import-id="batch.id" :account-name="batch.account.name" />
+        <ReceiptInboxPanel v-for="batch in batches" :key="'inbox-'+batch.id" :account-id="batch.account.id" :account-name="batch.account.name" :import-id="batch.id" />
         <CardAccounting v-for="batch in batches.filter(b => b.cardAccounting)" :key="batch.id" :card="batch.cardAccounting" :account-name="batch.account.name" />
 
         <section class="card mb-6" aria-label="明細の検索と絞り込み">
@@ -196,6 +197,7 @@ import SupplierVerification from '~/components/finance/SupplierVerification.vue'
 import StatCard from '~/components/dashboard/StatCard.vue'
 import CardAccounting from '~/components/finance/CardAccounting.vue'
 import DocumentMatches from '~/components/finance/DocumentMatches.vue'
+import ReceiptInboxPanel from '~/components/finance/ReceiptInboxPanel.vue'
 import CustomerMappingReview from '~/components/finance/CustomerMappingReview.vue'
 import InventoryMatches from '~/components/finance/InventoryMatches.vue'
 import ServiceMappingReview from '~/components/finance/ServiceMappingReview.vue'

@@ -2,6 +2,7 @@ import mongoose, { Schema } from 'mongoose'
 import { FinanceInventoryMatch } from './FinanceInventoryMatch'
 import { FinanceMerchantLink } from './FinanceMerchantLink'
 import { FinanceDraft, FinanceDocument } from './FinanceDraft'
+import { FinanceReceiptInbox } from './FinanceReceiptIntake'
 import { FinanceReview, FinanceReviewAgent, FinanceHistory } from './FinanceReview'
 
 const oid = Schema.Types.ObjectId
@@ -35,10 +36,21 @@ const account = new Schema({
   // Issuer billing mail read inside the Aplus collector job (B5): the setting and its durable read/error status, written
   // by the collector's receipt so a successful bank run can never mask a failed mail read.
   billingMail: { enabled: { type: Boolean, default: false }, mailbox: String, lastAttemptAt: Date, lastReadAt: Date, lastError: String, lastErrorAt: Date, lastCount: Number },
+  // Per-card inbound forwarding address for receipt/invoice PDFs (rcpt-<token>@intake.ohmyfinance.jp).
+  // token and tokenHash are select:false so standard account reads never leak the routing address.
+  receiptIntake: {
+    enabled: { type: Boolean, default: false },
+    token: { type: String, select: false },
+    tokenHash: { type: String, select: false },
+    rotatedAt: Date,
+    lastReceivedAt: Date,
+    receivedCount: { type: Number, default: 0 }
+  },
   accounting: Schema.Types.Mixed,
   commitLease: String, commitLeaseUntil: Date
 }, common)
 account.index({ ownerId: 1, provider: 1, cardIdentifiers: 1 }, { unique: true })
+account.index({ 'receiptIntake.tokenHash': 1 }, { unique: true, sparse: true })
 
 const collector = new Schema({
   ownerId: { type: oid, required: true, index: true }, name: { type: String, required: true },
@@ -109,5 +121,5 @@ export const FinanceEntry = (mongoose.models.FinanceEntry as mongoose.Model<mong
 export const FinanceNotice = (mongoose.models.FinanceNotice as mongoose.Model<mongoose.InferSchemaType<typeof notice>>) || mongoose.model('FinanceNotice', notice)
 
 export async function initializeFinance() {
-  await Promise.all([FinanceInventoryMatch.init(), FinanceMerchantLink.init(), FinancialAccount.init(), FinanceCollector.init(), FinanceImport.init(), FinanceEntry.init(), FinanceNotice.init(), FinanceDraft.init(), FinanceDocument.init(), FinanceReview.init(), FinanceReviewAgent.init(), FinanceHistory.init()])
+  await Promise.all([FinanceInventoryMatch.init(), FinanceMerchantLink.init(), FinancialAccount.init(), FinanceCollector.init(), FinanceImport.init(), FinanceEntry.init(), FinanceNotice.init(), FinanceDraft.init(), FinanceDocument.init(), FinanceReceiptInbox.init(), FinanceReview.init(), FinanceReviewAgent.init(), FinanceHistory.init()])
 }

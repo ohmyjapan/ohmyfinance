@@ -78,6 +78,23 @@
             <button class="btn btn-secondary" :disabled="busy">請求メールを保存</button>
           </form>
         </details>
+        <details v-if="dailyProviders.includes(account.provider)" @toggle="(e: any) => e.target?.open && loadReceiptIntake(account._id)">
+          <summary>領収書転送メール：{{ receiptIntakeSummary(account._id) }}</summary>
+          <div class="space-y-2 pt-2">
+            <p class="text-xs text-gray-500">このカード専用の転送アドレスに領収書PDFメールを転送すると、明細マッピングに自動で届きます（GmailのAPI接続は不要です）。</p>
+            <div v-if="receiptIntakeConfigs[account._id]?.address" class="flex flex-wrap items-center gap-2">
+              <code class="rounded bg-gray-100 px-2 py-1 text-xs break-all dark:bg-white/10">{{ receiptIntakeConfigs[account._id].address }}</code>
+              <button type="button" class="btn btn-secondary text-xs" :disabled="busy" @click="copyIntakeAddress(receiptIntakeConfigs[account._id].address)">コピー</button>
+            </div>
+            <p v-if="receiptIntakeConfigs[account._id]?.lastReceivedAt" class="text-xs text-gray-500">最終受信: {{ formatDate(receiptIntakeConfigs[account._id].lastReceivedAt) }} · 累計 {{ receiptIntakeConfigs[account._id].receivedCount }}件</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-secondary text-xs" :disabled="busy" @click="run(() => toggleReceiptIntake(account._id, !receiptIntakeConfigs[account._id]?.enabled))">
+                {{ receiptIntakeConfigs[account._id]?.enabled ? '受信を停止' : '転送アドレスを有効化' }}
+              </button>
+              <button v-if="receiptIntakeConfigs[account._id]?.address" type="button" class="btn btn-secondary text-xs" :disabled="busy" @click="run(() => rotateReceiptIntake(account._id))">アドレスを再発行</button>
+            </div>
+          </div>
+        </details>
         <details><summary>明細ファイルを取り込む</summary><form @submit.prevent="run(() => upload(account))">
           <label>明細の状態<select v-model="manual.kind"><option value="statement">確定明細</option><option value="pending">未請求・確定待ち</option></select></label>
           <p v-if="manual.kind === 'pending'">購入件数に含めてマッピングできます。確定明細との照合までは帳簿に登録しません。Amexは確定前の利用を含まないCSV、Aplusは取得ツールの元ページ付きJSONを選択します。</p>
@@ -173,6 +190,12 @@ const autoSyncInputs = reactive<Record<string, { enabled: boolean; hour: number 
 const dailyProviders = ['amex', 'aplus']
 const calendarInputs = reactive<Record<string, string>>({})
 const billingMailInputs = reactive<Record<string, { enabled: boolean; mailbox: string }>>({})
+const receiptIntakeConfigs = reactive<Record<string, any>>({})
+const receiptIntakeSummary = (id: string) => { const c = receiptIntakeConfigs[id]; if (!c) return '開いて確認'; return c.enabled ? `有効 · ${c.receivedCount || 0}件受信` : 'オフ' }
+async function loadReceiptIntake(id: string) { try { receiptIntakeConfigs[id] = await $fetch(`/api/receipt-intake/accounts/${id}/config`, { headers: user.authHeader }) } catch {} }
+async function toggleReceiptIntake(id: string, enabled: boolean) { receiptIntakeConfigs[id] = await $fetch(`/api/receipt-intake/accounts/${id}/config`, { method: 'POST', headers: user.authHeader, body: { enabled } }); message.value = enabled ? '領収書転送アドレスを有効化しました' : '領収書転送アドレスを停止しました' }
+async function rotateReceiptIntake(id: string) { receiptIntakeConfigs[id] = await $fetch(`/api/receipt-intake/accounts/${id}/config`, { method: 'POST', headers: user.authHeader, body: { enabled: true, rotate: true } }); message.value = '領収書転送アドレスを再発行しました（旧アドレスは無効です）' }
+async function copyIntakeAddress(address: string) { try { await navigator.clipboard.writeText(address); message.value = '転送アドレスをコピーしました' } catch { message.value = address } }
 const busy = ref(false), message = ref('')
 const newAccount = reactive({ provider: 'amex', name: '', primaryCard: '', otpRecipient: '', otpMailbox: '' }), cardsText = ref('')
 const manual = reactive({ kind: 'statement', start: '', end: '', statementMonth: '', statementTotal: '', refundTotal: '', paymentDueDate: '', fiscalStart: '', fiscalEnd: '' }), file = ref<File | null>(null), choices = reactive<Record<number,string>>({}), reviewPanel = ref<HTMLElement | null>(null)

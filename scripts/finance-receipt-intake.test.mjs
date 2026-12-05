@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildIntakeAddress,
+  parseIntakeRecipient,
+  parseForeignAmount,
+  normalizeReceiptFilename,
+  isStrictBase64,
+  dateDistanceDays
+} from '../shared/receipt-intake.mjs';
+import {
+  validateDocumentExtraction,
+  matchDocumentRecords,
+  matchDocumentAcrossImports
+} from '../shared/finance-document-evidence.mjs';
+
+const makeUsdInvoice = ({
+  merchant = 'Synthetic Cloud, PBC',
+  date = '2026-11-29',
+  dateQuote = 'Date of issue November 29, 2026',
+  total = '220.00',
+  currency = 'USD',
+  taxRate = '10',
+  invoiceNumber = 'T9999999999999'
+} = {}) => {
+  const fields = [
+    { key: 'merchant', value: merchant, page: 1, quote: merchant },
+    { key: 'date', value: date, page: 1, quote: dateQuote },
+    { key: 'total', value: total, page: 1, quote: `Total $${total} ${currency}` },
+    { key: 'currency', value: currency, page: 1, quote: `Total $${total} ${currency}` },
+    { key: 'taxRate', value: taxRate, page: 1, quote: `JCT - Japan (${taxRate}%)` },
+    ...(invoiceNumber ? [{ key: 'invoiceNumber', value: invoiceNumber, page: 1, quote: `Japan JCT: ${invoiceNumber}` }] : [])
+  ];
+  return {
+    complete: true,
+    pages: [{ page: 1, text: fields.map(f => f.quote).join('\n') }],
+    records: [{ fields }]
+  };
+};
+
+const ready = raw => ({ state: 'ready', ...validateDocumentExtraction(raw) });
+
+test('per-card intake address builds and parses valid recipients and rejects malformed ones', () => {
+  const token = 'a1b2c3d4e5f60718293a4b5c';
+  const addr = buildIntakeAddress(token);
+  assert.equal(addr, `rcpt-${token}@intake.ohmyfinance.jp`);
+  assert.deepEqual(parseIntakeRecipient(`Card Receipts <${addr.toUpperCase()}>`), {
+    token,
+    domain: 'intake.ohmyfinance.jp',
+    address: addr
+  });
+  assert.equal(parseIntakeRecipient('other@intake.ohmyfinance.jp'), null);
+  assert.equal(parseIntakeRecipient('rcpt-short@intake.ohmyfinance.jp'), null);
+  assert.equal(parseIntakeRecipient('rcpt-bad_char_1234567890@intake.ohmyfinance.jp'), null);
+  assert.throws(() => buildIntakeAddress('short'));
+  assert.throws(() => buildIntakeAddress(token, 'not a domain'));
+});
+
+test('parseForeignAmount handles spaced, compact, prefixed, and Japanese currencies without wildcarding unknown codes', () => {
+  assert.deepEqual(parseForeignAmount('220.00 USD'), { amount: 220, currency: 'USD' });
+  assert.deepEqual(parseForeignAmount('USD220.00'), { amount: 220, currency: 'USD' });
+  assert.deepEqual(parseForeignAmount('220.00US$'), { amount: 220, currency: 'USD' });
+  assert.deepEqual(parseForeignAmount('220.00ドル'), { amount: 220, currency: 'USD' });
+  assert.deepEqual(parseForeignAmount('A$120.00'), { amount: 120, currency: 'AUD' });
+  assert.deepEqual(parseForeignAmount('CA$85.50'), { amount: 85.5, currency: 'CAD' });
+  assert.deepEqual(parseForeignAmount('$1,234.56'), { amount: 1234.56, currency: 'USD' });
+  assert.deepEqual(parseForeignAmount('55.01 EUR'), { amount: 55.01, currency: 'EUR' });
+  assert.deepEqual(parseForeignAmount('220.00 NZD'), { amount: 220, currency: 'NZD' });
+  assert.deepEqual(parseForeignAmount('220.00'), { amount: 220, currency: null });
+  assert.equal(parseForeignAmount(''), null);
+  assert.equal(parseForeignAmount('0.00 USD'), null);
+  assert.equal(parseForeignAmount('N/A'), null);
+});
+
+test('filename sanitization, strict base64, and date distance helpers handle edge cases', () => {
+  assert.equal(normalizeReceiptFilename('../dir/Invoice-01.pdf\n'), '.._dir_Invoice-01.pdf');
+  assert.equal(normalizeReceiptFilename('   '), 'receipt.pdf');
+  assert.equal(isStrictBase64(Buffer.from('%PDF-1.4 test').toString('base64')), true);
+  assert.equal(isStrictBase64(Buffer.from('%PDF-1.4 test').toString('base64') + '!'), false);
+  assert.equal(isStrictBase64(''), false);
+  assert.equal(dateDistanceDays('2026-11-29', '2026-11-30'), 1);
+  assert.equal(dateDistanceDays('2026-11-29', '2026-12-01'), 2);
+  assert.equal(dateDistanceDays('bad', '2026-11-29'), null);
+});
+
+test('validateDocumentExtraction accepts English dates including multi-date quotes and rejects mismatched dates', () => {
+  const mdy = validateDocumentExtraction(makeUsdInvoice({ date: '2026-04-29', dateQuote: 'Date of issue April 29, 2026' }));
+  assert.equal(mdy.records[0].fields.find(f => f.key === 'date').value, '2026-04-29');
+
+  const dmy = validateDocumentExtraction(makeUsdInvoice({ date: '2026-11-29', dateQuote: 'Issued 29 Nov 2026' }));
+  assert.equal(dmy.records[0].fields.find(f => f.key === 'date').value, '2026-11-29');
+
+  const multi = validateDocumentExtraction(makeUsdInvoice({
+    date: '2026-04-29',
+    dateQuote: 'Due date May 29, 2026 | Date of issue April 29, 2026'
+  }));
+  assert.equal(multi.records[0].fields.find(f => f.key === 'date').value, '2026-04-29');
+
+  assert.throws(() => validateDocumentExtraction(makeUsdInvoice({ date: '2026-04-30', dateQuote: 'Date of issue April 29, 2026' })));
+});
+
+test('matchDocumentRecords matches USD invoice via foreignAmount while blocking wildcard currencies, false merchant collisions, and distant processing dates', () => {
+  const reading = ready(makeUsdInvoice({ merchant: 'Synthetic, PBC' }));
+  const amexRow = {
+    line: 14,
+    kind: 'expense',
+    description: 'SYNTHETIC* CLOUD SUB',
+    purchaseDate: '2026-11-30', // +1 day JST vs US UTC Nov 29
+    processingDate: '2026-12-01',
+    amount: 35068,
+    currency: 'JPY',
+    foreignAmount: '220.00 USD',
+    exchangeRate: '159.40'
+  };
+  const [res] = matchDocumentRecords(reading, [amexRow]);
+  assert.equal(res.status, 'candidate');
+  assert.equal(res.matches[0].exact, true);
+
+  // Bare "220.00" (no currency) must stay review, NEVER exact candidate
+  const [bare] = matchDocumentRecords(reading, [{ ...amexRow, foreignAmount: '220.00' }]);
+  assert.equal(bare.status, 'review');
+
+  // NZD or EUR must NOT match USD
+  assert.equal(matchDocumentRecords(reading, [{ ...amexRow, foreignAmount: '220.00 NZD' }])[0].status, 'unmatched');
+  assert.equal(matchDocumentRecords(reading, [{ ...amexRow, foreignAmount: '220.00 EUR' }])[0].status, 'unmatched');
+
+  // Single shared generic/partial token must NOT become exact candidate
+  const tokyoDoc = ready(makeUsdInvoice({ merchant: 'Tokyo Marine' }));
+  assert.equal(matchDocumentRecords(tokyoDoc, [{ ...amexRow, description: 'TOKYO MIDTOWN' }])[0].status, 'review');
+
+  const appleDoc = ready(makeUsdInvoice({ merchant: 'Apple Music' }));
+  assert.equal(matchDocumentRecords(appleDoc, [{ ...amexRow, description: 'APPLE BANK' }])[0].status, 'review');
+
+  const jpAirDoc = ready(makeUsdInvoice({ merchant: 'Japan Synthetic Airlines' }));
+  assert.equal(matchDocumentRecords(jpAirDoc, [{ ...amexRow, description: 'AMAZON JAPAN MKTPLACE' }])[0].status, 'review');
+
+  // Distant purchase processed on invoice date must NOT become exact candidate
+  const julDoc = ready(makeUsdInvoice({ merchant: 'Synthetic, PBC', date: '2026-07-03', dateQuote: 'July 3, 2026' }));
+  const distantRow = { ...amexRow, purchaseDate: '2026-06-15', processingDate: '2026-07-03' };
+  assert.equal(matchDocumentRecords(julDoc, [distantRow])[0].status, 'review');
+});
+
+test('matchDocumentAcrossImports resolves the right monthly statement and flags duplicates as ambiguous', () => {
+  const reading = ready(makeUsdInvoice({ date: '2026-10-29', dateQuote: 'October 29, 2026' }));
+  const imports = [
+    {
+      importId: 'imp-sep',
+      rows: [{ line: 5, kind: 'expense', description: 'SYNTHETIC* CLOUD SUB', purchaseDate: '2026-09-29', amount: 34500, currency: 'JPY', foreignAmount: '220.00 USD' }]
+    },
+    {
+      importId: 'imp-oct',
+      rows: [{ line: 8, kind: 'expense', description: 'SYNTHETIC* CLOUD SUB', purchaseDate: '2026-10-29', amount: 34800, currency: 'JPY', foreignAmount: '220.00 USD' }]
+    },
+    {
+      importId: 'imp-nov',
+      rows: [{ line: 12, kind: 'expense', description: 'SYNTHETIC* CLOUD SUB', purchaseDate: '2026-11-29', amount: 35100, currency: 'JPY', foreignAmount: '220.00 USD' }]
+    }
+  ];
+
+  const [res] = matchDocumentAcrossImports(reading, imports);
+  assert.equal(res.status, 'candidate');
+  const exact = res.matches.filter(m => m.exact);
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].importId, 'imp-oct');
+  assert.equal(exact[0].line, 8);
+
+  const [amb] = matchDocumentAcrossImports(reading, [
+    imports[1],
+    { importId: 'imp-oct-dup', rows: [{ ...imports[1].rows[0], line: 9 }] }
+  ]);
+  assert.equal(amb.status, 'ambiguous');
+});
