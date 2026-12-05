@@ -10,7 +10,8 @@
 // sets them aside and still delivers its answer, and everything else about a page list stays refused; their
 // defects change a copy of the worker module or of the shared rule it imports. Checks 32 to 35 are the seller's
 // own answer on a site without a kind, the number row of an account that shows a stored seller, and the two
-// follow-ups of a change in the store.
+// follow-ups of a change in the store. Check 36 is the failed seller lookup that is not retried once its site
+// sells its own goods; its four defects are the four ways that hold can be too narrow or too wide.
 import { execFile } from 'node:child_process'
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -35,7 +36,7 @@ const unitTests = [
   'intake job: the worker delivers its answer with the usable pages when a page read failed',
   'a page whose title tag cleans to nothing is saved under its host'
 ]
-const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
 export const timeoutMs = 7200000
 const defects = [
   { name: 'unmarked document accepted', check: 2, failure: 'plain document accepted',
@@ -88,7 +89,15 @@ const defects = [
   { name: 'removed store entry followed by no search', check: 34, failure: 'got no search after its stored answer was removed',
     anchor: 'if (known.has(host) || own.has(host)) continue;', replacement: 'continue;' },
   { name: 'waiting retry withdrawn when the store gains its answer', check: 35, failure: 'a retry waiting in the queue was withdrawn',
-    anchor: /repeat: false,(\s+)correction: null,/g, replacement: 'correction: null,' }
+    anchor: /repeat: false,(\s+)correction: null,/g, replacement: 'correction: null,' },
+  { name: 'failed seller retried on a site that sells its own goods', check: 36, failure: 'a failed seller lookup was retried on a site that sells its own goods',
+    anchor: 'sellerTarget({}, row.identity || "", shop).kind === "own"', replacement: 'false' },
+  { name: 'stored site entry not applied to a failed seller', check: 36, failure: 'a failed seller lookup was retried on a site the store knows to sell its own goods',
+    anchor: 'withKnown(own.get(row.host), known.get(knownItemKey("website", row.host)))', replacement: 'own.get(row.host)' },
+  { name: 'seller the customer asked for held with its site', check: 36, failure: 'a seller the customer asked for was not retried',
+    anchor: 'row.type === "seller" && !row.correction', replacement: 'row.type === "seller"' },
+  { name: 'seller on an address with a fixed ruling held by its site’s kind', check: 36, failure: 'a seller on an address with a fixed ruling was not retried',
+    anchor: 'sellerTarget({}, row.identity || "", shop).kind === "own"', replacement: '(shop?.correction?.kind || shop?.kind) === "自社販売"' }
 ]
 // The worker and the shared rule it imports are not part of the built app. Each of these defects runs a
 // changed copy: of the worker module, or of `module` together with a worker copy that imports it.

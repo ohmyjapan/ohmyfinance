@@ -6,6 +6,7 @@
 // worker class with a stubbed interpreter; the other workers post over HTTP.
 // Checks 21 to 27 are the retry rule for a failed lookup, 28 to 31 the page reads the worker sets aside,
 // 32 to 35 the seller's own answer under a site without a kind, the number row for a stored seller, and two protections.
+// Check 36 is the failed seller lookup of a site that sells its own goods: not retried, with its two exceptions.
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
@@ -260,6 +261,7 @@ async function main() {
     const hoursAgo = hours => new Date(Date.now() - hours * 3600000)
     const finishedAt = (id, at) => rows.updateOne({ _id: id }, { $set: { finishedAt: at } })
     // The customer's own correction and re-read go through Navi's action, as on the order page.
+    // A customer has one conversation at a time: `block` and `target` choose the seller block, or another order of theirs.
     async function customerConversation(user, record, suffix) {
       const agent = await pair(user, suffix)
       await ok('finance-chat/worker/heartbeat', agent.token, {})
@@ -268,11 +270,13 @@ async function main() {
         text: 'この受付の購入サイトを指示どおり訂正してください。', context: { page: 'intake', recordId: record.id } })
       const { job } = await ok('finance-chat/worker/workspace-claim', agent.token, {})
       let slot = 1
-      return async changes => {
+      return async (changes, block = 'website', target = record) => {
         const act = (name, args) => call('finance-chat/worker/workspace/' + job.id + '/actions', agent.token, { lease: job.lease, name, args, slot: slot++ })
-        const party = (await act('get_intake_record', {})).data.result.website
-        const result = await act('correct_intake_party', { block: 'website', lookupKey: party.lookupKey, revision: party.revision, ...changes })
-        assert.equal(result.data.receipt?.state, 'done', 'customer ' + changes.change + ' on the website block')
+        const order = target === record ? {} : { recordId: target.id }
+        const read = (await act('get_intake_record', order)).data.result
+        const party = block === 'website' ? read.website : read.sellers[0]
+        const result = await act('correct_intake_party', { ...order, block, lookupKey: party.lookupKey, revision: party.revision, ...changes })
+        assert.equal(result.data.receipt?.state, 'done', 'customer ' + changes.change + ' on the ' + block + ' block')
       }
     }
 
@@ -1367,6 +1371,93 @@ async function main() {
       const after = await row(mine._id)
       assert.deepEqual([after?.state, after?.shown?.company, after?.shown?.number], ['queued', legalName, number],
         'a retry waiting in the queue was withdrawn when another account stored the answer')
+    })
+
+    // Check 36: a failed seller lookup the scan queued is not tried again once its site sells its own goods:
+    // the order already shows the site's company. A seller the customer asked for and an address with a
+    // fixed ruling keep their tries, and a held lookup is due again when its site no longer sells its own goods.
+    await check(36, async () => {
+      const host = 'mall36.example.invalid', stored = 'stored36.example.invalid'
+      const mallCompany = '架空モール株式会社', mallNumber = 'T1234567800361'
+      const unreadLine = '調査できませんでした（ページを読めませんでした）'
+      const next = await mallSite(host)
+      const first = await next()
+      await unread(first.id)
+      const other = await next()
+      await unread(other.id)
+      // a: the customer re-reads the site, and it answers that it sells its own goods.
+      const site = await lookup(east, host)
+      const correct = await customerConversation(east, first.rec, '33836')
+      await correct({ change: 'reread' })
+      const job = await claimRow(site._id)
+      assert.equal((await post(job, answer(job))).status, 200)
+      assert.equal((await row(site._id)).kind, '自社販売')
+      await until('tax-office page of the re-read site was not read', async () => {
+        assert.deepEqual(await searchJobs(), [])
+        return (await row(site._id)).taxPage
+      })
+      for (const { rec } of [first, other]) {
+        const line = (await detail(east, rec)).sellers[0]
+        assert.deepEqual([line.company, line.number, line.notes.includes(retryNote)], [legalName, number, false],
+          'the order does not show the company of a site that sells its own goods')
+      }
+      for (const { id } of [first, other]) await finishedAt(id, due())
+      await passes(3)
+      for (const { id } of [first, other]) {
+        assert.deepEqual(await stateOf(id), ['failed', undefined], 'a failed seller lookup was retried on a site that sells its own goods')
+      }
+      assert.deepEqual(await searchJobs(), [], 'a seller page of a site that sells its own goods was offered to the worker')
+
+      // c: a seller the customer asked for keeps its tries. Its line shows the failure and promises the retry.
+      await correct({ change: 'business' }, 'seller', other.rec)
+      assert.equal((await row(other.id)).state, 'queued', 'the customer’s ruling did not queue the seller')
+      await unread(other.id)
+      const asked = (await detail(east, other.rec)).sellers[0]
+      assert.ok(asked.text.includes(unreadLine) && asked.notes.includes(retryNote), 'the seller the customer asked for does not promise its retry')
+      await finishedAt(other.id, due())
+      assert.equal((await queued(other.id, 'a seller the customer asked for was not retried')).retries, 1, 'count of the retry the customer’s seller got')
+      assert.deepEqual(await stateOf(first.id), ['failed', undefined], 'a failed seller lookup was retried on a site that sells its own goods (second look)')
+      await unread(other.id)
+
+      // Due again: the customer corrects the site to a mall, and the held lookup is retried like any other.
+      await correct({ change: 'kind', kind: '出店者が販売' })
+      assert.equal((await queued(first.id, 'a held seller lookup was not retried once its site no longer sells its own goods')).retries, 1,
+        'count of the retry a held seller lookup got')
+      await unread(first.id)
+
+      // b: the account has no row for the site. The stored entry stands in, as it does on the order.
+      const theirs = await create(west, 'https://' + stored + '/shop/1')
+      await finishSite(west, stored, { kind: '出店者が販売', company: mallCompany, invoice: mallNumber })
+      const westSeller = await until('pass wrote no seller row for the finding account', () => rows.findOne({ ownerId: west._id, type: 'seller', host: stored }))
+      await unread(westSeller._id)
+      const item = 'https://' + stored + '/shop/2'
+      const mine = await create(east, item)
+      const held = await until('pass wrote no seller row for ' + item, () => rows.findOne({ ownerId: east._id, type: 'seller', identity: item }))
+      assert.equal(await lookup(east, stored), null, 'the account got a site row of its own')
+      await unread(held._id)
+      const reread = await customerConversation(west, theirs, '33936')
+      await reread({ change: 'reread' })
+      const again = await claimRow((await lookup(west, stored))._id)
+      assert.equal((await post(again, answer(again, { company: mallCompany, invoice: mallNumber }))).status, 200)
+      assert.equal((await entry(stored)).kind, '自社販売', 'the store did not take the site’s new kind')
+      const line = (await detail(east, mine)).sellers[0]
+      assert.deepEqual([line.company, line.number, line.pool, line.notes.includes(retryNote)], [mallCompany, mallNumber, 'confirmed', false],
+        'the stored company is not shown over the failed seller lookup')
+      await finishedAt(held._id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(held._id), ['failed', undefined], 'a failed seller lookup was retried on a site the store knows to sell its own goods')
+
+      // d: an address with a fixed ruling always gets its own seller lookup, whatever its site row says.
+      const ruled = 'https://jp.mercari.com/shops/product/Invented'
+      const bought = await create(east, ruled)
+      const market = await website(east, new URL(ruled).hostname)
+      const fixed = await until('pass wrote no seller row for ' + ruled, () => rows.findOne({ ownerId: east._id, type: 'seller', identity: ruled }))
+      await unread(market._id)
+      await correct({ change: 'kind', kind: '自社販売' }, 'website', bought)
+      await unread(fixed._id)
+      await finishedAt(fixed._id, due())
+      assert.equal((await queued(fixed._id, 'a seller on an address with a fixed ruling was not retried')).retries, 1,
+        'count of the retry a seller on an address with a fixed ruling got')
     })
 
     if (failed.length) process.exitCode = 1

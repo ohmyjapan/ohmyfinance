@@ -291,7 +291,8 @@ async function readTaxCaptures(ownerIds: any[]) {
 // is retried after the JST day changes and is not counted. Every other failure, and an outage
 // that another delivered report has ended for this row, is retried 12 hours after each failure,
 // `lookupRetryLimit` times in all. No retry opens a site or seller the store of known numbers
-// answers, and one site or seller is retried for one listed account at a time.
+// answers, and one site or seller is retried for one listed account at a time. Nor is a seller
+// the scan queued retried while its site sells its own goods: the site's company is the seller.
 async function retryFailedLookups(ownerIds: any[], now: Date) {
   const waited = new Date(+now - retryWaitMs)
   const due = await IntakeLookup.find({
@@ -304,7 +305,7 @@ async function retryFailedLookups(ownerIds: any[], now: Date) {
       retries: { $not: { $gte: lookupRetryLimit } },
       finishedAt: { $lte: waited }
     }]
-  }).select('ownerId type host identity failure retryStopped revision retries').sort({ finishedAt: 1, _id: 1 }).lean()
+  }).select('ownerId type host identity failure retryStopped revision retries correction.operationId').sort({ finishedAt: 1, _id: 1 }).lean()
   if (!due.length) return
   const site = (row: any) => knownItemKey(row.type, row.host, row.identity || '')
   // The same site or seller in any listed account: waiting, being searched, or failed within the wait.
@@ -316,8 +317,22 @@ async function retryFailedLookups(ownerIds: any[], now: Date) {
   const answered = new Set<string>()
   for (const ownerId of new Set(due.map(row => String(row.ownerId)))) {
     const mine = due.filter(row => String(row.ownerId) === ownerId && (row.type === 'website' || row.type === 'seller'))
-    const known = await readKnown(ownerId, mine.map(row => ({ type: row.type, host: row.host, identity: row.identity || '' })))
+    // A seller the customer asked for keeps its tries: its order line shows the failure and promises the retry.
+    const scanned = mine.filter(row => row.type === 'seller' && !row.correction)
+    const hosts = [...new Set(scanned.map(row => row.host))]
+    const known = await readKnown(ownerId, [...mine.map(row => ({ type: row.type, host: row.host, identity: row.identity || '' })),
+      ...hosts.map(host => ({ type: 'website' as const, host }))])
     for (const row of mine) if (known.has(site(row))) answered.add(String(row._id))
+    if (hosts.length) {
+      const sites = await IntakeLookup.find({ ownerId, key: { $in: hosts.map(host => intakeLookupKey(ownerId, 'website', host)) } })
+        .select('host kind shown correction').lean()
+      const own = new Map<string, any>(sites.map(row => [row.host, row]))
+      // The test the scan and the order page use: an address with a fixed ruling is never the site's own sale.
+      for (const row of scanned) {
+        const shop = withKnown(own.get(row.host), known.get(knownItemKey('website', row.host)))
+        if (sellerTarget({}, row.identity || '', shop).kind === 'own') answered.add(String(row._id))
+      }
+    }
   }
   for (const row of due) {
     const item = site(row)
