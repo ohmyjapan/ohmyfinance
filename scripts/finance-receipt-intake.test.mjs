@@ -159,10 +159,9 @@ test('matchDocumentAcrossImports resolves the right monthly statement and flags 
 
   const [res] = matchDocumentAcrossImports(reading, imports);
   assert.equal(res.status, 'candidate');
-  const exact = res.matches.filter(m => m.exact);
-  assert.equal(exact.length, 1);
-  assert.equal(exact[0].importId, 'imp-oct');
-  assert.equal(exact[0].line, 8);
+  assert.equal(res.matches.length, 1);
+  assert.equal(res.matches[0].importId, 'imp-oct');
+  assert.equal(res.matches[0].line, 8);
 
   const [amb] = matchDocumentAcrossImports(reading, [
     imports[1],

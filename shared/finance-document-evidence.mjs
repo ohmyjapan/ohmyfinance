@@ -112,7 +112,8 @@ export function matchDocumentAcrossImports(reading,imports,valuesByImportLine={}
    for(const m of scoped.matches)matches.push({importId:batch.importId,...m});
   }
   const exact=matches.filter(m=>m.exact);
-  return {record:record.index,status:exact.length===1?'candidate':exact.length>1?'ambiguous':matches.length?'review':'unmatched',matches};
+  const ranked=(exact.length?exact:matches).sort((a,b)=>(Number(b.exact)-Number(a.exact))||(a.conflicts.length-b.conflicts.length)||(b.signals.length-a.signals.length));
+  return {record:record.index,status:exact.length===1?'candidate':exact.length>1?'ambiguous':matches.length?'review':'unmatched',matches:ranked};
  });
 }
 
