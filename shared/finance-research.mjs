@@ -55,6 +55,24 @@ export function validateSources(input) {
   return {id:s.id,kind:s.kind,text,title,url,hash:s.hash,capturedAt:s.capturedAt,...(s.documentId?{documentId:string(s.documentId,24)}:{})};
  });
 }
+// A page read that failed is saved like any read: a waiting room answers with an empty page, and the browser shows its
+// own error page under an address that is not https. This sorts and refuses nothing: such a web capture after the first
+// source goes to `skipped` with its reason, and every other entry stays, the same object in the same order, for the
+// strict check above.
+export function usableSources(input){
+ if(!Array.isArray(input))return {sources:input,skipped:[]};
+ const blank=v=>typeof v==='string'&&!v.trim(),sources=[],skipped=[];
+ input.forEach((s,i)=>{
+  let reason='';
+  if(i>0&&s&&s.kind==='web'){
+   if(blank(s.text))reason='empty_text';
+   else if(blank(s.title))reason='empty_title';
+   else if(typeof s.url==='string'&&s.url){try{if(new URL(s.url).protocol!=='https:')reason='not_https'}catch{}}
+  }
+  if(reason)skipped.push({id:s.id,kind:s.kind,url:s.url,reason,capturedAt:s.capturedAt});else sources.push(s);
+ });
+ return {sources,skipped};
+}
 // A registration number may be printed with spaces between its characters, as the tax office's page prints it.
 // The quote shows the number when it holds it letter for letter, or holds the same T and the same 13 digits on one
 // line with only spaces between them: no letter or digit touching the T, and no further digit after the thirteenth.

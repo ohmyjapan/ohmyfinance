@@ -135,7 +135,7 @@ export class ResearchTools {
    if(data.mimeType==='application/pdf')return this.document(data.bytes,data.mimeType,'仕入れ先のPDF',data.url,{publicPage:true});
    if(!['text/html','text/plain','application/json','application/xhtml+xml'].includes(data.mimeType))throw Error('Unsupported public page');
    const html=data.bytes.toString('utf8'),title=html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]||new URL(data.url).hostname;
-   return this.add('web',htmlText(title),htmlText(html),data.url);
+   return this.add('web',htmlText(title)||new URL(data.url).hostname,htmlText(html),data.url);
   }
   if(name==='search_mail'){
    if(typeof args.terms!=='string'||args.terms.length>150||/[:{}()"\\\r\n]/.test(args.terms)||!args.terms.trim())throw Error('Use plain merchant or order search terms');

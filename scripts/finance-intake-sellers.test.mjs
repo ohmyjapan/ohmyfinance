@@ -208,6 +208,60 @@ test('known numbers: the seller line of a site without a kind says why its items
   assert.equal(line(found).company, undefined, 'the site company is not offered as the seller')
 })
 
+// A failed lookup is tried again by itself: 12 hours later, three times. The line promises the next
+// try only while one is coming. A worker outage keeps its own promise until its retries are stopped.
+test('known numbers: a failed line promises another try only while one is left', async () => {
+  const { websiteBlock, sellerBlock, lookupRetryLimit } = await rules()
+  const note = '次回の定期処理でもう一度調べます'
+  assert.equal(lookupRetryLimit, 3)
+  const failed = (failure, more = {}) => ({ state: 'failed', failure, shown: { state: 'failed', failure }, ...more })
+  for (const retries of [undefined, 0, 1, 2]) {
+    assert.deepEqual(websiteBlock(url, failed('page_unreadable', { retries })).notes, [note], 'tries left at ' + retries)
+  }
+  assert.deepEqual(websiteBlock(url, failed('page_unreadable', { retries: 3 })).notes, [], 'no try left after the third')
+  assert.deepEqual(websiteBlock(url, failed('result_refused', { retries: 4 })).notes, [])
+  assert.equal(websiteBlock(url, failed('page_unreadable', { retries: 3 })).status, '調査できませんでした（ページを読めませんでした）')
+  // A seller line and the waiting line of a failed site follow the same count.
+  assert.deepEqual(sellerBlock(record(), url, site, failed('output_invalid'), null).notes, [note])
+  assert.deepEqual(sellerBlock(record(), url, site, failed('output_invalid', { retries: 3 }), null).notes, [])
+  assert.deepEqual(sellerBlock(record(), url, failed('page_unreadable', { retries: 2 }), null, null).notes, [note])
+  assert.deepEqual(sellerBlock(record(), url, failed('page_unreadable', { retries: 3 }), null, null).notes, [])
+  // The outage note is unchanged, whatever the count. Once its retries are stopped the row follows the count.
+  assert.deepEqual(websiteBlock(url, failed('worker_lost')).notes, [note])
+  assert.deepEqual(websiteBlock(url, failed('worker_lost', { retries: 3 })).notes, [note])
+  assert.deepEqual(websiteBlock(url, failed('timed_out', { retryStopped: true, retries: 2 })).notes, [note])
+  assert.deepEqual(websiteBlock(url, failed('timed_out', { retryStopped: true, retries: 3 })).notes, [])
+})
+
+// A seller found while its site said 出店者が販売 keeps its line when the site is searched again and
+// that search fails or finishes without a kind. Only the account's own answer does: everything else waits.
+test('known numbers: a seller the account found stays on the order while its site has no kind', async () => {
+  const { sellerBlock, withKnown } = await rules()
+  const company = '架空販売株式会社', number = 'T1234567800044'
+  const found = { state: 'ready', kind: '事業者', shown: { state: 'found', day, company, number, sources: [url] } }
+  const entry = { pool: 'confirmed', company, number, kind: '事業者', sources: [url], day, own: false }
+  const failure = { state: 'failed', failure: 'output_invalid', shown: { state: 'failed', failure: 'output_invalid' } }
+  const refused = '調査できませんでした（調査結果を検証できませんでした）'
+  for (const [label, website, waiting] of [
+    ['ready without a kind', { state: 'ready', kind: '', shown: { state: 'found', day, company: '架空モール株式会社' } }, '販売者の種別を確認できませんでした'],
+    ['failed', { ...failure, kind: '' }, refused],
+    ['queued again after a failure', { state: 'queued', kind: '', shown: failure.shown }, refused]
+  ]) {
+    const line = seller => sellerBlock(record(), url, website, seller, null)
+    const own = line(found)
+    assert.deepEqual([own.company, own.number, own.status], [company, number, undefined], 'found seller under a site ' + label)
+    assert.deepEqual([own.registryLine, own.notes, own.sources], ['国税庁公表サイトを確認中', [], [url]], 'the seller’s own line, not the site’s: ' + label)
+    assert.equal(line({ state: 'ready', shown: { state: 'private', day } }).status, '個人の出品（販売ページの調査結果・' + day + '）', 'private ruling under a site ' + label)
+    const none = line(null)
+    assert.deepEqual([none.status, none.company], [waiting, undefined], 'an item without a seller waits under a site ' + label)
+    for (const [name, seller] of [['stored stand-in', withKnown(undefined, entry)], ['failed', failure], ['queued', { state: 'queued' }],
+      ['no company', { state: 'ready', shown: { state: 'no-company', day } }], ['unidentified', { state: 'ready', shown: { state: 'unidentified', day } }],
+      ['no row', undefined]]) {
+      assert.deepEqual(line(seller), none, name + ' seller under a site ' + label + ' shows the waiting line')
+    }
+  }
+})
+
 test('known numbers: a stored entry stands in unless the row holds its own answer', async () => {
   const { withKnown, websiteBlock, sellerBlock, sellerTarget } = await rules()
   const entry = { pool: 'confirmed', company: '株式会社架空空色', number: 'T1234567800001', kind: '自社販売', sources: [url], day, own: false }

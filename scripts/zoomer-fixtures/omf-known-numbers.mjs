@@ -5,6 +5,12 @@
 // Checks 17 to 19 are the spaced registration number: accepted at the server and by the real worker class,
 // and everything that must stay refused. Check 20 runs the two pure unit suites that state the same rule.
 // Check 16 (the worker tool marks a public PDF) is a unit test run by omf-intake.mjs.
+// Checks 21 to 27 are the retry of a failed lookup: 12 hours after each failure, three times, never while the
+// store answers it, one account at a time. Checks 28 to 31 are page reads that failed: the real worker class
+// sets them aside and still delivers its answer, and everything else about a page list stays refused; their
+// defects change a copy of the worker module or of the shared rule it imports. Checks 32 to 35 are the seller's
+// own answer on a site without a kind, the number row of an account that shows a stored seller, and the two
+// follow-ups of a change in the store.
 import { execFile } from 'node:child_process'
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -13,16 +19,24 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const script = 'scripts/finance-known-numbers-integration.cjs'
 const workerModule = 'research-worker/worker.mjs'
+const sourceRules = 'shared/finance-research.mjs'
 const unitScripts = ['scripts/finance-research.test.mjs', 'scripts/finance-intake-sellers.test.mjs']
 // The unit tests of check 20 that must be present and green, by name.
 const unitTests = [
   'a T-number shown with same-line spaces between its characters is literal evidence for the same digits',
   'a spaced T-number proof still needs the same digits on one line, and the answer itself stays unspaced',
   'a T-number needs a literal captured source, not a model assertion',
-  'known numbers: a number quoted from the spaced tax-office line is kept on the order'
+  'known numbers: a number quoted from the spaced tax-office line is kept on the order',
+  'known numbers: a failed line promises another try only while one is left',
+  'known numbers: a seller the account found stays on the order while its site has no kind',
+  'a failed page read is set aside before the strict source check, and nothing else is',
+  'research job: the worker delivers its answer with the usable pages when a page read failed',
+  'evaluation job: the worker delivers its answer with the usable pages when a page read failed',
+  'intake job: the worker delivers its answer with the usable pages when a page read failed',
+  'a page whose title tag cleans to nothing is saved under its host'
 ]
-const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19]
-export const timeoutMs = 3600000
+const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+export const timeoutMs = 7200000
 const defects = [
   { name: 'unmarked document accepted', check: 2, failure: 'plain document accepted',
     anchor: 's.kind === "document" && marked.has(s.id) && s.url.startsWith("https://")', replacement: 's.kind === "document"' },
@@ -39,7 +53,7 @@ const defects = [
   { name: 'failed site fans out to its product pages', check: 9, failure: 'failed site searched once per product page',
     anchor: "if (kind !== '出店者が販売' && kind !== '出店者と個人') return { kind: 'waiting-site' }",
     replacement: "if (!kind && !website?.shown && !['failed', 'ready'].includes(website?.state)) return { kind: 'waiting-site' }" },
-  { name: 'site retried every day', check: 9, failure: 'site retried more than once',
+  { name: 'site retried every day', check: 27, failure: 'site without a kind retried more than once',
     anchor: 'siteRetried: { $ne: true },', replacement: 'siteRetried: { $in: [true, false, null] },' },
   { name: 'list outranks a found lookup', check: 10, failure: 'found lookup outranks the list',
     anchor: 'for (const pool of ["confirmed", "list"]) {', replacement: 'for (const pool of ["list", "confirmed"]) {' },
@@ -56,7 +70,39 @@ const defects = [
   { name: 'spaced longer number accepted as its first thirteen digits', check: 19, failure: '14th digit accepted by the server',
     anchor: "(?!'+numberSpace+'*[0-9])", replacement: '' },
   { name: 'digits on two lines joined into one number', check: 19, failure: 'line break between digits accepted by the server',
-    anchor: "const numberSpace='[ \\\\t", replacement: "const numberSpace='[ \\\\n\\\\t" }
+    anchor: "const numberSpace='[ \\\\t", replacement: "const numberSpace='[ \\\\n\\\\t" },
+  { name: 'failed lookup retried without the 12-hour wait', check: 21, failure: 'was retried after 11 hours',
+    anchor: 'finishedAt: { $lte: waited }', replacement: 'finishedAt: { $lte: now }' },
+  { name: 'failed lookup retried without a limit', check: 22, failure: 'failed lookup retried more than three times',
+    anchor: 'retries: { $not: { $gte: lookupRetryLimit } },', replacement: '' },
+  { name: 'failed lookup retried although the store answers it', check: 24, failure: 'was retried although the store answers it',
+    anchor: 'if (answered.has(String(row._id))) continue;', replacement: 'if (false) continue;' },
+  { name: 'every account retries a failed site at once', check: 25, failure: 'two accounts retried one site together',
+    anchor: 'if (busy.has(item)) continue;', replacement: 'if (false) continue;' },
+  { name: 'outage retry counted against the three tries', check: 26, failure: 'an outage retry was counted',
+    anchor: 'counted ? { revision: 1, retries: 1 } : { revision: 1 }', replacement: '{ revision: 1, retries: 1 }' },
+  { name: 'seller’s own answer hidden while its site has no kind', check: 32, failure: 'the seller’s own answer left the order',
+    anchor: "!seller?.known && (seller?.shown?.company || seller?.shown?.state === 'private')", replacement: 'false' },
+  { name: 'stored seller read only for a seller without a row', check: 33, failure: 'got no number row',
+    anchor: '!ownAnswer(seen.get(key))', replacement: '!seen.has(key)' },
+  { name: 'removed store entry followed by no search', check: 34, failure: 'got no search after its stored answer was removed',
+    anchor: 'if (known.has(host) || own.has(host)) continue;', replacement: 'continue;' },
+  { name: 'waiting retry withdrawn when the store gains its answer', check: 35, failure: 'a retry waiting in the queue was withdrawn',
+    anchor: /repeat: false,(\s+)correction: null,/g, replacement: 'correction: null,' }
+]
+// The worker and the shared rule it imports are not part of the built app. Each of these defects runs a
+// changed copy: of the worker module, or of `module` together with a worker copy that imports it.
+const workerDefects = [
+  { name: 'public PDF mark dropped by the worker', check: 1, failure: 'citing the public PDF was refused',
+    anchor: 'publicPages.has(s.id)', replacement: 'false' },
+  { name: 'worker checks the page list before setting failed reads aside', check: 28, failure: 'the worker dropped its answer over failed page reads',
+    anchor: 'validateSources(kept.sources)', replacement: 'validateSources(evidence.sources)' },
+  { name: 'worker posts the kept pages without the strict check', check: 31, failure: 'posted by the worker as a result',
+    anchor: 'sources=validateSources(kept.sources)', replacement: 'sources=kept.sources' },
+  { name: 'browser error page not set aside', module: sourceRules, check: 30, failure: 'did not get exactly one correction call',
+    anchor: "reason='not_https'", replacement: "reason=''" },
+  { name: 'first source may be set aside', module: sourceRules, check: 31, failure: 'posted by the worker as a result',
+    anchor: 'i>0&&', replacement: '' }
 ]
 
 async function builtModules(directory) {
@@ -101,24 +147,35 @@ function flipped(run, defect) {
   return defect.name + ': ' + (red ? failure : 'NOT DETECTED, exit ' + run.code + (failure ? ' (' + failure + ')' : ''))
 }
 
-// The worker is not part of the built app. Its defect runs a copy of the module with the mark dropped
-// again after validation; the copy imports the real neighbours by their file addresses.
-async function workerDefect(app) {
-  const source = pathToFileURL(path.join(root, workerModule))
+const occurrences = (text, anchor) => typeof anchor === 'string' ? text.split(anchor).length - 1 : (text.match(anchor) || []).length
+
+// A copy of a module outside its folder: it imports its real neighbours by their file addresses,
+// except the ones `redirect` points at another copy.
+const standalone = (text, source, redirect = {}) => text
+  .replace(/from\s+'(\.{1,2}\/[^']+)'/g, (_, specifier) => {
+    const address = new URL(specifier, source).href
+    return 'from ' + JSON.stringify(redirect[address] || address)
+  })
+  .replaceAll('import.meta.url', JSON.stringify(source.href))
+
+async function workerDefect(app, defect, index) {
+  const worker = pathToFileURL(path.join(root, workerModule))
+  const source = pathToFileURL(path.join(root, defect.module || workerModule))
   const original = await readFile(source, 'utf8')
-  const anchor = 'publicPages.has(s.id)'
-  if (original.split(anchor).length !== 2) return { note: 'public PDF mark dropped by the worker: anchor matches ' + (original.split(anchor).length - 1), red: false }
-  const changed = original.replace(anchor, 'false')
-    .replace(/from\s+'(\.{1,2}\/[^']+)'/g, (_, specifier) => 'from ' + JSON.stringify(new URL(specifier, source).href))
-    .replaceAll('import.meta.url', JSON.stringify(source.href))
-  const file = path.join(app, 'worker-without-mark.mjs')
-  await writeFile(file, changed)
-  const defect = { name: 'public PDF mark dropped by the worker', check: 1, failure: 'citing the public PDF was refused' }
-  const note = flipped(await integration(app, 1, file), defect)
+  const hits = occurrences(original, defect.anchor)
+  if (hits !== 1) return { note: defect.name + ': anchor matches ' + hits, red: false }
+  let file = path.join(app, 'defect-' + index + '-' + path.basename(defect.module || workerModule))
+  await writeFile(file, standalone(original.replace(defect.anchor, defect.replacement), source))
+  if (defect.module) {
+    const changed = pathToFileURL(file).href
+    file = path.join(app, 'defect-' + index + '-worker.mjs')
+    const text = await readFile(worker, 'utf8')
+    if (occurrences(text, "from '../" + defect.module + "'") !== 1) return { note: defect.name + ': the worker does not import ' + defect.module, red: false }
+    await writeFile(file, standalone(text, worker, { [source.href]: changed }))
+  }
+  const note = flipped(await integration(app, defect.check, file), defect)
   return { note, red: !note.includes('NOT DETECTED') }
 }
-
-const occurrences = (text, anchor) => typeof anchor === 'string' ? text.split(anchor).length - 1 : (text.match(anchor) || []).length
 
 export default {
   name: 'omf-known-numbers',
@@ -142,9 +199,11 @@ export default {
       const missing = checks.filter(number => !lines.includes('PASS known:' + number)).concat(unit.pass ? [] : [20])
       if (missing.length) throw Error('control missing green ' + missing.map(number => 'known:' + number).join(', '))
       pass = control.code === 0
-      const worker = await workerDefect(app)
-      notes.push(worker.note)
-      if (!worker.red) pass = false
+      for (const [index, defect] of workerDefects.entries()) {
+        const worker = await workerDefect(app, defect, index)
+        notes.push(worker.note)
+        if (!worker.red) pass = false
+      }
       const files = await builtModules(path.join(output, 'server/chunks'))
       for (const defect of defects) {
         let original, target, hits = 0

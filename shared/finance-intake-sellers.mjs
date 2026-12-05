@@ -109,6 +109,8 @@ export function sellerBusinessKind(order, address, website, auctionPage) {
 
 export const workerFailures = ['interpreter_failed', 'delivery_failed', 'timed_out', 'worker_lost']
 export const retryableWorkerFailure = code => workerFailures.includes(code)
+// A lookup that failed for a reason of its own is tried again this many times, then stays failed.
+export const lookupRetryLimit = 3
 const validationFailures = ['result_refused', 'evidence_invalid', 'output_invalid', 'search_review_failed',
   'purpose_invalid', 'purpose_customer_conflict', 'search_scope_invalid', 'question_repeated']
 export function failureText(code) {
@@ -302,7 +304,9 @@ function knownNote(known) {
 function failedLine(row) {
   const shown = row.shown
   const failure = row.failure || shown?.failure
-  const notes = retryableWorkerFailure(failure) && !row.retryStopped ? ['次回の定期処理でもう一度調べます'] : []
+  // Another automatic try is coming: after an outage, or while the row has tries left.
+  const coming = retryableWorkerFailure(failure) && !row.retryStopped || (row.retries || 0) < lookupRetryLimit
+  const notes = coming ? ['次回の定期処理でもう一度調べます'] : []
   return { status: failureText(failure), notes }
 }
 
@@ -378,7 +382,8 @@ export function sellerBlock(order, address, website, seller, auctionPage) {
   else if (kind === 'file-private') fields = { status: privateAt('ファイルにSTORE表示なし') }
   else if (kind === 'private') fields = { status: '個人の出品' }
   else if (kind === 'site-private') fields = { status: privateAt(website.correction?.kind ? 'お客様の訂正' : 'サイトの調査結果') }
-  else if (kind === 'waiting-site') fields = waitingSite(website)
+  // A seller the account itself found (not a stored stand-in) keeps its line while its site has no kind.
+  else if (kind === 'waiting-site') fields = !seller?.known && (seller?.shown?.company || seller?.shown?.state === 'private') ? presented(seller, 'seller', order.values?.purchaseDate) : waitingSite(website)
   else if (kind === 'own') {
     fields = presented(website, 'website', order.values?.purchaseDate)
     // A site answered by a customer list was never searched: its own note already says where the answer came from.

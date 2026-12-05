@@ -149,3 +149,92 @@ test('public HTML capture persists the same validated text and hash that the mod
  const plainMail=await tools.call('read_mail',{messageId:'plain-mail'});assert.ok(plainMail.source.text.endsWith('Plain <p>literal</p> receipt'),'plain mail is not passed through HTML extraction');
  assert.equal(validateSources(tools.sources).length,3);assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir,'evidence.json'),'utf8')).sources,tools.sources);
 });
+
+// A page read that failed (a waiting room's empty page, the browser's own error page) is saved with its id like any read.
+// The worker sets it aside before the strict check, so one such read no longer drops the whole answer. The strict check is unchanged.
+const read=(id,over={})=>{const text=over.text??'Synthetic page '+id;return {id,kind:'web',title:'Synthetic page',url:'https://example.invalid/'+id,capturedAt:'2026-04-02T00:00:00.000Z',...over,text,hash:hash(text)}};
+const firstSource=text=>({...read('s0',{text}),kind:'context',title:'Synthetic request',url:''});
+const browserError='chrome-error://chromewebdata/';
+test('a failed page read is set aside before the strict source check, and nothing else is',async()=>{
+ const {usableSources}=await import('../shared/finance-research.mjs');
+ const first=firstSource('Synthetic request');
+ const kept=[first,read('s6'),{...read('s7',{text:''}),kind:'mail'},{...read('s8',{title:''}),kind:'document'},{...read('s9',{url:browserError}),kind:'search'},read('s10',{url:''}),read('s11',{url:'not an address'}),{...read('s12'),title:undefined},null];
+ const failed=[read('s1',{text:''}),read('s2',{text:' \n\t'}),read('s3',{title:' '}),read('s4',{url:browserError}),read('s5',{url:'http://example.invalid/plain'})];
+ const list=[first,...failed,...kept.slice(1)];
+ const {sources,skipped}=usableSources(list);
+ assert.deepEqual(skipped,failed.map((s,i)=>({id:s.id,kind:'web',url:s.url,reason:['empty_text','empty_text','empty_title','not_https','not_https'][i],capturedAt:s.capturedAt})));
+ assert.equal(sources.length,kept.length);sources.forEach((s,i)=>assert.equal(s,kept[i],'kept entry '+i+' is the same object in the same place'));
+ assert.equal(list.length,14,'the list itself is not changed');
+ // The first entry is the request itself and is never set aside, whatever it holds.
+ for(const blank of [firstSource(''),read('s0',{text:''}),read('s0',{url:browserError}),read('s0',{title:''})]){
+  const sorted=usableSources([blank,read('s1')]);assert.deepEqual(sorted.skipped,[]);assert.equal(sorted.sources[0],blank);
+ }
+ // Not a list: handed on as it is, for the strict check to refuse.
+ for(const value of [null,undefined,'s0',{sources:[]}]){const sorted=usableSources(value);assert.equal(sorted.sources,value);assert.deepEqual(sorted.skipped,[]);assert.throws(()=>validateSources(sorted.sources))}
+ // The strict check still refuses the unsorted list, and after the sort everything it refused in another kind of source.
+ assert.throws(()=>validateSources([first,read('s1',{text:''}),read('s6')]),/Missing source evidence/);
+ assert.throws(()=>validateSources([first,read('s3',{title:' '}),read('s6')]),/Missing source evidence/);
+ assert.throws(()=>validateSources([first,read('s4',{url:browserError}),read('s6')]),/Invalid source URL/);
+ assert.deepEqual(validateSources(usableSources([first,...failed,read('s6')]).sources).map(s=>s.id),['s0','s6']);
+ for(const bad of [{...read('s7',{text:''}),kind:'mail'},{...read('s8',{title:''}),kind:'document'},{...read('s9',{url:browserError}),kind:'search'},read('s11',{url:'not an address'}),
+  read('s6',{url:'https://user:pass@example.invalid/'}),{...read('s6'),hash:'0'},{...read('s6'),kind:'page'},read('s0'),read('s6',{text:'Forbidden'+String.fromCharCode(1)})]){
+  const sorted=usableSources([first,bad]);assert.deepEqual(sorted.skipped,[]);assert.throws(()=>validateSources(sorted.sources),'still refused: '+JSON.stringify(bad).slice(0,80));
+ }
+});
+// One worker path serves every kind of research job. The api is stubbed, as in finance-search-review.test.mjs.
+async function workerRun(t,mode,evidence,interpreterReport){
+ const fs=await import('node:fs/promises'),os=await import('node:os'),path=await import('node:path');
+ const {ResearchWorker}=await import('../research-worker/worker.mjs');
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'omf-usable-sources-')),deliveries=[];let calls=0;
+ t.after(async()=>{if(path.dirname(path.resolve(dir))!==path.resolve(os.tmpdir())||!path.basename(dir).startsWith('omf-usable-sources-'))throw Error('Unsafe test cleanup');await fs.rm(dir,{recursive:true,force:true})});
+ const job={id:'synthetic-job',mode,lease:'synthetic-lease',context,sources:evidence.slice(0,1),instruction:'Synthetic test only'};
+ const worker=new ResearchWorker({baseUrl:'http://127.0.0.1:8080',cliPath:'unused',inferenceDirectory:dir},dir,{log:()=>{},invokeInterpreter:async(cli,args,options)=>{
+  if(++calls===1)await fs.writeFile(path.join(path.dirname(options.env.OMF_RESEARCH_JOB_FILE),'evidence.json'),JSON.stringify({sources:evidence,registry:null}));
+  return JSON.stringify({structured_output:interpreterReport});
+ }});
+ const claims={research:'claim',evaluation:'evaluation/claim',intake:'intake/claim'};
+ worker.api=async(route,body)=>{if(Object.values(claims).includes(route))return {job:route===claims[mode]?job:null};if(route.endsWith('/result'))deliveries.push({route,body});return {success:true}};
+ assert.equal(await worker.cycle(),true);
+ const folders=await fs.readdir(path.join(dir,'jobs'));assert.equal(folders.length,1);
+ const notes=await fs.readFile(path.join(dir,'jobs',folders[0],'skipped-sources.json'),'utf8').then(JSON.parse,()=>null);
+ return {deliveries,calls,notes};
+}
+for(const mode of ['research','evaluation','intake'])test(mode+' job: the worker delivers its answer with the usable pages when a page read failed',async t=>{
+ const first=firstSource(JSON.stringify(context));
+ const evidence=[first,read('s1',{text:''}),read('s2',{url:browserError}),read('s3',{text:'Synthetic Co T1234567890123'}),read('s4',{title:''})];
+ const answer={summary:'Evidence candidate',question:'',supplier:null,findings:[{field:'invoiceNumber',valueJson:JSON.stringify('T1234567890123'),basis:'literal',reason:'Review this evidence',citations:[{sourceId:'s3',quote:'T1234567890123'}]}]};
+ const route=(mode==='research'?'':mode+'/')+'synthetic-job/result';
+ const done=await workerRun(t,mode,evidence,answer);
+ assert.equal(done.calls,1,'no correction call for an unquoted failed read');
+ assert.deepEqual(done.deliveries.map(d=>[d.route,d.body.failed]),[[route,undefined]],'one result post, not a failed one');
+ const sent=done.deliveries[0].body;
+ assert.deepEqual(sent.sources,validateSources([first,evidence[3]]),'s0 first and unchanged, then the usable page');
+ assert.deepEqual(validateSources(sent.sources),sent.sources,'the receiver’s own check accepts the posted list');
+ assert.deepEqual(sent.report,answer,'the answer is sent as the worker wrote it');
+ assert.deepEqual(done.notes,[{id:'s1',kind:'web',url:evidence[1].url,reason:'empty_text',capturedAt:evidence[1].capturedAt},{id:'s2',kind:'web',url:browserError,reason:'not_https',capturedAt:evidence[2].capturedAt},
+  {id:'s4',kind:'web',url:evidence[4].url,reason:'empty_title',capturedAt:evidence[4].capturedAt}],'the failed reads are noted in the job folder');
+ // A job that fails for another reason still posts its usable pages on the failed post.
+ const later=await workerRun(t,mode,evidence,{summary:5});
+ assert.equal(later.calls,2,'the worker tried its one correction');
+ assert.deepEqual(later.deliveries.map(d=>[d.route,d.body.failed,d.body.diagnostic]),[[route,true,{code:'output_invalid',correctionAttempted:true}]]);
+ assert.deepEqual(later.deliveries[0].body.sources,validateSources([first,evidence[3]]),'the failed post carries the usable pages');
+ assert.equal(later.deliveries[0].body.report,undefined,'a failed post never carries a report');
+ // Everything else in the saved list still fails the job before any answer is sent.
+ const refused=await workerRun(t,mode,[first,{...read('s1',{text:''}),kind:'mail'},evidence[3]],answer);
+ assert.deepEqual(refused.deliveries.map(d=>[d.body.failed,d.body.diagnostic,d.body.sources.map(s=>s.id)]),[[true,{code:'evidence_invalid',correctionAttempted:false},['s0']]]);
+ assert.equal(refused.calls,1);assert.equal(refused.notes,null);
+});
+test('a page whose title tag cleans to nothing is saved under its host',async t=>{
+ const fs=await import('node:fs/promises'),os=await import('node:os'),path=await import('node:path');
+ const {ResearchTools}=await import('../research-worker/tools.mjs');
+ const {usableSources}=await import('../shared/finance-research.mjs');
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'omf-capture-title-'));
+ t.after(async()=>{if(path.dirname(path.resolve(dir))!==path.resolve(os.tmpdir())||!path.basename(dir).startsWith('omf-capture-title-'))throw Error('Unsafe test cleanup');await fs.rm(dir,{recursive:true,force:true})});
+ const pages={blank:'<title> </title><p>株式会社サンプル</p>',markup:'<title><span></span>&nbsp;</title><p>株式会社サンプル 会社概要</p>',missing:'<p>株式会社サンプル 特定商取引法</p>',named:'<title>Synthetic shop</title><p>株式会社サンプル 店舗</p>'};
+ const tools=new ResearchTools({}, {sources:[firstSource('Synthetic request')]},dir,{get:async url=>({bytes:Buffer.from(pages[new URL(url).pathname.slice(1)]),mimeType:'text/html',url})});
+ const titles={};
+ for(const name of Object.keys(pages))titles[name]=(await tools.call('read_page',{url:'https://shop.example.invalid/'+name})).title;
+ assert.deepEqual(titles,{blank:'shop.example.invalid',markup:'shop.example.invalid',missing:'shop.example.invalid',named:'Synthetic shop'});
+ const sorted=usableSources(tools.sources);
+ assert.deepEqual(sorted.skipped,[],'no page of these is set aside');assert.equal(validateSources(sorted.sources).length,5);
+});

@@ -5,7 +5,7 @@ import { FinanceChatAgent } from '../models/FinanceChat'
 import User from '../models/User'
 import { createError } from 'h3'
 import { intakeLookupKey, ordinaryLookupState, queueIntakeLookup } from './financeIntakeLookupService'
-import { auctionId, auctionSellerIdentity, capturedTaxPage, orderAddresses, sellerBlock, sellerTarget, taxPageAddress, websiteBlock, websiteHost, withKnown, workerFailures } from '../../shared/finance-intake-sellers.mjs'
+import { auctionId, auctionSellerIdentity, capturedTaxPage, lookupRetryLimit, orderAddresses, sellerBlock, sellerTarget, taxPageAddress, websiteBlock, websiteHost, withKnown, workerFailures } from '../../shared/finance-intake-sellers.mjs'
 import { auctionPageKey, queueAuctionPage, readWaitingAuctionPages } from './financeIntakeAuctionPageService'
 import { sellerBusinessKind } from '../../shared/finance-intake-sellers.mjs'
 import { addOrderCustomerLists, runCustomerListPass } from './financeCustomerListService'
@@ -16,6 +16,8 @@ import { normalizeMerchant } from '../../shared/finance-draft.mjs'
 
 const batchSize = 500
 const overlapMs = 10 * 60 * 1000
+// A failed lookup is tried again this long after each failure.
+const retryWaitMs = 12 * 3600000
 const orderProjection = {
   createdAt: 1, updatedAt: 1, 'values.merchant': 1, 'values.merchantUrl': 1,
   'extra.ファイルの種類': 1, 'extra.出品者区分': 1, 'extra.商品URL（全件）': 1
@@ -113,20 +115,23 @@ async function scanSellers(ownerId: string, orders: any[], websites: Map<string,
   }
   if (sellers.size) {
     const existing = await IntakeLookup.find({ ownerId, key: { $in: [...sellers.keys()] } })
-      .select('key newestOrderAt state shown.state correction.operationId').lean()
+      .select('key newestOrderAt state shown.state shown.company correction.operationId').lean()
     const seen = new Map(existing.map(row => [row.key, row]))
     // A seller another account already found is not searched again. The order shows the
     // stored number, and this account gets the number row that reads its tax-office page.
-    const unsearched = [...sellers].filter(([key]) => !seen.has(key)).map(([, items]) => items[0])
-    const knownSeller = await readKnown(ownerId, unsearched.map(item => ({ type: 'seller' as const, host: item.host, identity: item.identity })))
+    // The same holds for a seller whose row here holds no answer of its own (a failed
+    // lookup): the order shows the stored seller over that row, so it needs the number row too.
+    const ownAnswer = (row: any) => row?.correction || row?.shown?.company || row?.shown?.state === 'private'
+    const unanswered = [...sellers].filter(([key]) => !ownAnswer(seen.get(key))).map(([, items]) => items[0])
+    const knownSeller = await readKnown(ownerId, unanswered.map(item => ({ type: 'seller' as const, host: item.host, identity: item.identity })))
     const answered: Candidate[] = [], numbers: string[] = []
     for (const [key, items] of sellers) {
       const prior = seen.get(key)
-      const stored = !prior && knownSeller.get(knownItemKey('seller', items[0].host, items[0].identity))
-      if (stored) {
+      const stored = knownSeller.get(knownItemKey('seller', items[0].host, items[0].identity))
+      if (stored && withKnown(prior as any, stored)?.known) {
         answered.push(...items)
         numbers.push(stored.number)
-        continue
+        if (!prior) continue
       }
       try {
         // A correction can create this row before the site's rule requires any
@@ -282,20 +287,57 @@ async function readTaxCaptures(ownerIds: any[]) {
   }
 }
 
-async function retryWorkerFailures(ownerIds: any[], now: Date) {
-  await IntakeLookup.updateMany({
-    ownerId: { $in: ownerIds }, state: 'failed', failure: { $in: workerFailures },
-    retryStopped: { $ne: true }, finishedAt: { $lt: startOfJstDay(now) }
-  }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: { revision: 1 } })
+// A failed lookup is tried again by itself. A failure of the worker itself during an outage
+// is retried after the JST day changes and is not counted. Every other failure, and an outage
+// that another delivered report has ended for this row, is retried 12 hours after each failure,
+// `lookupRetryLimit` times in all. No retry opens a site or seller the store of known numbers
+// answers, and one site or seller is retried for one listed account at a time.
+async function retryFailedLookups(ownerIds: any[], now: Date) {
+  const waited = new Date(+now - retryWaitMs)
+  const due = await IntakeLookup.find({
+    ownerId: { $in: ownerIds }, state: 'failed',
+    $or: [{
+      failure: { $in: workerFailures },
+      retryStopped: { $ne: true }, finishedAt: { $lt: startOfJstDay(now) }
+    }, {
+      $or: [{ failure: { $nin: workerFailures } }, { retryStopped: true }],
+      retries: { $not: { $gte: lookupRetryLimit } },
+      finishedAt: { $lte: waited }
+    }]
+  }).select('ownerId type host identity failure retryStopped revision retries').sort({ finishedAt: 1, _id: 1 }).lean()
+  if (!due.length) return
+  const site = (row: any) => knownItemKey(row.type, row.host, row.identity || '')
+  // The same site or seller in any listed account: waiting, being searched, or failed within the wait.
+  const keys = new Set<string>()
+  for (const row of due) for (const ownerId of ownerIds) keys.add(intakeLookupKey(String(ownerId), row.type, row.host, row.identity || ''))
+  const others = await IntakeLookup.find({ key: { $in: [...keys] }, _id: { $nin: due.map(row => row._id) },
+    $or: [{ state: { $in: ['queued', 'working'] } }, { state: 'failed', finishedAt: { $gt: waited } }] }).select('type host identity').lean()
+  const busy = new Set(others.map(site))
+  const answered = new Set<string>()
+  for (const ownerId of new Set(due.map(row => String(row.ownerId)))) {
+    const mine = due.filter(row => String(row.ownerId) === ownerId && (row.type === 'website' || row.type === 'seller'))
+    const known = await readKnown(ownerId, mine.map(row => ({ type: row.type, host: row.host, identity: row.identity || '' })))
+    for (const row of mine) if (known.has(site(row))) answered.add(String(row._id))
+  }
+  for (const row of due) {
+    const item = site(row)
+    if (busy.has(item)) continue
+    if (answered.has(String(row._id))) continue
+    // A person may have queued the row since the read: state and revision are compared again.
+    const counted = !workerFailures.includes(row.failure) || row.retryStopped === true
+    const updated = await IntakeLookup.updateOne({ _id: row._id, state: 'failed', revision: row.revision },
+      { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: counted ? { revision: 1, retries: 1 } : { revision: 1 } })
+    if (updated.modifiedCount) busy.add(item)
+  }
 }
 
-// A site whose search failed for a reason of its own, or finished without saying who
-// sells there, keeps its items waiting. It is searched once more on the next JST day.
+// A site that finished without saying who sells there keeps its items waiting. It is
+// searched once more on the next JST day. A site whose search failed follows the rule above.
 async function retrySites(ownerIds: any[], now: Date) {
   const today = startOfJstDay(now)
   await IntakeLookup.updateMany({
     ownerId: { $in: ownerIds }, type: 'website', 'correction.kind': null, siteRetried: { $ne: true }, finishedAt: { $lt: today },
-    $or: [{ state: 'failed', failure: { $nin: workerFailures } }, { state: 'ready', kind: { $in: ['', null] } }]
+    state: 'ready', kind: { $in: ['', null] }
   }, { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now, siteRetried: true }, $inc: { revision: 1 } })
 }
 
@@ -404,7 +446,7 @@ export async function runIntakeSellerPass(intervalMs = 60000) {
     catch (error: any) { console.error('[Finance] intake auction pages failed', error?.name || 'Error') }
     try { await readTaxCaptures(accounts.map(account => account.ownerId)) }
     catch (error: any) { console.error('[Finance] intake tax pages failed', error?.name || 'Error') }
-    try { await retryWorkerFailures(accounts.map(account => account.ownerId), started) }
+    try { await retryFailedLookups(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake worker retries failed', error?.name || 'Error') }
     try { await retrySites(accounts.map(account => account.ownerId), started) }
     catch (error: any) { console.error('[Finance] intake site retries failed', error?.name || 'Error') }
@@ -466,7 +508,7 @@ export async function orderSellerBlocks(ownerId: string, records: any[]) {
     .map(number => intakeLookupKey(ownerId, 'number', registryHost, number))
   const keys = [...[...hosts].map(host => intakeLookupKey(ownerId, 'website', host)), ...sellerKeys, ...numberKeys]
   const rows = keys.length ? await IntakeLookup.find({ ownerId, key: { $in: keys } })
-    .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped taxPage taxJobNumber siteRetried').lean() : []
+    .select('type host key revision state kind failure shown finishedAt correction.company correction.number correction.private correction.kind correction.day correction.business correction.reread correction.at retryStopped retries taxPage taxJobNumber siteRetried').lean() : []
   const websites = new Map(rows.filter(row => row.type === 'website').map(row => [row.host, row]))
   const sellersByKey = new Map(rows.filter(row => row.type === 'seller').map(row => [row.key, row]))
   const taxPages = new Map(rows.filter(row => row.type === 'number' && row.taxPage).map(row => [row.taxPage.number, row.taxPage]))

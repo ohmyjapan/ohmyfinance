@@ -20,6 +20,7 @@ export interface DisplayRow {
   state?: string
   failure?: string
   retryStopped?: boolean
+  retries?: number
   shown?: LookupDisplay
   kind?: string
   correction?: Identity & { day?: string, at?: Date, private?: boolean, business?: boolean, reread?: boolean, kind?: string }
@@ -79,6 +80,7 @@ export type SellerBusinessKind = 'business' | 'private' | 'unsettled'
 export function sellerBusinessKind(order: Order, address: string, website?: DisplayRow | null,
   auctionPage?: { state?: string } | null): SellerBusinessKind
 export const workerFailures: readonly string[]
+export const lookupRetryLimit: number
 export function failureText(code: string): string
 export function sameSite(lookupHost: string, pageHost: string): boolean
 export function sortLookupResult(input: { type: 'website' | 'seller', host: string, report: Report, sources: Source[], day: string,

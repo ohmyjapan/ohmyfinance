@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID,createHash} from 'node:crypto';
-import {reportSchema,validateReport,validateSources,purposeContract,numericValueContract,referenceValueContract,textValueContract,validationFeedback} from '../shared/finance-research.mjs';
+import {reportSchema,validateReport,validateSources,usableSources,purposeContract,numericValueContract,referenceValueContract,textValueContract,validationFeedback} from '../shared/finance-research.mjs';
 import {searchReviewSystem,searchReviewSchema,reportProse,hasSearchEvidence,validateSearchReview,searchScopeError,scopeRepairSystem,scopeRepairSchema,applyScopeRepair} from './search-review.mjs';
 import {accountingContract,accountingGuidance} from './accounting-guidance.mjs';
 import {questionContract,questionGuidance,hasSettledQuestion} from './question-guidance.mjs';
@@ -59,7 +59,7 @@ export class ResearchWorker {
    const raw=JSON.parse(output);for(const model of Object.keys(raw.modelUsage||{}))models.add(model);if(raw.is_error)throw Error('Research interpreter error');
    let evidence;try{evidence=JSON.parse(await fs.readFile(path.join(dir,'evidence.json'),'utf8'))}catch{evidence={sources:job.sources,registry:null}}
    // validateSources keeps the known fields only. Put the public-PDF mark of read_page back on the validated documents.
-   stage='evidence_invalid';sources=validateSources(evidence.sources);const publicPages=new Set(evidence.sources.filter(s=>s.kind==='document'&&s.publicPage===true).map(s=>s.id));sources=sources.map(s=>s.kind==='document'&&publicPages.has(s.id)?{...s,publicPage:true}:s);stage='output_invalid';let report=raw.structured_output||JSON.parse(raw.result||'{}');
+   stage='evidence_invalid';const kept=usableSources(evidence.sources);if(kept.skipped.length)await fs.writeFile(path.join(dir,'skipped-sources.json'),JSON.stringify(kept.skipped));sources=validateSources(kept.sources);const publicPages=new Set(evidence.sources.filter(s=>s.kind==='document'&&s.publicPage===true).map(s=>s.id));sources=sources.map(s=>s.kind==='document'&&publicPages.has(s.id)?{...s,publicPage:true}:s);stage='output_invalid';let report=raw.structured_output||JSON.parse(raw.result||'{}');
    const noTools=(schema,prompt)=>['-p','--model',accountantModel,'--effort',accountantEffort,'--output-format','json','--json-schema',JSON.stringify(schema),'--tools','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources','','--settings','{"disableAllHooks":true}','--no-session-persistence','--max-turns','3','--system-prompt',prompt];
    const check=async(attempt)=>{
     stage='output_invalid';validateReport(report,job.context,sources);
@@ -86,7 +86,7 @@ export class ResearchWorker {
    const diagnostic={code:e.message==='Research timed out'?'timed_out':['purpose_invalid','purpose_customer_conflict','search_scope_invalid','question_repeated'].includes(e.code)?e.code:stage,correctionAttempted};
    await fs.writeFile(path.join(dir,'failure.json'),JSON.stringify({at:new Date().toISOString(),error:String(e.message).slice(0,200),diagnostic}));
    // Failure evidence is diagnostic only. Never transmit an unvalidated report as a proposal.
-   try{sources=validateSources(JSON.parse(await fs.readFile(path.join(dir,'evidence.json'),'utf8')).sources)}catch{}
+   try{sources=validateSources(usableSources(JSON.parse(await fs.readFile(path.join(dir,'evidence.json'),'utf8')).sources).sources)}catch{}
    try{await this.api(jobRoute+'/result',{lease:job.lease,failed:true,diagnostic,sources:validateSources(sources),runtime:await runtime()})}catch{try{await this.api(jobRoute+'/result',{lease:job.lease,failed:true,diagnostic})}catch{}}
    this.log('Research needs retry');return true
   }

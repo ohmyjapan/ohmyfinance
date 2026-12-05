@@ -29,7 +29,7 @@ const lookup = new Schema({
   events: { type: [mixed], default: [] },
   failure: { type: String, default: '' },
   report: mixed, finishedAt: Date, queuedAt: Date, evidenceSlot: Number, evidenceRevision: Number,
-  workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean, siteRetried: Boolean,
+  workerFailedAt: Date, lastDeliveredAt: Date, retryStopped: Boolean, siteRetried: Boolean, retries: Number,
   // A new run can be working while orders still display the last published result.
   shown: mixed, kind: String, sellersScannedAt: Date,
   correction: mixed, correctionOperations: { type: [mixed], default: undefined }, sortChangedAt: Date, lookupTaxPage: mixed,

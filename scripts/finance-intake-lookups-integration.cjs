@@ -650,24 +650,33 @@ async function main() {
       }
       const age = id => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) }, { $set: { finishedAt: yesterday } })
       const readyAgain = id => until('next JST day did not requeue ' + id, async () => (await row(id)).state === 'queued')
+      // The retry rule waits 12 hours after a failure: 13 hours back, and before today's JST day so that the hour of the run does not matter.
+      const overdue = id => rows.updateOne({ _id: new mongoose.Types.ObjectId(id) },
+        { $set: { finishedAt: new Date(Math.min(Date.now() - 13 * 3600000, jstStart - 1)) } })
+      const retried = async (id, n, label) => {
+        await until(label + ' not searched again 12 hours later: retry ' + n, async () => (await row(id)).state === 'queued')
+        assert.equal((await row(id)).retries, n, 'count of retry ' + n + ': ' + label)
+      }
       const permanent = []
       const failSite = async (id, why) => {
         const j = await mustClaim(id)
         const result = await post(j, { sources: j.sources, report: why === 'result_refused' ? {} : blankReport() })
         assert.equal(result.status, why === 'result_refused' ? 400 : 200)
         assert.equal((await row(id)).failure, why)
-        await age(id)
+        await overdue(id)
       }
-      // A site whose search failed for a reason of its own is searched once more on the next JST day, then stays failed.
+      // A site whose search failed for a reason of its own is searched again 12 hours after each failure, three times, then stays failed.
       for (const why of ['page_unreadable', 'result_refused']) {
         const id = await queue(why.replace('_', '-'), 'website', new Date(), east)
         await failSite(id, why)
-        await until('failed site not searched again on the next JST day: ' + why, async () => (await row(id)).state === 'queued')
-        await failSite(id, why)
+        for (const n of [1, 2, 3]) {
+          await retried(id, n, 'failed site ' + why)
+          await failSite(id, why)
+        }
         permanent.push(id)
       }
       await pause(2 * passMs)
-      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'site retried more than once')
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'failed lookup retried more than three times')
       for (const code of ['interpreter_failed', 'timed_out', 'worker_lost', 'delivery_failed']) {
         const id = await queue('retry-' + code.replace('_', '-'), 'website', new Date(), east)
         await fail(id, code)
@@ -685,17 +694,29 @@ async function main() {
         // delivery inside its synthetic overnight interval.
         if (code !== 'delivery_failed') continue
         // A different account's row delivers between this failure and the next.
-        const otherId = await queue('delivered-' + code.replace('_', '-'), 'website', new Date(), west)
-        const otherJob = await mustClaim(otherId)
-        assert.equal((await post(otherJob, siteAnswer(otherJob, { invoice: '' }))).status, 200)
+        const deliver = async n => {
+          const otherId = await queue('delivered-' + n + '-' + code.replace('_', '-'), 'website', new Date(), west)
+          const otherJob = await mustClaim(otherId)
+          assert.equal((await post(otherJob, siteAnswer(otherJob, { invoice: '' }))).status, 200)
+        }
+        await deliver(0)
         await age(id)
         await readyAgain(id)
         await fail(id, code)
-        await age(id)
+        assert.equal((await row(id)).retries, undefined, 'an outage retry was counted')
+        // The outage rule has ended for this lookup. It follows the 12-hour rule from here: three counted
+        // tries, each failing again after another delivery, then it stays failed.
+        for (const n of [1, 2, 3]) {
+          await overdue(id)
+          await retried(id, n, 'stopped outage')
+          await deliver(n)
+          await fail(id, code)
+        }
+        await overdue(id)
         await pause(2 * passMs)
         assert.equal((await row(id)).state, 'failed', 'another delivered result stops repeated failure')
       }
-      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'site retried more than once')
+      for (const id of permanent) assert.equal((await row(id)).state, 'failed', 'failed lookup retried more than three times')
     })
 
     await check(13, async () => {
@@ -835,7 +856,9 @@ async function main() {
             JSON.stringify(r.command.filter.$expr || null).includes('sellersScannedAt') && r.command.projection?.finishedAt === 1
           const taxScan = r => r.command.projection?.evidenceRevision === 1 &&
             r.command.filter?.$or?.some(part => part['shown.number']?.$gt === '')
-          const lookupReads = accountReads.filter(r => !releaseScan(r) && !taxScan(r))
+          // The same timer reads the failed lookups that are due for another try.
+          const retryScan = r => r.command.filter?.state === 'failed' && r.command.projection?.retries === 1
+          const lookupReads = accountReads.filter(r => !releaseScan(r) && !taxScan(r) && !retryScan(r))
           console.log('Volume profile: ' + accountReads.length + ' account reads, ' + (accountReads.length - lookupReads.length) +
             ' website completion scans, ' + lookupReads.length + ' list reads')
           assert.equal(lookupReads.length, 1, 'one lookup collection read for 5000 orders')

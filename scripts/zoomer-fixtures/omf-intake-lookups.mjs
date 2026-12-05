@@ -26,7 +26,7 @@ const defects = [
     replacement: 'const rows = keys.length ? await IntakeLookup.find({ type: "website", host: { $in: [...hosts] } }).sort({ newestOrderAt: -1, _id: -1 })' },
   { name: 'mark advances past an unwritten order', check: 9, failure: 'mark passed an unwritten order',
     anchor: 'firstFailure = Math.min(firstFailure, first);', replacement: 'firstFailure = orders.length;' },
-  { name: 'unreadable page retried daily', check: 12, failure: 'site retried more than once',
+  { name: 'unreadable page retried daily', check: 12, failure: 'failed lookup retried more than three times',
     anchor: 'failure: { $in: workerFailures },', replacement: 'failure: { $in: [...workerFailures, "page_unreadable"] },' },
   { name: 'private address queued', check: 11, failure: 'private address queued for lookup',
     anchor: 'let firstFailure = orders.length;',

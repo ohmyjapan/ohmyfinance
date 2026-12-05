@@ -8,6 +8,7 @@ export function diagnosticMessage(input:any):string;
 export const researchFields: any[];
 export const reportSchema: any;
 export function validateSources(input: any): any[];
+export function usableSources(input: any): { sources: any; skipped: { id: any; kind: any; url: any; reason: 'empty_text' | 'empty_title' | 'not_https'; capturedAt: any }[] };
 export function validateReport(raw: any, context: any, sources: any[]): any;
 export function quoteShowsNumber(quote: string, number: string): boolean;
 export function parseRegistry(raw: any, number: string, date: string): any;

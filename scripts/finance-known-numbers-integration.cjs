@@ -2,8 +2,10 @@
 // Run with node against the built app. Each run creates its own loopback server and MongoDB.
 // OMF_KNOWN_APP_ROOT selects a compiled fixture copy and OMF_KNOWN_WORKER_FILE a changed copy of the worker module.
 // Every shop, company and number is invented.
-// Check 1 drives the real read_page tool and the real worker class; checks 18 and 19 drive the real
+// Check 1 drives the real read_page tool and the real worker class; checks 18, 19 and 28 to 31 drive the real
 // worker class with a stubbed interpreter; the other workers post over HTTP.
+// Checks 21 to 27 are the retry rule for a failed lookup, 28 to 31 the page reads the worker sets aside,
+// 32 to 35 the seller's own answer under a site without a kind, the number row for a stored seller, and two protections.
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
@@ -252,6 +254,11 @@ async function main() {
     }
     const yesterday = () => new Date(Math.floor((Date.now() + 9 * 3600000) / 86400000) * 86400000 - 9 * 3600000 - 1)
     const age = id => rows.updateOne({ _id: id }, { $set: { finishedAt: yesterday() } })
+    // The retry rule waits 12 hours after a failure. `due` is 13 hours back and before today's JST day, so that
+    // no check depends on the hour it runs at; a failure `hoursAgo(11)` is not due yet.
+    const due = () => new Date(Math.min(Date.now() - 13 * 3600000, +yesterday()))
+    const hoursAgo = hours => new Date(Date.now() - hours * 3600000)
+    const finishedAt = (id, at) => rows.updateOne({ _id: id }, { $set: { finishedAt: at } })
     // The customer's own correction and re-read go through Navi's action, as on the order page.
     async function customerConversation(user, record, suffix) {
       const agent = await pair(user, suffix)
@@ -479,12 +486,15 @@ async function main() {
       assert.equal(await sellers(east, host), 0, 'failed site searched once per product page')
       const line = (await list(east)).records[0].sellers[0]
       assert.ok(line.text.includes('調査できませんでした（ページを読めませんでした）'), 'failure shown on the seller line')
-      await age(site._id)
-      await until('failed site not retried on the next JST day', async () => (await row(site._id)).state === 'queued')
-      await fail()
-      await age(site._id)
+      // A failed site is tried again 12 hours after each failure, three times, then stays failed.
+      for (const n of [1, 2, 3]) {
+        await finishedAt(site._id, due())
+        await until('failed site not retried 12 hours later: retry ' + n, async () => (await row(site._id)).state === 'queued')
+        await fail()
+      }
+      await finishedAt(site._id, due())
       await passes(3)
-      assert.equal((await row(site._id)).state, 'failed', 'site retried more than once')
+      assert.equal((await row(site._id)).state, 'failed', 'failed lookup retried more than three times')
       assert.equal(await sellers(east, host), 0)
 
       const rec = await create(east, 'https://' + kindless + '/items/1')
@@ -686,10 +696,11 @@ async function main() {
     }
     const jobFolders = async () => fsp.readdir(path.join(directory, 'jobs')).catch(() => [])
     // The real worker class takes the next lookup. Its first interpreter call answers; any later call is
-    // the worker's own correction step, answered by citing the same quotes again.
-    async function workCycle(makeAnswer) {
-      const { ResearchWorker } = await workerModule('worker.mjs')
-      const posts = []
+    // the worker's own correction step, answered by `repair` or else by citing the same quotes again.
+    async function workCycle(makeAnswer, repair) {
+      const { ResearchWorker } = process.env.OMF_KNOWN_WORKER_FILE
+        ? await import(pathToFileURL(path.resolve(process.env.OMF_KNOWN_WORKER_FILE)).href) : await workerModule('worker.mjs')
+      const posts = [], corrections = []
       let calls = 0
       class ObservedWorker extends ResearchWorker {
         async api(route, body) {
@@ -702,6 +713,8 @@ async function main() {
       const simulated = new ObservedWorker({ baseUrl: origin, token: worker.token, inferenceDirectory: directory }, directory, { log() {},
         async invokeInterpreter(cli, args, options, payload) {
           if (++calls > 1) {
+            corrections.push(payload)
+            if (repair) return JSON.stringify({ structured_output: repair(payload) })
             const report = payload.report
             return JSON.stringify({ structured_output: !payload.evidenceIssues ? report : { summary: report.summary, question: report.question,
               findings: report.findings.map(f => ({ field: f.field, action: 'keep', reason: f.reason })), supplierAction: 'keep',
@@ -716,7 +729,10 @@ async function main() {
       assert.equal(await simulated.cycle(), true, 'worker claimed a lookup')
       const folders = (await jobFolders()).filter(name => !before.has(name))
       assert.equal(folders.length, 1, 'one job folder per worker cycle')
-      return { results: posts.filter(p => p.route.endsWith('/result')), calls, files: await fsp.readdir(path.join(directory, 'jobs', folders[0])) }
+      const folder = path.join(directory, 'jobs', folders[0])
+      // The worker's notes on the page reads it set aside, or null when it wrote none.
+      const notes = () => fsp.readFile(path.join(folder, 'skipped-sources.json'), 'utf8').then(JSON.parse, () => null)
+      return { results: posts.filter(p => p.route.endsWith('/result')), calls, corrections, notes, files: await fsp.readdir(folder) }
     }
 
     await check(17, async () => {
@@ -781,6 +797,576 @@ async function main() {
         assert.deepEqual([(await row(id)).state, (await row(id)).failure], ['failed', 'output_invalid'], label + ' accepted from the worker')
       }
       assert.equal(await known.countDocuments({ type: 'seller' }), 0, 'a refused number was saved')
+    })
+
+    // Checks 21 to 27: a failed lookup is tried again by itself, 12 hours after each failure and three
+    // times in all; never while the store of known numbers answers it, and for one account at a time.
+    const blank = () => ({ summary: secretSummary, question: '', findings: [], supplier: null })
+    // The worker found no company and read no page of the shop itself: the lookup fails as page_unreadable.
+    async function unread(id) {
+      const job = await claimRow(id)
+      assert.equal((await post(job, { sources: job.sources, report: blank() })).status, 200)
+      const failedRow = await row(id)
+      assert.deepEqual([failedRow.state, failedRow.failure], ['failed', 'page_unreadable'])
+    }
+    const queued = (id, message) => until(message, async () => {
+      const r = await row(id)
+      return r.state === 'queued' && r
+    })
+    const stateOf = async id => {
+      const r = await row(id)
+      return [r.state, r.retries]
+    }
+
+    await check(21, async () => {
+      const host = 'slow21.example.invalid', mall = 'mall21.example.invalid'
+      await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await unread(site._id)
+      const { id: seller } = await (await mallSite(mall))()
+      await unread(seller)
+      const failures = [['site', site._id], ['seller', seller]]
+      for (const [, id] of failures) await finishedAt(id, hoursAgo(11))
+      await passes(3)
+      for (const [label, id] of failures) assert.deepEqual(await stateOf(id), ['failed', undefined], 'a failed ' + label + ' was retried after 11 hours')
+      for (const [, id] of failures) await finishedAt(id, due())
+      for (const [label, id] of failures) {
+        const r = await queued(id, 'a failed ' + label + ' was not retried after 13 hours')
+        assert.deepEqual([r.retries, r.repeat, r.attempts], [1, true, 0], 'the retry of a failed ' + label)
+      }
+    })
+
+    await check(22, async () => {
+      const host = 'gone22.example.invalid'
+      const rec = await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await unread(site._id)
+      const promised = async () => (await detail(east, rec)).website.notes.includes(retryNote)
+      assert.equal(await promised(), true, 'no retry promised on a failed line with tries left')
+      for (const n of [1, 2, 3]) {
+        await finishedAt(site._id, due())
+        assert.equal((await queued(site._id, 'retry ' + n + ' of a failed site was not queued')).retries, n, 'count of retry ' + n)
+        await unread(site._id)
+        assert.equal(await promised(), n < 3, n < 3 ? 'no retry promised after failed retry ' + n : 'a retry is still promised after the third failed retry')
+      }
+      // However old the failure, also past a JST day: the three tries are used up.
+      for (const at of [due(), new Date(0)]) {
+        await finishedAt(site._id, at)
+        await passes(3)
+        assert.deepEqual(await stateOf(site._id), ['failed', 3], 'failed lookup retried more than three times')
+      }
+      const block = (await detail(east, rec)).website
+      assert.ok(block.text.includes('調査できませんでした（ページを読めませんでした）') && !block.notes.includes(retryNote), 'the failure stays on the order without a promise')
+    })
+
+    await check(23, async () => {
+      const host = 'back23.example.invalid'
+      await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await unread(site._id)
+      await finishedAt(site._id, due())
+      await queued(site._id, 'a failed site was not retried')
+      const job = await claimRow(site._id)
+      assert.equal((await post(job, answer(job))).status, 200)
+      const done = await row(site._id)
+      assert.deepEqual([done.state, done.failure, done.shown.number], ['ready', '', number], 'the retried site answered')
+      const saved = await entry(host)
+      assert.deepEqual([saved?.company, saved?.number, saved?.kind], [legalName, number, '自社販売'], 'confirmed entry written')
+      const theirs = await create(west, 'https://' + host + '/items/2')
+      await passes(3)
+      assert.equal(await lookup(west, host), null, 'second account searched a site a retry had extracted')
+      const block = (await detail(west, theirs)).website
+      assert.deepEqual([block.company, block.number, block.pool], [legalName, number, 'confirmed'], 'saved number shown to the second account')
+      // Extracted: however old the answer, no pass opens the site again.
+      assert.deepEqual(await searchJobs(), [])
+      await finishedAt(site._id, new Date(0))
+      await passes(3)
+      assert.deepEqual(await searchJobs(), [], 'an extracted site was searched again')
+    })
+
+    await check(24, async () => {
+      const host = 'stored24.example.invalid', listed = 'listed24.example.invalid'
+      const mine = await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await unread(site._id)
+      // Another account extracts the same site. The failed lookup is answered by the store from now on.
+      await create(west, 'https://' + host + '/items/2')
+      await finishSite(west, host)
+      // West's row then waits for its tax-office page, which would keep the site busy. Answer that job first,
+      // so that only the store stands between the failed lookup and a retry.
+      await until('the extracting account’s tax-office page was not read', async () => {
+        assert.deepEqual(await searchJobs(), [])
+        return (await lookup(west, host)).taxPage
+      })
+      await finishedAt(site._id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(site._id), ['failed', undefined], 'a failed lookup was retried although the store answers it')
+      const block = (await detail(east, mine)).website
+      assert.deepEqual([block.company, block.number, block.pool], [legalName, number, 'confirmed'], 'saved number shown over the failed lookup')
+
+      // The same with a customer list entry; once the list no longer holds the site, the failed lookup is due.
+      const company = 'Invented list company', value = listNumber('240000000241')
+      const other = await create(east, 'https://' + listed + '/items/1')
+      const second = await website(east, listed)
+      await unread(second._id)
+      await loadList(west, [siteEntry(listed, company, value), ...filler(2)])
+      await until('the list entry did not answer the failed site', async () => (await detail(east, other)).website.pool === 'list')
+      await finishedAt(second._id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(second._id), ['failed', undefined], 'a failed lookup was retried although the store answers it (customer list)')
+      const listedBlock = (await detail(east, other)).website
+      assert.deepEqual([listedBlock.company, listedBlock.number, listedBlock.pool], [company, value, 'list'])
+      await loadList(west, filler(4))
+      const retried = await queued(second._id, 'a failed lookup was not retried after its stored answer was removed')
+      assert.equal(retried.retries, 1)
+    })
+
+    await check(25, async () => {
+      const host = 'shared25.example.invalid'
+      const recs = new Map([[String(east._id), [east, await create(east, 'https://' + host + '/items/1')]],
+        [String(west._id), [west, await create(west, 'https://' + host + '/items/2')]]])
+      const both = [await website(east, host), await website(west, host)]
+      for (let i = 0; i < 2; i++) {
+        const job = await claim()
+        assert.ok(job && both.some(r => String(r._id) === job.id), 'claim returned another lookup')
+        assert.equal((await post(job, { sources: job.sources, report: blank() })).status, 200)
+      }
+      const inQueue = async () => (await rows.find({ _id: { $in: both.map(r => r._id) }, state: 'queued' }).toArray())
+      assert.equal(await rows.countDocuments({ _id: { $in: both.map(r => r._id) }, state: 'failed', failure: 'page_unreadable' }), 2)
+      await rows.updateMany({ _id: { $in: both.map(r => r._id) } }, { $set: { finishedAt: due() } })
+      const first = await until('no account retried the failed site', async () => {
+        const found = await inQueue()
+        return found.length && found
+      })
+      // One listed account at a time: the other waits while the first is queued, working, and 12 hours after it failed again.
+      await passes(3)
+      assert.equal((await inQueue()).length, 1, 'two accounts retried one site together')
+      const one = first[0], other = both.find(r => String(r._id) !== String(one._id))
+      const waits = async when => {
+        await passes(3)
+        assert.deepEqual(await stateOf(other._id), ['failed', undefined], 'the other account retried the site ' + when)
+      }
+      const job = await claimRow(one._id)
+      await waits('while the first retry was working')
+      assert.equal((await post(job, { sources: job.sources, report: blank() })).status, 200)
+      await waits('right after the first retry failed')
+      await finishedAt(one._id, hoursAgo(11))
+      await waits('11 hours after the first retry failed')
+      // Both are due again. The older failure goes first, and it extracts.
+      await finishedAt(other._id, new Date(+due() - 60000))
+      await finishedAt(one._id, due())
+      assert.equal((await queued(other._id, 'the other account was not retried once both were due')).retries, 1)
+      await passes(2)
+      assert.deepEqual(await stateOf(one._id), ['failed', 1], 'two accounts retried one site together (second round)')
+      const winning = await claimRow(other._id)
+      assert.equal((await post(winning, answer(winning))).status, 200)
+      await passes(3)
+      assert.deepEqual(await stateOf(one._id), ['failed', 1], 'a failed lookup was retried after another account extracted the site')
+      const [user, rec] = recs.get(String(one.ownerId))
+      const block = (await detail(user, rec)).website
+      assert.deepEqual([block.number, block.pool], [number, 'confirmed'], 'the extracted number is shown over the failed lookup')
+    })
+
+    await check(26, async () => {
+      const host = 'outage26.example.invalid', stored = 'stored26.example.invalid'
+      const outage = async id => {
+        const job = await claimRow(id)
+        assert.equal((await post(job, { failed: true, diagnostic: { code: 'timed_out' } })).status, 200)
+      }
+      await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await outage(site._id)
+      await age(site._id)
+      const again = await queued(site._id, 'an outage failure was not retried on the next JST day')
+      assert.equal(again.retries, undefined, 'an outage retry was counted')
+      // A second site fails in the same outage, and another account then extracts it.
+      const mine = await create(east, 'https://' + stored + '/items/1')
+      const answered = await website(east, stored)
+      await outage(answered._id)
+      await create(west, 'https://' + stored + '/items/2')
+      await finishSite(west, stored)
+      await age(answered._id)
+      // That delivery lies between the first site's two failures: its outage rule ends, the 12-hour rule takes over.
+      await outage(site._id)
+      assert.equal((await row(site._id)).retryStopped, true, 'a delivery between two outages of one lookup stops its outage rule')
+      await finishedAt(site._id, due())
+      assert.equal((await queued(site._id, 'a stopped outage failure was not retried by the 12-hour rule')).retries, 1)
+      await passes(3)
+      assert.deepEqual(await stateOf(answered._id), ['failed', undefined], 'an outage failure was retried although the store answers it')
+      const block = (await detail(east, mine)).website
+      assert.deepEqual([block.number, block.pool], [number, 'confirmed'])
+    })
+
+    await check(27, async () => {
+      const host = 'spent27.example.invalid', kindless = 'kindless27.example.invalid'
+      const rec = await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      await unread(site._id)
+      // The automatic tries are used up (check 22 counts them). A person's order queues the lookup at once.
+      await rows.updateOne({ _id: site._id }, { $set: { retries: 3 } })
+      const developer = await person('known-developer-27')
+      await col('users').updateOne({ _id: developer._id }, { $set: { twoFactorEnabled: true } })
+      await col('platformdevelopers').insertOne({ userId: developer._id, addedAt: new Date() })
+      assert.equal((await ok('developer/sites/retry', developer.token, { ownerId: String(east._id), reason: 'page_unreadable' })).queued, 1)
+      assert.equal((await row(site._id)).state, 'queued', 'the developer’s retry did not queue a lookup whose tries are used up')
+      await unread(site._id)
+      const correct = await customerConversation(east, rec, '33827')
+      await correct({ change: 'reread' })
+      assert.equal((await row(site._id)).state, 'queued', 'the customer’s re-read did not queue a lookup whose tries are used up')
+      await unread(site._id)
+      assert.equal((await row(site._id)).retries, 3, 'a person’s retry changed the count')
+
+      // A site that finished without saying who sells there is opened once more on the next JST day, outside the count.
+      await create(east, 'https://' + kindless + '/items/1')
+      await finishSite(east, kindless, { kind: '', invoice: '' })
+      const found = await lookup(east, kindless)
+      assert.equal(found.state, 'ready')
+      await age(found._id)
+      const reopened = await until('site without a kind not retried on the next JST day', async () => {
+        const r = await row(found._id)
+        return r.state === 'queued' && r.siteRetried === true && r
+      })
+      assert.equal(reopened.retries, undefined, 'the retry of a site without a kind was counted')
+      const job = await claimRow(found._id)
+      assert.equal((await post(job, answer(job, { kind: '', invoice: '' }))).status, 200)
+      await age(found._id)
+      await passes(3)
+      assert.equal((await row(found._id)).state, 'ready', 'site without a kind retried more than once')
+    })
+
+    // Checks 28 to 31: page reads that failed. A waiting room answers with an empty page and the browser then
+    // shows its own error page; the worker saves both like any read. They are set aside before the strict check.
+    const busyCompany = '架空人気商店株式会社', elsewhere = 'recruit.example.invalid'
+    const room = 'https://waitingroom.example.invalid/?c='
+    const emptyPage = (url, id) => ({ ...captured(url, '', id), title: 'Invented waiting room' })
+    const errorText = 'このサイトにアクセスできません'
+    const errorPage = id => ({ ...captured('chrome-error://chromewebdata/', errorText, id), title: 'Invented shop' })
+    const delivered = id => [{ route: 'intake/' + id + '/result', failed: false, status: 200 }]
+    // The attempt that was dropped: the shop's own pages could not be read, the company stands on another site
+    // and the number on the tax office's page. The answer quotes only those two and asks the customer one question.
+    const busyQuestion = '領収書の発行者は' + busyCompany + 'でしょうか。'
+    function busyShop(job, value) {
+      const host = new URL(job.context.merchantUrl).hostname
+      const about = captured('https://' + elsewhere + '/company', busyCompany + ' の採用情報です。 直営の店を運営しています。', 's8')
+      const sources = [...job.sources, emptyPage(room + '1', 's1'), errorPage('s2'), emptyPage(room + '2', 's3'),
+        captured('https://help.' + host + '/', 'ただいまアクセスが集中しています。', 's4'), emptyPage(room + '3', 's5'),
+        { ...taxCapture('T1234567800099', '架空別会社株式会社'), id: 's6' }, emptyPage(room + '4', 's7'), about, taxCapture(value, busyCompany)]
+      return { sources, report: { summary: secretSummary, question: busyQuestion,
+        findings: [{ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify('自社販売'), reason: '掲載されている説明',
+          citations: [{ sourceId: about.id, quote: '直営の店を運営しています。' }] }],
+        supplier: { shopName: '架空商店', legalName: busyCompany, invoiceNumber: value,
+          citations: [{ sourceId: about.id, quote: busyCompany }, { sourceId: 's9', quote: spaced(value) }] } } }
+    }
+    const setAside = [['s1', 'empty_text'], ['s2', 'not_https'], ['s3', 'empty_text'], ['s5', 'empty_text'], ['s7', 'empty_text']]
+    async function dropped(host, value) {
+      const rec = await create(east, 'https://' + host + '/items/1')
+      const site = await website(east, host)
+      const run = await workCycle(job => busyShop(job, value))
+      assert.deepEqual(run.results, delivered(site._id), 'the worker dropped its answer over failed page reads')
+      return { rec, site, run }
+    }
+
+    await check(28, async () => {
+      const host = 'busy28.example.invalid', value = 'T1234567800028'
+      const { rec, site, run } = await dropped(host, value)
+      assert.equal(run.calls, 1, 'the worker spent a correction call on unquoted failed page reads')
+      assert.ok(run.files.includes('completed.json') && !run.files.includes('failure.json') && !run.files.includes('repair.json'),
+        'worker job files: ' + run.files.join(', '))
+      const notes = await run.notes()
+      assert.deepEqual(notes?.map(n => [n.id, n.reason]), setAside, 'the failed page reads are noted in the job folder')
+      assert.deepEqual([notes[1].url, notes[0].url], ['chrome-error://chromewebdata/', room + '1'])
+      const done = await row(site._id)
+      assert.deepEqual([done.state, done.failure, done.kind, done.shown.company, done.shown.number], ['ready', '', '', busyCompany, value])
+      assert.equal(done.report.question, busyQuestion, 'the worker’s question was not kept with the answer')
+      const block = (await detail(east, rec)).website
+      assert.deepEqual([block.company, block.number], [busyCompany, value], 'company and number shown on the order')
+      assert.ok(block.notes.includes('販売ページとは別のサイト（' + elsewhere + '）の記載です'), 'the line says the company comes from another site')
+      const kept = await evidence.findOne({ lookupId: site._id })
+      assert.deepEqual(kept.sources.map(s => s.id), ['s0', 's4', 's6', 's8', 's9'], 'the usable pages are kept as evidence, the unquoted ones included')
+      const saved = await entry(host)
+      assert.deepEqual([saved?.company, saved?.number, saved?.kind || ''], [busyCompany, value, ''], 'confirmed entry written')
+    })
+
+    await check(29, async () => {
+      const reopen = async site => {
+        await age(site._id)
+        const r = await until('a site answered from other pages was not reopened on the next JST day', async () => {
+          const found = await row(site._id)
+          return found.state === 'queued' && found.siteRetried === true && !found.taxJobNumber && found
+        })
+        assert.equal(r.retries, undefined, 'the reopening was counted as a retry')
+      }
+      // The shop is open the next day: its own page replaces the first answer and says who sells there.
+      const open = 'open29.example.invalid', second = 'T1234567800292', secondCompany = '架空直営株式会社'
+      const a = await dropped(open, 'T1234567800291')
+      await reopen(a.site)
+      const reopened = await workCycle(job => {
+        const page = captured(job.context.merchantUrl + 'company', [secondCompany, spaced(second), '直営の店です。'].join(' '), 's1')
+        return { sources: [...job.sources, page, taxCapture(second, secondCompany)], report: { summary: secretSummary, question: '',
+          findings: [{ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify('自社販売'), reason: '掲載されている説明',
+            citations: [{ sourceId: page.id, quote: '直営の店です。' }] }],
+          supplier: { shopName: '架空商店', legalName: secondCompany, invoiceNumber: second,
+            citations: [{ sourceId: page.id, quote: secondCompany }, { sourceId: page.id, quote: spaced(second) }] } } }
+      })
+      assert.deepEqual(reopened.results, delivered(a.site._id))
+      const replaced = await row(a.site._id)
+      assert.deepEqual([replaced.state, replaced.kind, replaced.shown.company, replaced.shown.number], ['ready', '自社販売', secondCompany, second])
+      const stored = await entry(open)
+      assert.deepEqual([stored.company, stored.number, stored.kind], [secondCompany, second, '自社販売'], 'the shop’s own page did not replace the first answer in the store')
+
+      // The waiting room again and nothing found: the saved answer stays, and the rule does not open the shop again.
+      const shut = 'shut29.example.invalid', third = 'T1234567800293'
+      const b = await dropped(shut, third)
+      await reopen(b.site)
+      const nothing = await workCycle(job => ({ sources: [...job.sources, emptyPage(room + '5', 's1'), errorPage('s2'), emptyPage(room + '6', 's3')], report: blank() }))
+      assert.deepEqual(nothing.results, delivered(b.site._id), 'a reopening that found nothing during a waiting room was not delivered')
+      assert.deepEqual((await stateOf(b.site._id)).concat((await row(b.site._id)).failure), ['failed', undefined, 'page_unreadable'])
+      const kept = await entry(shut)
+      assert.deepEqual([kept.company, kept.number, !!kept.removed], [busyCompany, third, false], 'a failed reopening removed the saved answer')
+      const block = (await detail(east, b.rec)).website
+      assert.deepEqual([block.company, block.number, block.pool], [busyCompany, third, 'confirmed'], 'the saved answer left the order')
+      await finishedAt(b.site._id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(b.site._id), ['failed', undefined], 'a failed reopening was retried although the store holds its answer')
+
+      // A waiting-room answer with a company and no number is an answer: finished, never queued by the rule.
+      const { id } = await (await mallSite('mall29.example.invalid'))()
+      const partial = await workCycle(job => {
+        const about = captured('https://' + elsewhere + '/company', busyCompany + ' の採用情報です。', 's3')
+        return { sources: [...job.sources, emptyPage(room + '7', 's1'), errorPage('s2'), about], report: { ...blank(),
+          supplier: { shopName: '架空商店', legalName: busyCompany, invoiceNumber: '', citations: [{ sourceId: about.id, quote: busyCompany }] } } }
+      })
+      assert.deepEqual(partial.results, delivered(id))
+      const part = await row(id)
+      assert.deepEqual([part.state, part.failure, part.shown.company, part.shown.number], ['ready', '', busyCompany, ''])
+      await finishedAt(id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(id), ['ready', undefined], 'an answer with a company and no number was retried by the rule')
+    })
+
+    await check(30, async () => {
+      const next = await mallSite('mall30.example.invalid')
+      const kindFrom = (sourceId, quote) => ({ field: 'companyInfo', basis: 'reasoned', valueJson: JSON.stringify('事業者'), reason: '掲載されている説明',
+        citations: [{ sourceId, quote }] })
+      const files = run => assert.ok(['repair.json', 'skipped-sources.json', 'completed.json'].every(name => run.files.includes(name)) &&
+        !run.files.includes('failure.json'), 'worker job files: ' + run.files.join(', '))
+      // The answer quotes the browser's error page. The correction is told so and withdraws the finding.
+      const { id } = await next()
+      const withdrawn = await workCycle(job => ({ sources: [...job.sources, errorPage('s1'), emptyPage(room + '1', 's2')],
+        report: { ...blank(), findings: [kindFrom('s1', errorText)] } }),
+      payload => ({ summary: payload.report.summary, question: '', findings: [{ field: 'companyInfo', action: 'withdraw', reason: '' }],
+        supplierAction: 'keep', repairs: [] }))
+      assert.equal(withdrawn.calls, 2, 'a quoted browser error page did not get exactly one correction call')
+      assert.deepEqual(withdrawn.corrections[0].evidenceIssues.map(issue => issue.target), ['companyInfo'], 'the correction is told which finding lost its page')
+      assert.deepEqual(withdrawn.corrections[0].capturedSources.map(s => s.id), ['s0'], 'a page set aside was offered to the correction')
+      assert.deepEqual(withdrawn.results, delivered(id), 'a quoted browser error page failed the job instead of being corrected')
+      files(withdrawn)
+      assert.deepEqual((await stateOf(id)).concat((await row(id)).failure), ['failed', undefined, 'page_unreadable'])
+      await finishedAt(id, due())
+      assert.equal((await queued(id, 'a lookup that found nothing during a waiting room was not retried 12 hours later')).retries, 1)
+
+      // The same quote, and the correction quotes a usable page instead: the answer is delivered.
+      const other = await next()
+      const requoted = await workCycle(job => {
+        const page = captured(job.context.merchantUrl, sellerCompany + ' が販売します。 事業者の店です。', 's2')
+        return { sources: [...job.sources, errorPage('s1'), page], report: { ...blank(), findings: [kindFrom('s1', errorText)],
+          supplier: { shopName: '架空売店', legalName: sellerCompany, invoiceNumber: '', citations: [{ sourceId: page.id, quote: sellerCompany }] } } }
+      }, payload => ({ summary: payload.report.summary, question: payload.report.question,
+        findings: payload.report.findings.map(f => ({ field: f.field, action: 'keep', reason: f.reason })), supplierAction: 'keep',
+        repairs: [{ target: 'companyInfo', citations: [{ sourceId: 's2', quote: '事業者の店です。' }] }] }))
+      assert.equal(requoted.calls, 2, 'a quoted browser error page did not get exactly one correction call (re-quoted)')
+      assert.deepEqual(requoted.corrections[0].capturedSources.map(s => s.id), ['s0', 's2'])
+      assert.deepEqual(requoted.results, delivered(other.id), 'the re-quoted answer was not delivered')
+      files(requoted)
+      const done = await row(other.id)
+      assert.deepEqual([done.state, done.failure, done.kind, done.shown.company], ['ready', '', '事業者', sellerCompany])
+    })
+
+    await check(31, async () => {
+      const mall = 'mall31.example.invalid', address = 'https://' + mall + '/guide'
+      const next = await mallSite(mall)
+      const good = job => captured(job.context.merchantUrl, sellerCompany + ' が販売します。 事業者の店です。', 's1')
+      const found = page => ({ ...blank(), supplier: { shopName: '架空売店', legalName: sellerCompany, invoiceNumber: '',
+        citations: [{ sourceId: page.id, quote: sellerCompany }] } })
+      // Only a failed page read after the first source is set aside. Everything else still fails the job at the worker.
+      for (const [label, list] of [
+        ['an empty first source', job => [{ ...job.sources[0], text: '', hash: hash('') }, good(job)]],
+        ['an empty page in the first place', job => [emptyPage(address, 's0'), good(job)]],
+        ['a repeated id', job => [...job.sources, good(job), captured(address, 'Invented second page', 's1')]],
+        ['an unknown kind', job => [...job.sources, good(job), { ...captured(address, 'Invented page', 's2'), kind: 'page' }]],
+        ['a control character', job => [...job.sources, good(job), captured(address, 'Invented' + String.fromCharCode(1) + 'page', 's2')]],
+        ['an address with a password', job => [...job.sources, good(job), captured('https://user:invented@' + mall + '/guide', 'Invented page', 's2')]],
+        ['a bad digest', job => [...job.sources, good(job), { ...captured(address, 'Invented page', 's2'), hash: 'not-a-digest' }]],
+        ['an empty mail source', job => [...job.sources, good(job), { ...captured('', '', 's2'), kind: 'mail', title: 'Invented mail' }]]
+      ]) {
+        const { id } = await next()
+        const run = await workCycle(job => ({ sources: list(job), report: found(good(job)) }))
+        assert.ok(run.results.length && run.results.every(p => p.route === 'intake/' + id + '/result' && p.failed), label + ' posted by the worker as a result')
+        assert.equal(run.calls, 1, label + ' reached the correction step')
+        assert.ok(run.files.includes('failure.json') && !run.files.includes('completed.json'), label + ' worker job files: ' + run.files.join(', '))
+        assert.deepEqual((await stateOf(id)).concat((await row(id)).failure), ['failed', undefined, 'evidence_invalid'], label + ' not refused by the worker')
+      }
+      // The server checks the whole list again: a list that still holds a failed page read is refused there.
+      for (const [label, extra] of [['an empty page', emptyPage(address, 's2')], ['a browser error address', errorPage('s2')]]) {
+        const { id } = await next()
+        const job = await claimRow(id)
+        const page = good(job)
+        assert.equal((await post(job, { sources: [...job.sources, page, extra], report: found(page) })).status, 400, 'a list holding ' + label + ' accepted by the server')
+        assert.deepEqual((await stateOf(id)).concat((await row(id)).failure), ['failed', undefined, 'result_refused'], 'a list holding ' + label + ' accepted by the server')
+      }
+      assert.equal(await known.countDocuments({ type: 'seller', host: mall }), 0, 'a refused answer was saved')
+    })
+
+    // Check 32: a seller found on a mall keeps its line when the site is searched again and that search
+    // fails, or finishes without saying who sells there. An item of that site without a seller row waits.
+    await check(32, async () => {
+      const host = 'mall32.example.invalid', value = 'T1234567800032', registered = '購入日（2024-01-15）に登録あり'
+      const next = await mallSite(host)
+      const { rec, id } = await next()
+      const job = await claimRow(id)
+      assert.equal((await post(job, spacedAnswer(job, value))).status, 200)
+      await until('tax-office line of the found seller', async () => (await detail(east, rec)).sellers[0].registryLine?.includes(registered))
+      const site = await lookup(east, host)
+      const correct = await customerConversation(east, rec, '33832')
+      let round = 0
+      const shown = async (state, waiting) => {
+        const view = await detail(east, rec), line = view.sellers[0]
+        assert.ok(view.website.text.includes(state), 'the 購入サイト block shows the site’s own state: ' + state)
+        assert.deepEqual([line.company, line.number, line.status], [sellerCompany, value, undefined], 'the seller’s own answer left the order: site ' + state)
+        assert.ok(line.registryLine?.includes(registered), 'the seller’s registered line left the order: site ' + state)
+        const second = await create(east, 'https://' + host + '/shop/waiting-' + (++round), { purchaseDate: '2024-01-15' })
+        await passes(3)
+        const other = (await detail(east, second)).sellers[0]
+        assert.ok(other.text.includes(waiting) && other.company === undefined, 'an item without a seller row does not wait for its site: ' + state)
+        assert.equal(await sellers(east, host), 1, 'an item of a site without a kind got a seller search: ' + state)
+      }
+      await correct({ change: 'reread' })
+      const failing = await claimRow(site._id)
+      assert.equal((await post(failing, { failed: true, diagnostic: { code: 'output_invalid' } })).status, 200)
+      await shown('調査できませんでした（調査結果を検証できませんでした）', '調査できませんでした（調査結果を検証できませんでした）')
+      await correct({ change: 'reread' })
+      const again = await claimRow(site._id)
+      assert.equal((await post(again, answer(again, { kind: '', company: '架空モール株式会社', invoice: '' }))).status, 200)
+      await shown('架空モール株式会社', noKind)
+    })
+
+    // Check 33: an account whose own seller lookup failed shows the seller another account found, and gets
+    // the number row that reads its tax-office page: whether its lookup failed before or after the other's answer.
+    await check(33, async () => {
+      const mall = 'mall33.example.invalid', items = [1, 2].map(n => 'https://' + mall + '/shop/' + n)
+      const values = ['T1234567800331', 'T1234567800332'], registered = '購入日（2024-01-15）に登録あり'
+      const mine = [], theirs = []
+      for (const item of items) {
+        mine.push(await create(east, item, { purchaseDate: '2024-01-15' }))
+        theirs.push(await create(west, item, { purchaseDate: '2024-01-15' }))
+      }
+      // The mall's operator has no number, so nothing is stored for the site and each account searches it.
+      const sites = [await website(east, mall), await website(west, mall)]
+      for (let i = 0; i < 2; i++) {
+        const job = await claim()
+        assert.ok(job && sites.some(r => String(r._id) === job.id), 'claim returned another lookup')
+        assert.equal((await post(job, answer(job, { kind: '出店者が販売', company: '架空モール株式会社', invoice: '' }))).status, 200)
+      }
+      const sellerOf = (user, item) => until('pass wrote no seller row for ' + item, () => rows.findOne({ ownerId: user._id, type: 'seller', identity: item }))
+      const own = [await sellerOf(east, items[0]), await sellerOf(east, items[1])], failing = [await sellerOf(west, items[0]), await sellerOf(west, items[1])]
+      const jobs = new Map()
+      for (let i = 0; i < 4; i++) {
+        const job = await claim()
+        assert.ok(job && !isTaxJob(job), 'four seller lookups wait')
+        jobs.set(job.id, job)
+      }
+      const jobOf = r => jobs.get(String(r._id))
+      const fails = r => post(jobOf(r), { failed: true, diagnostic: { code: 'output_invalid' } })
+      const finds = (r, value) => post(jobOf(r), spacedAnswer(jobOf(r), value))
+      // Page 1: west's lookup fails, then east's finds the seller.
+      assert.equal((await fails(failing[0])).status, 200)
+      assert.equal((await finds(own[0], values[0])).status, 200)
+      // Page 2: east's finds the seller while west's row is claimed, then west's fails.
+      assert.equal((await finds(own[1], values[1])).status, 200)
+      await passes(3)
+      assert.equal((await fails(failing[1])).status, 200)
+      const numberRows = await until('an account that shows a stored seller over its own failed lookup got no number row', async () => {
+        const found = await rows.find({ ownerId: west._id, type: 'number', 'shown.number': { $in: values } }).toArray()
+        return found.length === 2 && found
+      })
+      assert.deepEqual(numberRows.map(r => r.shown.number).sort(), values)
+      assert.deepEqual(await searchJobs(), [], 'a search was queued for a stored seller')
+      for (const [i, rec] of theirs.entries()) {
+        const line = await until('tax-office line of the stored seller on page ' + (i + 1), async () => {
+          const found = (await detail(west, rec)).sellers[0]
+          return found.registryLine?.includes(registered) && found
+        })
+        assert.deepEqual([line.company, line.number, line.pool], [sellerCompany, values[i], 'confirmed'], 'stored seller shown over the failed lookup, page ' + (i + 1))
+      }
+      for (const [i, rec] of mine.entries()) {
+        const line = (await detail(east, rec)).sellers[0]
+        assert.deepEqual([line.company, line.number, line.pool], [sellerCompany, values[i], undefined], 'the finder reads its own row')
+      }
+      assert.equal(await rows.countDocuments({ ownerId: east._id, type: 'number', 'shown.number': { $in: values } }), 0, 'the finder got a number row')
+      // The failed lookups are answered by the store: the retry rule leaves them, and the lines stay.
+      for (const r of failing) await finishedAt(r._id, due())
+      await passes(3)
+      for (const r of failing) assert.deepEqual((await stateOf(r._id)).concat((await row(r._id)).failure), ['failed', undefined, 'output_invalid'], 'a failed seller lookup was retried although the store answers it')
+      assert.deepEqual(await searchJobs(), [])
+      for (const [i, rec] of theirs.entries()) assert.equal((await detail(west, rec)).sellers[0].number, values[i])
+    })
+
+    // Check 34: every order is older than the ten-minute overlap, so only the store's change can reach the
+    // account that was shown a stored answer. Once that answer is removed it gets its own search.
+    await check(34, async () => {
+      const host = 'old34.example.invalid'
+      const recs = new Map([[east, await create(east, 'https://' + host + '/items/1')], [west, await create(west, 'https://' + host + '/items/2')]])
+      const waiting = new Map([[east, await website(east, host)], [west, await website(west, host)]])
+      const first = await claim()
+      const finder = [east, west].find(user => String(waiting.get(user)._id) === first.id)
+      assert.ok(finder, 'claim returned another lookup: ' + first.context.merchantUrl)
+      const reader = finder === east ? west : east
+      assert.equal((await post(first, answer(first))).status, 200)
+      await until('second account’s waiting row left', async () => !await lookup(reader, host))
+      await passes(2)
+      const old = new Date(Date.now() - 3600000)
+      await orders.updateMany({ ownerId: { $in: [east._id, west._id] } }, { $set: { updatedAt: old, createdAt: old } })
+      await passes(2)
+      assert.equal((await detail(reader, recs.get(reader))).website.pool, 'confirmed')
+      const correct = await customerConversation(finder, recs.get(finder), '33834')
+      await correct({ change: 'reread' })
+      const again = await claimRow(waiting.get(finder)._id)
+      assert.equal((await post(again, { sources: answer(again).sources, report: answer(again, { company: '', kind: '' }).report })).status, 200)
+      assert.equal((await entry(host)).removed, true, 'entry marked removed')
+      const search = await until('the account with old orders got no search after its stored answer was removed', () => lookup(reader, host), 4 * passMs + 1500)
+      assert.equal(search.state, 'queued')
+    })
+
+    // Check 35: a retry that waits in the queue stays there, still holding the account's own answer, when
+    // another account's search stores what it was going to look for.
+    await check(35, async () => {
+      const host = 'retry35.example.invalid'
+      await create(east, 'https://' + host + '/items/1')
+      await create(west, 'https://' + host + '/items/2')
+      const mine = await website(east, host), theirs = await website(west, host)
+      const a = await claim(), b = await claim()
+      const eastJob = a.id === String(mine._id) ? a : b, westJob = eastJob === a ? b : a
+      assert.deepEqual([eastJob.id, westJob.id], [String(mine._id), String(theirs._id)], 'both accounts wait for the site')
+      // East's search finds the company and number, not who sells there. West's stays claimed.
+      const kindless = answer(eastJob, { kind: '' })
+      kindless.sources.push(taxCapture(number))
+      assert.equal((await post(eastJob, kindless)).status, 200)
+      await until('site without a kind did not finish', async () => {
+        const r = await row(mine._id)
+        return r.state === 'ready' && !!r.taxPage
+      })
+      await age(mine._id)
+      const waitingRetry = await until('site without a kind not retried', async () => {
+        const r = await row(mine._id)
+        return r.state === 'queued' && r.siteRetried === true && !r.taxJobNumber && r
+      })
+      assert.deepEqual([waitingRetry.repeat, waitingRetry.shown.company], [true, legalName])
+      assert.equal((await post(westJob, answer(westJob))).status, 200)
+      assert.equal((await entry(host)).kind, '自社販売', 'the store gained the kind')
+      await passes(4)
+      const after = await row(mine._id)
+      assert.deepEqual([after?.state, after?.shown?.company, after?.shown?.number], ['queued', legalName, number],
+        'a retry waiting in the queue was withdrawn when another account stored the answer')
     })
 
     if (failed.length) process.exitCode = 1
