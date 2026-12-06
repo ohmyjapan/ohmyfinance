@@ -6,6 +6,13 @@ const keys=Object.keys(documentFieldLabels),plain=v=>v&&typeof v==='object'&&!Ar
 
 const MONTHS={jan:'01',january:'01',feb:'02',february:'02',mar:'03',march:'03',apr:'04',april:'04',may:'05',jun:'06',june:'06',jul:'07',july:'07',aug:'08',august:'08',sep:'09',sept:'09',september:'09',oct:'10',october:'10',nov:'11',november:'11',dec:'12',december:'12'};
 const LEGAL_OR_GENERIC=new Set(['pbc','inc','llc','ltd','corp','co','kk','gmbh','sa','pty','limited','company','corporation','株式会社','合同会社','有限会社','tokyo','japan','global','international','services','payments','store','shop','online','group','holdings','the','and','for','new','city','west','east','north','south']);
+// Verified brand aliases where the card statement descriptor uses the product name instead of the legal issuer name.
+const MERCHANT_ALIASES={
+ anthropic:['claude'],
+ claude:['anthropic'],
+ google:['gsuite','workspace'],
+ shipandco:['shipco','ship']
+};
 
 function quoteHasLiteralDate(quote, targetDate){
  for(const m of quote.matchAll(/(\d{4})\s*[年\/.-]\s*(\d{1,2})\s*[月\/.-]\s*(\d{1,2})(?:日)?/g)){
@@ -30,7 +37,8 @@ function merchantRelation(docMerchant, rowDescription){
  if(a===b)return 'exact';
  const docToks=distinctiveTokens(docMerchant), rowToks=distinctiveTokens(rowDescription);
  if(!docToks.length||!rowToks.length)return 'none';
- const rowSet=new Set(rowToks), docSet=new Set(docToks);
+ const expand=toks=>{const s=new Set(toks);for(const t of toks)for(const al of MERCHANT_ALIASES[t]||[])s.add(al);return s;};
+ const rowSet=expand(rowToks), docSet=expand(docToks);
  // Require ALL distinctive tokens of the shorter name to be present in the other (prevents Tokyo Marine <-> Tokyo Midtown, Apple Music <-> Apple Bank)
  const shorter=docToks.length<=rowToks.length?docToks:rowToks;
  const longerSet=docToks.length<=rowToks.length?rowSet:docSet;
@@ -57,14 +65,18 @@ export function documentReading(doc){const x=doc.extraction;if(!x)return {state:
 export function documentDisplayReading(doc){const {pages,...reading}=documentReading(doc);return reading;}
 const value=(record,key)=>record.fields.find(f=>f.key===key)?.value;
 
-export function matchDocumentRecords(reading,rows,valuesByLine={}){
+export function matchDocumentRecords(reading,rows,valuesByLine={},options={}){
  if(reading.state!=='ready'||!reading.complete)return [];
- return reading.records.map(record=>{const matches=[];for(const row of rows.filter(r=>r.kind==='expense')){const v=valuesByLine[row.line]||{},signals=[],conflicts=[];const total=value(record,'total'),currency=value(record,'currency'),date=value(record,'date'),merchant=value(record,'merchant')||value(record,'companyInfo');
+ const isRefund=options?.isRefund===true;
+ const targetKind=isRefund?'credit_review':'expense';
+ return reading.records.map(record=>{const matches=[];for(const row of rows.filter(r=>r.kind===targetKind)){const v=valuesByLine[row.line]||{},signals=[],conflicts=[];const total=value(record,'total'),currency=value(record,'currency'),date=value(record,'date'),merchant=value(record,'merchant')||value(record,'companyInfo');
   const rowCurrency=row.currency||'JPY';
+  const rowAmount=isRefund?Math.abs(row.amount):row.amount;
   const isForeignContext=Boolean(currency&&currency!==rowCurrency);
-  const foreign=isForeignContext?parseForeignAmount(row.foreignAmount):null;
-  const foreignExactCurrency=Boolean(isForeignContext&&total!==undefined&&foreign&&foreign.currency===currency&&Math.abs(foreign.amount-total)<0.005);
-  const foreignUnknownCurrency=Boolean(isForeignContext&&total!==undefined&&foreign&&!foreign.currency&&Math.abs(foreign.amount-total)<0.005);
+  const foreign=isForeignContext?parseForeignAmount(row.foreignAmount,{allowNegative:isRefund}):null;
+  const foreignAbs=foreign?Math.abs(foreign.amount):null;
+  const foreignExactCurrency=Boolean(isForeignContext&&total!==undefined&&foreign&&foreign.currency===currency&&Math.abs(foreignAbs-total)<0.005);
+  const foreignUnknownCurrency=Boolean(isForeignContext&&total!==undefined&&foreign&&!foreign.currency&&Math.abs(foreignAbs-total)<0.005);
   const identifier=['receiptNumber','trackingNumber'].some(key=>value(record,key)&&v[key]&&norm(value(record,key))===norm(v[key]));if(identifier)signals.push('注文・追跡番号が一致');
 
   if(foreignExactCurrency){
@@ -73,7 +85,7 @@ export function matchDocumentRecords(reading,rows,valuesByLine={}){
    signals.push('外貨金額が近似');
    conflicts.push('通貨が未確定');
   }else{
-   if(total!==undefined){if(total===row.amount)signals.push('金額が一致');else conflicts.push('金額が相違');}
+   if(total!==undefined){if(total===rowAmount)signals.push('金額が一致');else conflicts.push('金額が相違');}
    if(currency&&currency!==rowCurrency)conflicts.push('通貨が相違');
   }
 
@@ -102,12 +114,12 @@ export function matchDocumentRecords(reading,rows,valuesByLine={}){
  }const exact=matches.filter(m=>m.exact);return {record:record.index,status:exact.length===1?'candidate':exact.length>1?'ambiguous':matches.length?'review':'unmatched',matches};});
 }
 
-export function matchDocumentAcrossImports(reading,imports,valuesByImportLine={}){
+export function matchDocumentAcrossImports(reading,imports,valuesByImportLine={},options={}){
  if(reading.state!=='ready'||!reading.complete)return [];
  return reading.records.map(record=>{
   const matches=[];
   for(const batch of imports||[]){
-   const scoped=matchDocumentRecords({state:'ready',complete:true,records:[record]},batch.rows||[],valuesByImportLine[batch.importId]||{})[0];
+   const scoped=matchDocumentRecords({state:'ready',complete:true,records:[record]},batch.rows||[],valuesByImportLine[batch.importId]||{},options)[0];
    if(!scoped)continue;
    for(const m of scoped.matches)matches.push({importId:batch.importId,...m});
   }

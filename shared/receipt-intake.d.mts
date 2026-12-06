@@ -5,5 +5,5 @@ export function buildIntakeAddress(token: string, domain?: string): string
 export function parseIntakeRecipient(recipient: unknown): { token: string; domain: string; address: string } | null
 export function normalizeReceiptFilename(name: unknown): string
 export function isStrictBase64(value: unknown): boolean
-export function parseForeignAmount(raw: unknown): { amount: number; currency: string | null } | null
+export function parseForeignAmount(raw: unknown, options?: { allowNegative?: boolean }): { amount: number; currency: string | null } | null
 export function dateDistanceDays(dateA: unknown, dateB: unknown): number | null

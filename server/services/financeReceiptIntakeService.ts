@@ -41,6 +41,7 @@ const sha256Buf = (value: string) => createHash('sha256').update(value, 'utf8').
 const intakeDomain = () => normalizeIntakeDomain(process.env.OMF_RECEIPT_INTAKE_DOMAIN || RECEIPT_INTAKE_DOMAIN_DEFAULT)
 const inboxFilePath = (inboxId: string) => path.join(process.env.OMF_DATA_DIR || path.join(os.homedir(), '.ohmyfinance'), 'receipt-inbox', id(inboxId))
 const cleanText = (value: unknown, max: number) => String(value ?? '').replace(/[\r\n\x00-\x1f]+/g, ' ').trim().slice(0, max)
+const isRefundDocument = (doc: any) => /^(?:refund|credit)[-_.\s]/i.test(String(doc?.name || '')) || /\brefund\b|返金|クレジットノート/i.test(String(doc?.source?.subject || ''))
 
 export function assertIntakeSecret(provided: unknown) {
   const configured = String(process.env.OMF_RECEIPT_INTAKE_SECRET || '').trim()
@@ -298,7 +299,7 @@ export async function listReceiptInbox(ownerId: string, accountId: string, optio
   const rawItems = docs
     .map(doc => {
       const reading = documentDisplayReading(doc)
-      const matches = matchDocumentAcrossImports(reading, ctx.imports, ctx.valuesByImportLine)
+      const matches = matchDocumentAcrossImports(reading, ctx.imports, ctx.valuesByImportLine, { isRefund: isRefundDocument(doc) })
       return { doc, reading, matches }
     })
     // For catch-all (accountId: null) receipts that finished reading, show them on the card(s) where they have a match
@@ -459,7 +460,7 @@ export async function attachReceiptInboxItem(ownerId: string, inboxId: string, b
     targetAccountId = String(batch.accountId)
   }
   const { imports, valuesByImportLine } = await importContextForAccount(ownerId, targetAccountId, String(body.importId))
-  const matches = matchDocumentAcrossImports(reading, imports, valuesByImportLine)
+  const matches = matchDocumentAcrossImports(reading, imports, valuesByImportLine, { isRefund: isRefundDocument(doc) })
   const recordIndex = Number.isSafeInteger(body?.record) ? body.record : 0
   const matched = matches.find((m: any) => m.record === recordIndex)
   if (!matched?.matches.some((m: any) => m.importId === String(body.importId) && m.line === body.line)) {

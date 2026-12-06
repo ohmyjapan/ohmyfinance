@@ -66,7 +66,7 @@ export function isStrictBase64(value) {
  * "$220.00", "1,234.56 EUR", "220.00ドル", or bare "220.00".
  * Preserves unknown 3-letter codes (e.g. "NZD") so they never act as wildcards.
  */
-export function parseForeignAmount(raw) {
+export function parseForeignAmount(raw, { allowNegative = false } = {}) {
   const text = String(raw || '').normalize('NFKC').trim();
   if (!text) return null;
 
@@ -74,7 +74,9 @@ export function parseForeignAmount(raw) {
   const nums = stripped.match(/-?\d+(?:\.\d+)?/g);
   if (!nums || nums.length !== 1) return null;
   const amount = Number(nums[0]);
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 1e12) return null;
+  if (!Number.isFinite(amount) || Math.abs(amount) > 1e12) return null;
+  if (!allowNegative && amount <= 0) return null;
+  if (allowNegative && amount === 0) return null;
 
   const withoutNum = stripped.replace(nums[0], ' ').trim();
   const upper = withoutNum.toUpperCase();

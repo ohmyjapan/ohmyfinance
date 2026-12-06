@@ -195,3 +195,28 @@ test('documentCycle falls back to /api/receipt-intake/worker/ when no manual doc
   assert.ok(calls.some(c => c.url.endsWith('/api/receipt-intake/worker/claim')));
   assert.ok(calls.some(c => c.url.endsWith('/api/receipt-intake/worker/' + job.id + '/result')));
 });
+
+test('vendor alias matches Anthropic PBC to CLAUDE.AI SUBSCRIPTION and refund PDFs match only credit_review rows', () => {
+  const doc = ready(makeUsdInvoice({ merchant: 'Anthropic, PBC', date: '2026-03-29', dateQuote: 'March 29, 2026', total: '200.00' }));
+  const claudeRow = {
+    line: 4,
+    kind: 'expense',
+    description: 'CLAUDE.AI SUBSCRIPTION',
+    purchaseDate: '2026-03-29',
+    amount: 33165,
+    currency: 'JPY',
+    foreignAmount: '200.00 USD'
+  };
+  assert.equal(matchDocumentRecords(doc, [claudeRow])[0].status, 'candidate');
+
+  // Refund PDF matches credit_review negative row and ignores expense rows
+  const refundDoc = ready(makeUsdInvoice({ merchant: 'Anthropic, PBC', date: '2026-07-05', dateQuote: 'July 5, 2026', total: '220.00' }));
+  const rows = [
+    { line: 2, kind: 'expense', description: 'ANTHROPIC* CLAUDE SUB', purchaseDate: '2026-07-05', amount: 35000, currency: 'JPY', foreignAmount: '220.00 USD' },
+    { line: 3, kind: 'credit_review', description: 'ANTHROPIC* CLAUDE SUB', purchaseDate: '2026-07-05', amount: -35000, currency: 'JPY', foreignAmount: '-220.00 USD' }
+  ];
+  const [res] = matchDocumentRecords(refundDoc, rows, {}, { isRefund: true });
+  assert.equal(res.status, 'candidate');
+  assert.equal(res.matches.length, 1);
+  assert.equal(res.matches[0].line, 3);
+});
