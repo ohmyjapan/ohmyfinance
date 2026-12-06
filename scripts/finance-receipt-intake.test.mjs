@@ -220,3 +220,29 @@ test('vendor alias matches Anthropic PBC to CLAUDE.AI SUBSCRIPTION and refund PD
   assert.equal(res.matches.length, 1);
   assert.equal(res.matches[0].line, 3);
 });
+
+test('validateDocumentExtraction accepts bare $ as USD while rejecting A$/CA$ as USD', () => {
+  const ok = validateDocumentExtraction({
+    complete: true,
+    pages: [{ page: 1, text: 'Heroku\nNovember 1, 2026\nTotal $14.00' }],
+    records: [{
+      fields: [
+        { key: 'merchant', value: 'Heroku', page: 1, quote: 'Heroku' },
+        { key: 'date', value: '2026-11-01', page: 1, quote: 'November 1, 2026' },
+        { key: 'total', value: '14.00', page: 1, quote: 'Total $14.00' },
+        { key: 'currency', value: 'USD', page: 1, quote: 'Total $14.00' }
+      ]
+    }]
+  });
+  assert.equal(ok.records[0].fields.find(f => f.key === 'currency').value, 'USD');
+
+  assert.throws(() => validateDocumentExtraction({
+    complete: true,
+    pages: [{ page: 1, text: 'Vendor\nNovember 1, 2026\nTotal A$14.00' }],
+    records: [{
+      fields: [
+        { key: 'currency', value: 'USD', page: 1, quote: 'Total A$14.00' }
+      ]
+    }]
+  }));
+});
