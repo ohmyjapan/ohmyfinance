@@ -287,32 +287,39 @@ async function readTaxCaptures(ownerIds: any[]) {
   }
 }
 
+// The one finished lookup the retry below takes: a seller whose page was read and named no company.
+const noCompanySeller = { state: 'ready', type: 'seller', 'shown.state': 'no-company' }
+
 // A failed lookup is tried again by itself. A failure of the worker itself during an outage
 // is retried after the JST day changes and is not counted. Every other failure, and an outage
 // that another delivered report has ended for this row, is retried 12 hours after each failure,
 // `lookupRetryLimit` times in all. No retry opens a site or seller the store of known numbers
 // answers, and one site or seller is retried for one listed account at a time. Nor is a seller
 // the scan queued retried while its site sells its own goods: the site's company is the seller.
+// A seller lookup that finished with no company found follows the counted rule: the same wait,
+// the same count (tries already spent on failures included) and the same holds. Every other
+// finished lookup is an answer and stays as it is.
 async function retryFailedLookups(ownerIds: any[], now: Date) {
   const waited = new Date(+now - retryWaitMs)
   const due = await IntakeLookup.find({
-    ownerId: { $in: ownerIds }, state: 'failed',
+    ownerId: { $in: ownerIds }, state: { $in: ['failed', 'ready'] },
     $or: [{
-      failure: { $in: workerFailures },
+      state: 'failed', failure: { $in: workerFailures },
       retryStopped: { $ne: true }, finishedAt: { $lt: startOfJstDay(now) }
     }, {
-      $or: [{ failure: { $nin: workerFailures } }, { retryStopped: true }],
+      $or: [{ state: 'failed', $or: [{ failure: { $nin: workerFailures } }, { retryStopped: true }] }, noCompanySeller],
       retries: { $not: { $gte: lookupRetryLimit } },
       finishedAt: { $lte: waited }
     }]
-  }).select('ownerId type host identity failure retryStopped revision retries correction.operationId').sort({ finishedAt: 1, _id: 1 }).lean()
+  }).select('ownerId type host identity state failure retryStopped revision retries correction.operationId').sort({ finishedAt: 1, _id: 1 }).lean()
   if (!due.length) return
   const site = (row: any) => knownItemKey(row.type, row.host, row.identity || '')
-  // The same site or seller in any listed account: waiting, being searched, or failed within the wait.
+  // The same site or seller in any listed account: waiting, being searched, or failed or finished without a company within the wait.
   const keys = new Set<string>()
   for (const row of due) for (const ownerId of ownerIds) keys.add(intakeLookupKey(String(ownerId), row.type, row.host, row.identity || ''))
   const others = await IntakeLookup.find({ key: { $in: [...keys] }, _id: { $nin: due.map(row => row._id) },
-    $or: [{ state: { $in: ['queued', 'working'] } }, { state: 'failed', finishedAt: { $gt: waited } }] }).select('type host identity').lean()
+    $or: [{ state: { $in: ['queued', 'working'] } }, { state: 'failed', finishedAt: { $gt: waited } },
+      { ...noCompanySeller, finishedAt: { $gt: waited } }] }).select('type host identity').lean()
   const busy = new Set(others.map(site))
   const answered = new Set<string>()
   for (const ownerId of new Set(due.map(row => String(row.ownerId)))) {
@@ -340,7 +347,7 @@ async function retryFailedLookups(ownerIds: any[], now: Date) {
     if (answered.has(String(row._id))) continue
     // A person may have queued the row since the read: state and revision are compared again.
     const counted = !workerFailures.includes(row.failure) || row.retryStopped === true
-    const updated = await IntakeLookup.updateOne({ _id: row._id, state: 'failed', revision: row.revision },
+    const updated = await IntakeLookup.updateOne({ _id: row._id, state: row.state, revision: row.revision },
       { $set: { state: 'queued', repeat: true, attempts: 0, queuedAt: now }, $inc: counted ? { revision: 1, retries: 1 } : { revision: 1 } })
     if (updated.modifiedCount) busy.add(item)
   }

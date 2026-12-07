@@ -7,6 +7,7 @@
 // Checks 21 to 27 are the retry rule for a failed lookup, 28 to 31 the page reads the worker sets aside,
 // 32 to 35 the seller's own answer under a site without a kind, the number row for a stored seller, and two protections.
 // Check 36 is the failed seller lookup of a site that sells its own goods: not retried, with its two exceptions.
+// Check 37 is the seller lookup that finished with no company found: retried under the failed lookup's rule.
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
@@ -1458,6 +1459,175 @@ async function main() {
       await finishedAt(fixed._id, due())
       assert.equal((await queued(fixed._id, 'a seller on an address with a fixed ruling was not retried')).retries, 1,
         'count of the retry a seller on an address with a fixed ruling got')
+    })
+
+    // Check 37: a seller lookup that finished with no company found is tried again by itself under the failed
+    // lookup's rule: 12 hours later, every 12 hours, three tries in all on the count failures use; never while the
+    // store answers the seller or its site sells its own goods, and for one account at a time. A finish that is
+    // an answer stays as it is: a seller the lookup could not identify, a private seller, a site without a company.
+    const noCompanyLine = '会社情報は見つかりませんでした'
+    const mallAnswer = { kind: '出店者が販売', company: '架空モール株式会社', invoice: '' }
+    // The worker read the item page and quoted no company from it.
+    const noCompanyResult = job => post(job, { sources: [...job.sources, captured(job.context.merchantUrl, 'Invented item page naming no company', 's1')], report: blank() })
+    async function noCompany(id) {
+      const job = await claimRow(id)
+      assert.equal((await noCompanyResult(job)).status, 200)
+      const done = await row(id)
+      assert.deepEqual([done.state, done.failure, done.shown.state], ['ready', '', 'no-company'])
+    }
+
+    await check(37, async () => {
+      const host = 'mall37.example.invalid', own = 'own37.example.invalid', plain = 'plain37.example.invalid'
+      const next = await mallSite(host)
+      const sellerLine = async (user, rec) => (await detail(user, rec)).sellers[0]
+      const promised = line => (line.notes || []).includes(retryNote)
+      const sellerOf = (user, item) => until('pass wrote no seller row for ' + item, () => rows.findOne({ ownerId: user._id, type: 'seller', identity: item }))
+
+      // a: not within 12 hours, then by itself. The line promised that try from the start.
+      const first = await next()
+      await noCompany(first.id)
+      const shown = await sellerLine(east, first.rec)
+      assert.ok(shown.text.includes(noCompanyLine), 'the order does not say that no company was found')
+      await finishedAt(first.id, hoursAgo(11))
+      await passes(3)
+      assert.deepEqual(await stateOf(first.id), ['ready', undefined], 'a seller lookup that found no company was retried after 11 hours')
+      await finishedAt(first.id, due())
+      const again = await queued(first.id, 'a seller lookup that found no company was not retried after 13 hours')
+      assert.deepEqual([again.retries, again.repeat, again.attempts], [1, true, 0], 'the retry of a seller lookup that found no company')
+      assert.equal(promised(shown), true, 'no retry promised on a seller line without a company')
+
+      // b: every 12 hours, three tries in all. The promise leaves the line with the last try.
+      for (const n of [1, 2, 3]) {
+        if (n > 1) {
+          await finishedAt(first.id, due())
+          assert.equal((await queued(first.id, 'retry ' + n + ' of a seller lookup that found no company was not queued')).retries, n, 'count of retry ' + n)
+        }
+        await noCompany(first.id)
+        const line = await sellerLine(east, first.rec)
+        assert.ok(line.text.includes(noCompanyLine), 'the line without a company left the order after retry ' + n)
+        assert.equal(promised(line), n < 3, n < 3 ? 'no retry promised after retry ' + n + ' found no company' : 'a retry is still promised after the third retry found no company')
+      }
+      // However old the finish: the three tries are used up.
+      for (const at of [due(), new Date(0)]) {
+        await finishedAt(first.id, at)
+        await passes(3)
+        assert.deepEqual(await stateOf(first.id), ['ready', 3], 'a seller lookup that found no company was retried more than three times')
+      }
+
+      // c: a retry that extracts. The answer is stored, and no account opens that store again.
+      const second = await next(), value = 'T1234567800372'
+      await noCompany(second.id)
+      await finishedAt(second.id, due())
+      await queued(second.id, 'a second seller lookup that found no company was not retried')
+      const job = await claimRow(second.id)
+      assert.equal((await post(job, spacedAnswer(job, value))).status, 200)
+      const found = await row(second.id)
+      assert.deepEqual([found.state, found.failure, found.shown.company, found.shown.number, found.retries], ['ready', '', sellerCompany, value, 1], 'the retried seller answered')
+      const saved = await known.findOne({ host, pool: 'confirmed', type: 'seller', identity: second.item })
+      assert.deepEqual([saved?.company, saved?.number, !!saved?.removed], [sellerCompany, value, false], 'confirmed entry written by the retry')
+      const theirs = await create(west, second.item, { purchaseDate: '2024-01-15' })
+      await finishSite(west, host, mallAnswer)
+      await passes(3)
+      assert.equal(await sellers(west, host), 0, 'second account searched a store a retry had extracted')
+      const stored = await sellerLine(west, theirs)
+      assert.deepEqual([stored.company, stored.number, stored.pool], [sellerCompany, value, 'confirmed'], 'stored seller shown to the second account')
+      assert.deepEqual(await searchJobs(), [])
+      await finishedAt(second.id, new Date(0))
+      await passes(3)
+      assert.deepEqual(await searchJobs(), [], 'a store a retry had extracted was searched again')
+      assert.deepEqual(await stateOf(second.id), ['ready', 1])
+
+      // d: a retry that fails. The failed lookup's rule takes it from there, on the same count.
+      const third = await next()
+      await noCompany(third.id)
+      await finishedAt(third.id, due())
+      await queued(third.id, 'a third seller lookup that found no company was not retried')
+      await unread(third.id)
+      assert.deepEqual(await stateOf(third.id), ['failed', 1])
+      await finishedAt(third.id, due())
+      assert.equal((await queued(third.id, 'a retry that failed was not retried')).retries, 2, 'a failure after a no-company retry did not continue the same count')
+      await unread(third.id)
+
+      // e: another account then finds the same store with a number. The store answers: no retry, and the order shows it.
+      const fourth = await next(), other = 'T1234567800374'
+      await noCompany(fourth.id)
+      await create(west, fourth.item, { purchaseDate: '2024-01-15' })
+      const finding = await claimRow((await sellerOf(west, fourth.item))._id)
+      assert.equal((await post(finding, spacedAnswer(finding, other))).status, 200)
+      await finishedAt(fourth.id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(fourth.id), ['ready', undefined], 'a seller lookup that found no company was retried although the store answers it')
+      const answered = await sellerLine(east, fourth.rec)
+      assert.deepEqual([answered.company, answered.number, answered.pool, promised(answered)], [sellerCompany, other, 'confirmed', false],
+        'stored seller shown over the line without a company')
+      assert.deepEqual(await searchJobs(), [])
+
+      // f: one listed account at a time, also right after the first account's retry found no company again.
+      const fifth = await next()
+      await create(west, fifth.item, { purchaseDate: '2024-01-15' })
+      const both = [fifth.id, (await sellerOf(west, fifth.item))._id]
+      for (let i = 0; i < 2; i++) {
+        const waiting = await claim()
+        assert.ok(waiting && both.some(id => String(id) === waiting.id), 'claim returned another lookup')
+        assert.equal((await noCompanyResult(waiting)).status, 200)
+      }
+      assert.equal(await rows.countDocuments({ _id: { $in: both }, state: 'ready', 'shown.state': 'no-company' }), 2)
+      await rows.updateMany({ _id: { $in: both } }, { $set: { finishedAt: due() } })
+      const inQueue = () => rows.find({ _id: { $in: both }, state: 'queued' }).toArray()
+      const one = (await until('no account retried the store that had no company', async () => {
+        const waiting = await inQueue()
+        return waiting.length && waiting
+      }))[0]
+      const held = both.find(id => String(id) !== String(one._id))
+      await passes(3)
+      assert.equal((await inQueue()).length, 1, 'the other account retried the store while the first retry waited')
+      await noCompany(one._id)
+      await passes(3)
+      assert.deepEqual(await stateOf(held), ['ready', undefined], 'two accounts retried one store together')
+
+      // g: a seller the scan queued, on a site the customer's re-read then answers as selling its own goods.
+      // The site's company is the seller: no retry, and no promise of one.
+      const kept = await (await mallSite(own))()
+      await noCompany(kept.id)
+      const site = await lookup(east, own)
+      const correct = await customerConversation(east, kept.rec, '33837')
+      await correct({ change: 'reread' })
+      const reread = await claimRow(site._id)
+      assert.equal((await post(reread, answer(reread))).status, 200)
+      assert.equal((await row(site._id)).kind, '自社販売')
+      await until('tax-office page of the re-read site was not read', async () => {
+        assert.deepEqual(await searchJobs(), [])
+        return (await row(site._id)).taxPage
+      })
+      await finishedAt(kept.id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(kept.id), ['ready', undefined], 'a seller lookup that found no company was retried on a site that sells its own goods')
+      const siteLine = await sellerLine(east, kept.rec)
+      assert.deepEqual([siteLine.company, siteLine.number, promised(siteLine)], [legalName, number, false],
+        'the order does not show the company of a site that sells its own goods')
+
+      // h: not this rule. A seller the lookup could not identify, a private seller, and a site without a company stay.
+      const ruled = async (kind, state) => {
+        const { id } = await next()
+        const ruling = await claimRow(id)
+        assert.equal((await post(ruling, answer(ruling, { kind, company: '', invoice: '' }))).status, 200)
+        const done = await row(id)
+        assert.deepEqual([done.state, done.failure, done.shown.state], ['ready', '', state])
+        return id
+      }
+      const unidentified = await ruled('特定できない', 'unidentified'), individual = await ruled('個人', 'private')
+      const bought = await create(east, 'https://' + plain + '/items/1')
+      await finishSite(east, plain, { kind: '自社販売', company: '', invoice: '' })
+      const bare = await lookup(east, plain)
+      assert.deepEqual([bare.state, bare.kind, bare.shown.state], ['ready', '自社販売', 'no-company'])
+      for (const id of [unidentified, individual, bare._id]) await finishedAt(id, due())
+      await passes(3)
+      assert.deepEqual(await stateOf(unidentified), ['ready', undefined], 'a seller the lookup could not identify was retried')
+      assert.deepEqual(await stateOf(individual), ['ready', undefined], 'a private seller was retried')
+      assert.deepEqual(await stateOf(bare._id), ['ready', undefined], 'a site that finished without a company was retried')
+      const bareSite = (await detail(east, bought)).website
+      assert.ok(bareSite.text.includes('運営会社は見つかりませんでした') && !bareSite.text.includes(retryNote), 'the site line without a company promises a retry')
+      assert.deepEqual(await searchJobs(), [], 'a lookup that is not this rule’s was offered to the worker')
     })
 
     if (failed.length) process.exitCode = 1

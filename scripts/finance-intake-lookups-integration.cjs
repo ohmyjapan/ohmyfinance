@@ -856,8 +856,8 @@ async function main() {
             JSON.stringify(r.command.filter.$expr || null).includes('sellersScannedAt') && r.command.projection?.finishedAt === 1
           const taxScan = r => r.command.projection?.evidenceRevision === 1 &&
             r.command.filter?.$or?.some(part => part['shown.number']?.$gt === '')
-          // The same timer reads the failed lookups that are due for another try.
-          const retryScan = r => r.command.filter?.state === 'failed' && r.command.projection?.retries === 1
+          // The same timer reads the lookups that are due for another try: failed ones, and finished sellers without a company.
+          const retryScan = r => r.command.filter?.state?.$in?.join() === 'failed,ready' && r.command.projection?.retries === 1
           const lookupReads = accountReads.filter(r => !releaseScan(r) && !taxScan(r) && !retryScan(r))
           console.log('Volume profile: ' + accountReads.length + ' account reads, ' + (accountReads.length - lookupReads.length) +
             ' website completion scans, ' + lookupReads.length + ' list reads')

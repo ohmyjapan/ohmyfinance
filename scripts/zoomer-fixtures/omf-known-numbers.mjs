@@ -11,7 +11,10 @@
 // defects change a copy of the worker module or of the shared rule it imports. Checks 32 to 35 are the seller's
 // own answer on a site without a kind, the number row of an account that shows a stored seller, and the two
 // follow-ups of a change in the store. Check 36 is the failed seller lookup that is not retried once its site
-// sells its own goods; its four defects are the four ways that hold can be too narrow or too wide.
+// sells its own goods; its four defects are the four ways that hold can be too narrow or too wide. Check 37 is
+// the seller lookup that finished with no company found: retried under the failed lookup's wait, count and holds,
+// its line promising the try while one is left; its seven defects switch the new case off, widen it to every
+// seller without a company, and take away the wait, the limit, each hold and the promise.
 import { execFile } from 'node:child_process'
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -29,6 +32,7 @@ const unitTests = [
   'a T-number needs a literal captured source, not a model assertion',
   'known numbers: a number quoted from the spaced tax-office line is kept on the order',
   'known numbers: a failed line promises another try only while one is left',
+  'known numbers: a seller line without a company promises another try only while one is left',
   'known numbers: a seller the account found stays on the order while its site has no kind',
   'a failed page read is set aside before the strict source check, and nothing else is',
   'research job: the worker delivers its answer with the usable pages when a page read failed',
@@ -36,7 +40,7 @@ const unitTests = [
   'intake job: the worker delivers its answer with the usable pages when a page read failed',
   'a page whose title tag cleans to nothing is saved under its host'
 ]
-const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+const checks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
 export const timeoutMs = 7200000
 const defects = [
   { name: 'unmarked document accepted', check: 2, failure: 'plain document accepted',
@@ -97,7 +101,21 @@ const defects = [
   { name: 'seller the customer asked for held with its site', check: 36, failure: 'a seller the customer asked for was not retried',
     anchor: 'row.type === "seller" && !row.correction', replacement: 'row.type === "seller"' },
   { name: 'seller on an address with a fixed ruling held by its site’s kind', check: 36, failure: 'a seller on an address with a fixed ruling was not retried',
-    anchor: 'sellerTarget({}, row.identity || "", shop).kind === "own"', replacement: '(shop?.correction?.kind || shop?.kind) === "自社販売"' }
+    anchor: 'sellerTarget({}, row.identity || "", shop).kind === "own"', replacement: '(shop?.correction?.kind || shop?.kind) === "自社販売"' },
+  { name: 'seller without a company never retried', check: 37, failure: 'a seller lookup that found no company was not retried after 13 hours',
+    anchor: '"shown.state": "no-company"', replacement: '"shown.state": "never"' },
+  { name: 'every seller the lookup did not find retried', check: 37, failure: 'a seller the lookup could not identify was retried',
+    anchor: '"shown.state": "no-company"', replacement: '"shown.state": { $ne: "found" }' },
+  { name: 'seller without a company retried without the 12-hour wait', check: 37, failure: 'a seller lookup that found no company was retried after 11 hours',
+    anchor: 'finishedAt: { $lte: waited }', replacement: 'finishedAt: { $lte: now }' },
+  { name: 'seller without a company retried without a limit', check: 37, failure: 'a seller lookup that found no company was retried more than three times',
+    anchor: 'retries: { $not: { $gte: lookupRetryLimit } },', replacement: '' },
+  { name: 'seller without a company retried although the store answers it', check: 37, failure: 'a seller lookup that found no company was retried although the store answers it',
+    anchor: 'if (answered.has(String(row._id))) continue;', replacement: 'if (false) continue;' },
+  { name: 'every account retries a store without a company at once', check: 37, failure: 'two accounts retried one store together',
+    anchor: '{ ...noCompanySeller, finishedAt: { $gt: waited } }', replacement: '{ _id: null }' },
+  { name: 'retry promised on a seller line without a company whatever the count', check: 37, failure: 'no retry promised on a seller line without a company',
+    anchor: "role !== 'website' && (row.retries || 0) < lookupRetryLimit", replacement: "role !== 'website' && false" }
 ]
 // The worker and the shared rule it imports are not part of the built app. Each of these defects runs a
 // changed copy: of the worker module, or of `module` together with a worker copy that imports it.

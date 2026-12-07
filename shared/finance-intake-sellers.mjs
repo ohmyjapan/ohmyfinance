@@ -333,7 +333,12 @@ function presented(row, role, purchaseDate) {
   }
   if (shown?.state === 'private') return { status: privateAt('販売ページの調査結果', shown.day) }
   if (shown?.state === 'unidentified') return { status: dated('このページでは販売者を特定できません', shown.day) }
-  if (shown?.state === 'no-company') return { status: dated(role === 'website' ? '運営会社は見つかりませんでした' : '会社情報は見つかりませんでした', shown.day) }
+  if (shown?.state === 'no-company') {
+    // A seller lookup without a company is tried again like a failed one: its line says so while a try is left.
+    const coming = role !== 'website' && (row.retries || 0) < lookupRetryLimit
+    return { status: dated(role === 'website' ? '運営会社は見つかりませんでした' : '会社情報は見つかりませんでした', shown.day),
+      ...(coming ? { notes: ['次回の定期処理でもう一度調べます'] } : {}) }
+  }
   if (row.state === 'failed' || shown?.state === 'failed') return failedLine(row)
   return { status: role === 'website' ? '運営会社を調査中' : '調査中' }
 }

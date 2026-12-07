@@ -233,6 +233,34 @@ test('known numbers: a failed line promises another try only while one is left',
   assert.deepEqual(websiteBlock(url, failed('timed_out', { retryStopped: true, retries: 3 })).notes, [])
 })
 
+// A seller lookup that finished with no company found is tried again under the same rule, so its line
+// carries the same promise while a try is left. A site without a company is not retried: its line never does.
+test('known numbers: a seller line without a company promises another try only while one is left', async () => {
+  const { websiteBlock, sellerBlock } = await rules()
+  const note = '次回の定期処理でもう一度調べます'
+  const missing = retries => ({ state: 'ready', shown: { state: 'no-company', day }, ...(retries === undefined ? {} : { retries }) })
+  for (const retries of [undefined, 0, 1, 2]) {
+    const line = sellerBlock(record(), url, site, missing(retries), null)
+    assert.equal(line.status, '会社情報は見つかりませんでした（' + day + '）')
+    assert.deepEqual(line.notes, [note], 'tries left at ' + retries)
+    assert.ok(line.text.includes(note), 'the promise is part of the searched text at ' + retries)
+  }
+  for (const retries of [3, 4]) {
+    const line = sellerBlock(record(), url, site, missing(retries), null)
+    assert.equal(line.status, '会社情報は見つかりませんでした（' + day + '）')
+    assert.ok(!line.text.includes(note) && !(line.notes || []).includes(note), 'no try left at ' + retries)
+  }
+  // The retry itself is waiting or running: the line still shows the last result and its promise.
+  assert.deepEqual(sellerBlock(record(), url, site, { ...missing(1), state: 'queued' }, null).notes, [note])
+  // The site line, and the seller line of a site that sells its own goods (the site's line stands there).
+  for (const retries of [undefined, 0, 1, 2, 3]) {
+    const row = missing(retries)
+    assert.equal(websiteBlock(url, row).status, '運営会社は見つかりませんでした（' + day + '）')
+    assert.ok(!websiteBlock(url, row).text.includes(note), 'the site line promises a retry at ' + retries)
+    assert.ok(!sellerBlock(record(), url, { ...row, kind: '自社販売' }, null, null).text.includes(note), 'the site’s line under 販売者 promises a retry at ' + retries)
+  }
+})
+
 // A seller found while its site said 出店者が販売 keeps its line when the site is searched again and
 // that search fails or finishes without a kind. Only the account's own answer does: everything else waits.
 test('known numbers: a seller the account found stays on the order while its site has no kind', async () => {
