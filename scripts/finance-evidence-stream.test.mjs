@@ -93,7 +93,7 @@ async function research(responses, { mode = 'research', sources = [proof('contex
  assert.equal(remaining.length, 0, 'All planned native responses consumed');
  assert.equal(spawned.length - first, pending.length, 'No unexpected extra inference');
  for (const s of pending) {
-  assert.equal(s.args[s.args.indexOf('--model') + 1], 'claude-opus-5-5');
+  assert.equal(s.args[s.args.indexOf('--model') + 1], 'claude-opus-5-6');
   assert.equal(s.args[s.args.indexOf('--effort') + 1], 'high');
  }
  return { result: deliveries.at(-1), deliveries, calls, pending, jobDirectory: path.dirname(pending[0].options.env.OMF_RESEARCH_JOB_FILE), sources };

@@ -101,7 +101,7 @@ test('purchase proposal preserves verbatim Unicode values and current-message qu
 test('tool job retains model arguments and removes its private job after success and failure', async () => {
  const job = { ...workspace, tools: [{ name: 'get_draft' }], actionEndpoint: 'http://127.0.0.1/synthetic', lease: 'synthetic-only' };
  await invoke(wire(text), { job });
- assert.equal(scenario.args[scenario.args.indexOf('--model') + 1], 'claude-opus-5-5');
+ assert.equal(scenario.args[scenario.args.indexOf('--model') + 1], 'claude-opus-5-6');
  assert.equal(scenario.args[scenario.args.indexOf('--effort') + 1], 'high');
  assert.deepEqual(await readdir(path.join(directory, 'jobs')), [], 'utf8:success-cleanup');
  await invoke('not JSON', { job, error: /Invalid teaching response/ });
@@ -147,7 +147,7 @@ test('a capable company job gets WebSearch and the owned public tools; other job
  const allowed = scenario.args.slice(scenario.args.indexOf('--allowedTools') + 1, scenario.args.indexOf('--max-turns'));
  assert.deepEqual(allowed, ['mcp__omf_actions__*', 'WebSearch'], 'research-cli:allowed');
  assert.equal(flag(scenario.args, '--max-turns'), '40', 'research-cli:turns');
- assert.equal(flag(scenario.args, '--model'), 'claude-opus-5-5'); assert.equal(flag(scenario.args, '--effort'), 'high');
+ assert.equal(flag(scenario.args, '--model'), 'claude-opus-5-6'); assert.equal(flag(scenario.args, '--effort'), 'high');
  assert.deepEqual(scenario.jobFile.publicResearch, { chrome: true, registry: 'connection_required' }, 'research-cli:job-capability');
  assert.ok(!JSON.stringify(scenario.jobFile).includes('omft_') && !/ntaApplicationId|token/.test(JSON.stringify(scenario.jobFile)), 'research-cli:no-secret-in-job');
  assert.ok(JSON.parse(flag(scenario.args, '--json-schema')).properties.citations, 'research-cli:citations-schema');
